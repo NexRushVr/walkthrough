@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Walkthrough live demo</title>
+<meta name="description" content="A synthetic VR session showing the reports Walkthrough makes from openhouse recordings: wireless loss, base-station coverage and likely tracker placement.">
+<meta property="og:title" content="Walkthrough live demo">
+<meta property="og:description" content="Spin around a synthetic VR room: device paths, base-station coverage and wireless loss in one view.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://nexrushvr.github.io/walkthrough/">
+<meta property="og:image" content="https://nexrushvr.github.io/walkthrough/social-card.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="3D view of a synthetic demo room with device paths, four base stations and an area with higher wireless loss">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="data:,">
+<style>
+:root { color-scheme: dark; --page: #10151e; --panel: #151d29; --edge: #2c3a4d; --ink: #f0f4fa; --muted: #abbacf; --accent: #92e5ed; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 17px/1.55 system-ui, "Segoe UI", sans-serif; }
+main { max-width: 1080px; margin: auto; padding: clamp(24px, 5vw, 56px) clamp(16px, 4vw, 32px); }
+h1 { font-size: clamp(2.1rem, 6vw, 3.3rem); letter-spacing: -.035em; line-height: 1.08; margin: 0 0 .9rem; }
+h2 { font-size: 1.3rem; letter-spacing: -.015em; margin: 2.6rem 0 1rem; }
+p { max-width: 66ch; margin: 0 0 1rem; }
+a { color: var(--accent); }
+a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.note { color: var(--muted); font-size: .92rem; }
+.room { display: block; margin: 1.8rem 0 .6rem; border: 1px solid var(--edge); border-radius: 10px; overflow: hidden; background: #0c1421; color: var(--ink); text-decoration: none; }
+.room img { display: block; width: 100%; height: auto; }
+.room span { display: block; padding: .85rem 1.1rem; border-top: 1px solid var(--edge); background: var(--panel); font-weight: 620; }
+.room:hover, .pages a:hover { border-color: var(--accent); }
+.pages { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 12px; padding: 0; margin: 0; list-style: none; }
+.pages a { display: block; height: 100%; padding: 1rem 1.1rem; border: 1px solid var(--edge); border-radius: 10px; background: var(--panel); text-decoration: none; }
+.pages strong { display: block; color: var(--accent); }
+.pages span { color: var(--muted); font-size: .95rem; }
+</style>
+</head>
+<body>
+<main>
+<h1>Walkthrough</h1>
+<p>See where your base stations reach, where your trackers lose wireless samples, and what might be in the way. Walkthrough builds pages like these from an <a href="https://github.com/YusufOzmen01/openhouse">openhouse</a> recording.</p>
+<a class="room" href="room3d.html">
+<img src="room.webp" width="1600" height="1024" alt="3D view of the demo room with device paths, base stations, a possible blocker and an area with higher wireless loss">
+<span>Open the 3D room</span>
+</a>
+<p class="note">The room and the five-minute session are synthetic. No real person or room was recorded.</p>
+<h2>The other pages</h2>
+<ul class="pages">
+<li><a href="occlusion_map.html"><strong>Base-station coverage</strong><span>Which station reached each device, and what might be in the way?</span></a></li>
+<li><a href="loss_map.html"><strong>Wireless loss</strong><span>Which device lost motion samples, when, and where in the room?</span></a></li>
+<li><a href="body_roles.html"><strong>Body roles</strong><span>Which tracker was probably on which body part?</span></a></li>
+</ul>
+<h2>Run it on your own room</h2>
+<p><a href="https://github.com/NexRushVr/walkthrough">Get Walkthrough on GitHub</a>. It runs on your own Windows PC and has no telemetry.</p>
+<p class="note">Walkthrough is an unofficial extension, independent of the openhouse project.</p>
+</main>
+</body>
+</html>
