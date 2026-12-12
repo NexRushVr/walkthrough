@@ -1,6 +1,9 @@
 import json
 import re
 
+import numpy as np
+
+from walkthrough import anonymize, cli
 from fixtures.make_synthetic import DEVICES, STATION
 from test_cli import run_cli
 
@@ -51,3 +54,40 @@ def test_numeric_receiver_label_preserves_report_numbers(run_cli, tmp_path):
     room = (out / 'room3d.html').read_text(encoding='utf-8')
     assert 'const all = \'\';' in room
     assert '"channel":1' in room
+
+
+def test_identifiers_in_any_format_are_replaced(tmp_path):
+    names = {'LHR-QWERTYUIOP': 'Tracker 1', 'VENDOR_puck.7': 'Tracker 2', '31415926': 'Tracker 3',
+             'LHB-XYZ99': 'Base ch 1', 'RADIO-Z': 'Receiver A'}
+    data = {'recording': 'private', 'devices': {name: {'missing': 31415926} for name in names},
+            'note': 'lhr-qwertyuiop near VENDOR_puck.7, then LHR-OTHERUNIT', 'device': '31415926'}
+    (tmp_path / 'extra.json').write_text(json.dumps(data), encoding='utf-8')
+    (tmp_path / 'index.html').write_text('<p>VENDOR_puck.7 LHB-XYZ99 radio-z 31415926 rows</p>', encoding='utf-8')
+    anonymize.apply(tmp_path, names, shared_recording='Shared session')
+    shared = json.loads((tmp_path / 'extra.json').read_bytes())
+    assert set(shared['devices']) == set(names.values())
+    assert shared['devices']['Tracker 1']['missing'] == 31415926
+    assert shared['device'] == 'Tracker 3'
+    assert shared['note'] == 'Tracker 1 near Tracker 2, then Tracker 4'
+    # A numeric serial cannot be told from a count in free text, so numbers there stay as they are.
+    assert (tmp_path / 'index.html').read_text(encoding='utf-8') == '<p>Tracker 2 Base ch 1 Receiver A 31415926 rows</p>'
+
+
+def test_unusual_serial_does_not_reach_the_reports(run_cli, tmp_path, monkeypatch):
+    run, recording, _ = run_cli
+    build = cli.extract.build
+
+    def renamed(*args):
+        cache = build(*args)
+        with np.load(cache) as source:
+            arrays = {name: source[name] for name in source.files}
+        arrays['info'] = np.array(str(arrays['info']).replace(DEVICES[1], 'LHR-ZZTRACKER'))
+        with open(cache, 'wb') as stream:
+            np.savez_compressed(stream, **arrays)
+        return cache
+
+    monkeypatch.setattr(cli.extract, 'build', renamed)
+    out = tmp_path / 'share'
+    assert run(out, '--anonymize') == 0
+    for path in out.iterdir():
+        assert b'zztracker' not in path.read_bytes().lower(), path.name

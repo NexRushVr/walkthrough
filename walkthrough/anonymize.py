@@ -8,7 +8,7 @@ import re
 from . import body_roles, loss_map, occlusion_map, room3d
 from .report import html_page
 
-SERIAL = re.compile(r'LH[RB]-[0-9A-F]{8}|OHDG-[0-9A-Z_-]*', re.IGNORECASE)
+SERIAL = re.compile(r'(?<![0-9A-Z])LH[RB]-[0-9A-Z]{4,}|OHDG-[0-9A-Z_-]*', re.IGNORECASE)
 SLOT = re.compile(r'(?: slot |/)\d+$', re.IGNORECASE)
 ROOM_DATA = re.compile(r'(<script id="room-data" type="application/json">)(.*?)(</script>)', re.DOTALL)
 RECEIVER_FIELDS = {'receiver', 'dongle', 'receiver_slot'}
@@ -43,11 +43,22 @@ def build_mapping(info, loss):
     return label
 
 
+def _identifiers(labels):
+    """Match the session's own identifiers, whatever their format, then any serial-shaped text."""
+    # A short or numeric name such as receiver "0" would also match ordinary report text and numbers.
+    known = sorted((name for name in labels if len(name) >= 4 and not name.isdecimal()), key=len, reverse=True)
+    literal = [rf'(?<![0-9A-Z]){re.escape(name)}(?![0-9A-Z])' for name in known]
+    return re.compile('|'.join([*literal, SERIAL.pattern]), re.IGNORECASE)
+
+
 def apply(out_dir, mapping, *, shared_recording=None):
     """Redact identifiers in the report bundle's UTF-8 JSON and HTML files."""
     out = Path(out_dir)
     labels = {serial.upper(): label for serial, label in mapping.items()}
     used = set(labels.values())
+    identifiers = _identifiers(labels)
+    # Device and station names are also replaced when they are a whole value, even if short or numeric.
+    whole = {name: label for name, label in labels.items() if not label.startswith('Receiver ')}
     generators = {
         'LHR': (f'Tracker {i}' for i in count(1)),
         'LHB': (f'Base {i}' for i in count(1)),
@@ -61,25 +72,28 @@ def apply(out_dir, mapping, *, shared_recording=None):
             used.add(labels[serial])
         return labels[serial]
 
+    def plain(text):
+        return whole.get(text.upper()) or identifiers.sub(label_serial, text)
+
     def receiver(text):
         parts = []
         for part in text.split(' / '):
             slot = SLOT.search(part)
             serial = part[:slot.start()] if slot else part
-            label = labels.get(serial.upper()) or SERIAL.sub(label_serial, serial)
+            label = labels.get(serial.upper()) or identifiers.sub(label_serial, serial)
             parts.append(label + (slot[0] if slot else ''))
         return ' / '.join(parts)
 
     def redact(value, field=None):
         if isinstance(value, dict):
-            key_label = receiver if field in RECEIVER_MAPS else lambda key: SERIAL.sub(label_serial, key)
+            key_label = receiver if field in RECEIVER_MAPS else plain
             return {key_label(key): redact(item, key) for key, item in value.items()}
         if isinstance(value, list):
             if field == 'others':
                 return [[redact(at), redact(dongle, 'dongle')] for at, dongle in value]
             return [redact(item, field) for item in value]
         if isinstance(value, str):
-            return receiver(value) if field in RECEIVER_FIELDS else SERIAL.sub(label_serial, value)
+            return receiver(value) if field in RECEIVER_FIELDS else plain(value)
         return value
 
     def report_data(data):
@@ -110,4 +124,8 @@ def apply(out_dir, mapping, *, shared_recording=None):
             if path.name == 'room3d.html':
                 text = ROOM_DATA.sub(lambda match: match[1] + room3d.script_json(report_data(json.loads(match[2])))
                                      + match[3], text)
-            path.write_bytes(SERIAL.sub(label_serial, text).encode('utf-8'))
+            path.write_bytes(identifiers.sub(label_serial, text).encode('utf-8'))
+
+    for path in sorted((*out.glob('*.json'), *out.glob('*.html'))):
+        if identifiers.search(path.read_text(encoding='utf-8')):
+            raise RuntimeError(f'An identifier is still in {path.name}. The report was not anonymized.')

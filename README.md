@@ -17,7 +17,7 @@ pip install numpy
 python -m walkthrough demo --out demo-report
 ```
 
-Open `demo-report\index.html`. The five-minute session has eleven devices, four base stations, a cabinet that blocks one station, and one part of the room with higher wireless loss.
+Open `demo-report\index.html`. The five-minute session has eleven devices, four base stations, a cabinet that mostly blocks one station, and one part of the room with higher wireless loss.
 
 ## Use your own session
 
@@ -38,7 +38,7 @@ You can also pass a `.lhraw` or `.lhraw.gz` recording with its matching `roommap
 | Page | Question it helps with | Evidence |
 | --- | --- | --- |
 | Body roles | Which tracker was on which body part? | Measured motion and replayed positions. The role and its score are estimates. |
-| Wireless loss | Which device lost motion samples, when, and where in the room? | Gaps in each device's own clock. Receiver direction and high-loss areas are estimates and do not identify a cause. |
+| Wireless loss | Which device lost motion samples, when, and where in the room? | Gaps in each device's own clock, plus receiver link logs when available. The map covers only gaps of 0.2 seconds or less with a known position. Receiver direction and high-loss areas are estimates and do not identify a cause. |
 | Base-station coverage | Which station reached each device, and what might be in the way? | Recorded light hits. Shadows and blockers are modeled for Lighthouse 2.0 stations. |
 | 3D room | Where do paths, coverage, and loss line up? | All of the above in one view. Needs WebGL 2. |
 
