@@ -10,6 +10,11 @@ It is an unofficial extension, independent of the openhouse project.
 
 *Built-in demo. The room and the session are synthetic.*
 
+## Real examples
+
+- **[A dance, replayed](docs/dance-example.md):** a VRChat dance with its tracking, the recording to download, and how the video and tracking were lined up.
+- **[A five-minute session](https://github.com/NexRushVr/walkthrough/releases/tag/example-session-1):** full-body play in a room with seven base stations.
+
 ## Build the demo yourself
 
 The demo needs Python 3.10 or later. It does not need openhouse, a headset, or a recording. Download this repository (**Code > Download ZIP**) and unzip it, or clone it. Then run this in its folder:
