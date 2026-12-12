@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' data:; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<link rel="icon" href="data:,">
+<title>Lighthouse Room Analysis</title>
+<!--
+%%LICENSE%%
+-->
+<style>
+:root {
+  color-scheme: dark;
+  --page: #10151e; --panel: #151d29; --stage: #0c1421; --floor: #142841;
+  --edge: #2c3a4d; --ink: #f0f4fa; --muted: #abbacf; --accent: #92e5ed;
+  --grid: #344863; --grid-major: #577090; --bounds: #6682a6; --station: #f1e3c8;
+  --lit: #53d9ad; --shadow: #9682ff; --probable: #f5a64b; --weak: #e9c486;
+  --loss-low: #215876; --loss-mid: #b96672; --loss-high: #fe8b45; --hot: #ffd68b;
+  --reflection: #ff87d7; --hit: #ffb2e4;
+  --label: #162333ef; --tooltip: #162333fa;
+  font-family: system-ui, "Segoe UI", sans-serif;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --page: #eef2f7; --panel: #fff; --stage: #e6edf6; --floor: #d4e0ef;
+  --edge: #c7d4e4; --ink: #162433; --muted: #4a5e74; --accent: #155b67;
+  --grid: #9cafc5; --grid-major: #728aa9; --bounds: #566f91; --station: #52535d;
+  --lit: #008268; --shadow: #6045c0; --probable: #a95210; --weak: #947337;
+  --loss-low: #9cb9d0; --loss-mid: #be5871; --loss-high: #b63600; --hot: #833005;
+  --reflection: #a22484; --hit: #a61d73;
+  --label: #fffffff0; --tooltip: #fffffff9;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); }
+button, select, input { font: inherit; }
+button, select { color: var(--ink); background: var(--panel); border: 1px solid var(--edge); border-radius: 6px; }
+button { cursor: pointer; }
+button:hover, select:hover { border-color: var(--muted); }
+button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-visible, canvas:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
+button[aria-pressed="true"] { color: var(--accent); background: var(--stage); border-color: var(--accent); }
+button { padding: .38rem .65rem; }
+select { width: 100%; padding: .34rem .4rem; min-width: 0; }
+input { accent-color: var(--accent); margin: 0; width: 1rem; height: 1rem; }
+output { color: var(--muted); }
+h1, h2, p { margin: 0; }
+.header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 15px 25px; border-bottom: 1px solid var(--edge); }
+h1 { font-size: clamp(1.3rem, 2vw, 1.7rem); letter-spacing: -.035em; font-weight: 660; }
+.meta { color: var(--muted); font-size: .81rem; margin-top: .26rem; overflow-wrap: anywhere; }
+.header button { white-space: nowrap; }
+.workspace { display: grid; grid-template-columns: minmax(0, 1fr) 322px; gap: 14px; padding: 14px; min-height: calc(100vh - 85px); align-items: stretch; }
+.viewer, .layers { border: 1px solid var(--edge); background: var(--panel); border-radius: 10px; min-width: 0; }
+.viewer { display: grid; grid-template-rows: auto minmax(390px, 1fr) auto; overflow: hidden; }
+.bar, .help { display: flex; justify-content: space-between; gap: .7rem; align-items: center; padding: .65rem .85rem; font-size: .8rem; }
+.bar { border-bottom: 1px solid var(--edge); }
+.bar strong { font-weight: 610; }
+.preset { display: flex; gap: .35rem; flex-wrap: wrap; }
+.help { color: var(--muted); flex-wrap: wrap; border-top: 1px solid var(--edge); }
+#stage { position: relative; overflow: hidden; min-width: 0; min-height: 0; background: var(--stage); isolation: isolate; }
+#stage canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+#stage canvas:active { cursor: grabbing; }
+.stage-key { position: absolute; top: 12px; left: 14px; right: 14px; display: flex; flex-wrap: wrap; gap: .4rem; pointer-events: none; }
+.stage-key:empty { display: none; }
+.stage-key span, .scene-label { border: 1px solid var(--edge); background: var(--label); border-radius: 5px; padding: .24rem .45rem; font-size: .72rem; }
+.scene-label { position: absolute; top: 0; left: 0; z-index: 1; pointer-events: none; white-space: nowrap; font-weight: 630; }
+.scene-label[data-kind="station"] { color: var(--station); }
+#tip { position: absolute; z-index: 3; max-width: min(390px, 95%); white-space: pre-line; border: 1px solid var(--edge); background: var(--tooltip); border-radius: 6px; padding: .5rem .65rem; color: var(--ink); font-size: .8rem; line-height: 1.45; pointer-events: none; }
+#error { position: absolute; left: 1rem; bottom: 1rem; background: var(--panel); border: 1px solid var(--edge); padding: .75rem; border-radius: 5px; }
+.layers { padding: 0 14px; font-size: .81rem; align-self: start; }
+.layers h2 { font-size: 1rem; font-weight: 650; margin: 0; padding: .9rem 0 .7rem; }
+.layer { border-top: 1px solid var(--edge); padding: .49rem 0 .55rem; }
+.layer-title { display: flex; align-items: center; gap: .48rem; font-weight: 620; width: fit-content; cursor: pointer; }
+.layer p { color: var(--muted); font-size: .75rem; line-height: 1.34; margin-top: .32rem; }
+.filter { display: grid; grid-template-columns: 56px minmax(0, 1fr); align-items: center; gap: .55rem; margin-top: .45rem; color: var(--muted); }
+.swatches { display: flex; flex-wrap: wrap; gap: .25rem .7rem; margin-top: .38rem; color: var(--muted); }
+.swatches span, .device-key li { display: flex; align-items: center; gap: .35rem; }
+.swatch { display: inline-block; width: .65rem; height: .65rem; border-radius: 2px; background: var(--swatch); flex: 0 0 auto; }
+.swatch.outline { background: transparent; border: 1.5px solid var(--swatch); }
+.scale { height: .4rem; margin-top: .45rem; border-radius: 8px; background: linear-gradient(90deg, var(--loss-low), var(--loss-mid), var(--loss-high)); }
+.scale-label { display: flex; justify-content: space-between; color: var(--muted); font-size: .72rem; margin-top: .17rem; }
+.device-key { margin: .4rem 0 0; color: var(--muted); }
+.device-key summary { cursor: pointer; width: fit-content; }
+.device-key ul { padding: 0; margin: .35rem 0 0; list-style: none; }
+.device-key li { margin-top: .24rem; justify-content: flex-start; }
+.device-key li span:last-child { margin-left: auto; font-variant-numeric: tabular-nums; font-size: .71rem; }
+.evidence { color: var(--muted); border-top: 1px solid var(--edge); padding: .66rem 0 .8rem; line-height: 1.42; font-size: .75rem; }
+.evidence p + p { margin-top: .35rem; }
+.evidence strong { color: var(--ink); }
+@media (max-width: 800px) {
+  .workspace { grid-template-columns: 1fr; padding: 9px; gap: 9px; }
+  .header { padding: 13px 12px; }
+  .viewer { grid-template-rows: auto minmax(350px, 59vh) auto; }
+}
+</style>
+<script type="importmap">%%IMPORTS%%</script>
+</head>
+<body>
+<header class="header">
+  <div>
+    <h1>Lighthouse Room Analysis</h1>
+    <p class="meta" id="recording"></p>
+  </div>
+  <button id="theme" type="button" aria-pressed="false">Light theme</button>
+</header>
+<main class="workspace">
+  <section class="viewer" aria-label="Interactive 3D room">
+    <div class="bar"><strong>Room view</strong>
+      <div class="preset" role="group" aria-label="Camera preset">
+        <button type="button" data-camera="free" aria-pressed="true">Free</button>
+        <button type="button" data-camera="top" aria-pressed="false">Top</button>
+        <button type="button" data-camera="side" aria-pressed="false">Side</button>
+      </div>
+    </div>
+    <div id="stage">
+      <div class="stage-key" id="stage-key"></div>
+      <div id="tip" role="tooltip" hidden></div>
+      <p id="error" role="status">Loading the room view…</p>
+    </div>
+    <div class="help"><span>Drag to orbit · right-drag to pan · scroll to zoom · double-click to fit</span>
+      <output id="floor"></output>
+    </div>
+  </section>
+  <aside class="layers" aria-labelledby="layer-heading">
+    <h2 id="layer-heading">Layers and legend</h2>
+    <section class="layer">
+      <label class="layer-title"><input type="checkbox" data-layer="room" checked> Floor and room bounds</label>
+      <p id="floor-note"></p>
+    </section>
+    <section class="layer">
+      <label class="layer-title"><input type="checkbox" data-layer="stations" checked> Base stations and facing</label>
+      <label class="layer-title" style="margin-top: .35rem"><input type="checkbox" data-layer="fov"> FOV frustums</label>
+      <p>Local −Z faces forward. FOV guide ±80° H / ±57.5° V.</p>
+    </section>
+    <section class="layer">
+      <label class="layer-title"><input type="checkbox" data-layer="coverage" checked> Optical coverage</label>
+      <label class="filter">Base <select id="base"></select></label>
+      <div class="swatches">
+        <span><i class="swatch" style="--swatch: var(--lit)"></i>Lit</span>
+        <span><i class="swatch" style="--swatch: var(--shadow)"></i>Shadow / cold zone</span>
+      </div>
+      <p id="coverage-note"></p>
+    </section>
+    <section class="layer">
+      <label class="layer-title"><input type="checkbox" data-layer="blockers" checked> Carved blockers</label>
+      <div class="swatches">
+        <span><i class="swatch" style="--swatch: var(--probable)"></i>Probable</span>
+        <span><i class="swatch outline" style="--swatch: var(--weak)"></i>Weak</span>
+      </div>
+      <p id="blocker-note"></p>
+    </section>
+    <section class="layer">
+      <label class="layer-title"><input type="checkbox" data-layer="radio" checked> Radio loss / hot zones</label>
+      <label class="filter">Signal <select id="signal"></select></label>
+      <label class="filter">Device <select id="radio-device"></select></label>
+      <div class="scale" aria-hidden="true"></div>
+      <div class="scale-label"><span>0%</span><span id="loss-max"></span></div>
+      <div class="swatches"><span><i class="swatch outline" style="--swatch: var(--hot)"></i>Hotspot flagged by tool</span></div>
+      <p id="radio-note"></p>
+    </section>
+    <section class="layer">
+      <label class="layer-title"><input type="checkbox" data-layer="paths" checked> Device paths</label>
+      <label class="filter">Device <select id="path-device"></select></label>
+      <details class="device-key"><summary>Body roles and colors</summary><ul id="path-key"></ul></details>
+    </section>
+    <section class="layer">
+      <label class="layer-title"><input type="checkbox" data-layer="reflections" checked> Reflections</label>
+      <div class="swatches">
+        <span><i class="swatch outline" style="--swatch: var(--reflection)"></i>Fitted surface</span>
+        <span><i class="swatch" style="--swatch: var(--hit)"></i>Hit location</span>
+      </div>
+      <p id="reflection-note"></p>
+    </section>
+    <div class="evidence">
+      <p><strong>Measured</strong> Recorded light observations and radio counters or link diagnostics.</p>
+      <p><strong>Inferred</strong> Replay poses and room bounds, sweep expectations, classifications, blockers, hotspot flags, body roles and reflection geometry.</p>
+    </div>
+  </aside>
+</main>
+<script id="room-data" type="application/json">%%DATA%%</script>
+<script type="module">%%SCRIPT%%</script>
+</body>
+</html>

@@ -1,0 +1,197 @@
+"""Shared cache, geometry and self-contained HTML report helpers."""
+from html import escape
+import ctypes
+import json
+import math
+import os
+
+import numpy as np
+
+
+def lower_priority():
+    """Run local Windows analysis at BelowNormal and verify the priority."""
+    if os.name != 'nt':
+        return
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.SetPriorityClass.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel.GetPriorityClass.argtypes = (wintypes.HANDLE,)
+    process = kernel.GetCurrentProcess()
+    below_normal = 0x4000
+    if not kernel.SetPriorityClass(process, below_normal) or kernel.GetPriorityClass(process) != below_normal:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def quat_to_matrix(q):
+    q = np.asarray(q, dtype=np.float64)
+    q = q / np.linalg.norm(q, axis=-1, keepdims=True)
+    w, x, y, z = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
+    r = np.empty(q.shape[:-1] + (3, 3))
+    r[..., 0, 0] = 1 - 2 * (y * y + z * z)
+    r[..., 0, 1] = 2 * (x * y - w * z)
+    r[..., 0, 2] = 2 * (x * z + w * y)
+    r[..., 1, 0] = 2 * (x * y + w * z)
+    r[..., 1, 1] = 1 - 2 * (x * x + z * z)
+    r[..., 1, 2] = 2 * (y * z - w * x)
+    r[..., 2, 0] = 2 * (x * z - w * y)
+    r[..., 2, 1] = 2 * (y * z + w * x)
+    r[..., 2, 2] = 1 - 2 * (x * x + y * y)
+    return r
+
+
+def load(path, *fields):
+    with np.load(path, allow_pickle=False) as f:
+        info = json.loads(str(f['info']))
+        return info, {k: f[k] for k in fields}
+
+
+def good_poses(pos, kind, bases):
+    """Keep only direct fresh poses and exclude positions far outside the solved room."""
+    if not len(bases):
+        return (kind == 1) & np.isfinite(pos).all(axis=-1)
+    lo = bases.min(axis=0) - [2., 4., 2.]
+    hi = bases.max(axis=0) + [2., 1.5, 2.]
+    return (kind == 1) & np.isfinite(pos).all(axis=-1) & ((lo <= pos) & (pos <= hi)).all(axis=-1)
+
+
+def pct(n, d):
+    return round(100 * float(n) / float(d), 4) if d else None
+
+
+def angle(v):
+    """Room bearing: 0 along -z, 90 along +x."""
+    return np.arctan2(v[..., 0], -v[..., 1])
+
+
+def wrap(a):
+    return (a + np.pi) % (2 * np.pi) - np.pi
+
+
+def deg(a):
+    return round(float(np.degrees(a)) % 360, 2)
+
+
+def groups(indices, *values):
+    keys, inverse = np.unique(indices, axis=0, return_inverse=True)
+    return keys, [np.bincount(inverse, weights=v, minlength=len(keys)).astype(int) for v in values]
+
+
+def walk_voxels(start, end, size):
+    """3D grid traversal on a segment. Excludes the base and the observed endpoint voxels."""
+    start, end = np.asarray(start) / size, np.asarray(end) / size
+    cell, stop = np.floor(start).astype(int), np.floor(end).astype(int)
+    step = np.sign(end - start).astype(int)
+    delta = np.divide(1, abs(end - start), out=np.full(3, np.inf), where=step != 0)
+    face = np.where(step > 0, cell + 1, cell)
+    t = np.divide(face - start, end - start, out=np.full(3, np.inf), where=step != 0)
+    while not np.array_equal(cell, stop):
+        active = cell != stop
+        crossing = np.min(t[active])
+        axes = active & (t <= crossing + 1e-10)
+        cell[axes] += step[axes]
+        t[axes] += delta[axes]
+        if not np.array_equal(cell, stop):
+            yield tuple(map(int, cell))
+
+
+def fmt(x, places=2):
+    return '—' if x is None else f'{x:,.{places}f}'
+
+
+def table(head, rows):
+    header = ''.join(f'<th scope="col">{escape(str(h))}</th>' for h in head)
+    body = ''.join('<tr>' + ''.join(f'<td>{escape(str(v))}</td>' for v in row) + '</tr>' for row in rows)
+    return f'<div class="scroll"><table><thead><tr>{header}</tr></thead><tbody>{body}</tbody></table></div>'
+
+
+def map_svg(series, markers, labels, flip_y=False):
+    """Scaled engineering drawing. Series contain (x, y, width, opacity, hover text)."""
+    xy = [(x, y) for _, pts in series for x, y, _, _, _ in pts] + [(x, y) for x, y, _ in markers]
+    if not xy:
+        return '<p>No positions passed the coverage checks.</p>'
+    a = np.asarray(xy)
+    lo, hi = a.min(axis=0) - 0.35, a.max(axis=0) + 0.35
+    scale = min(540 / (hi[0] - lo[0]), 330 / (hi[1] - lo[1]))
+    width, height = (hi - lo) * scale
+
+    def px(x):
+        return (x - lo[0]) * scale + 54
+
+    def py(y):
+        return (hi[1] - y if flip_y else y - lo[1]) * scale + 26
+
+    parts = [f'<svg class="map" role="img" aria-label="{escape(" and ".join(labels))}" '
+             f'viewBox="0 0 {width + 90:.1f} {height + 73:.1f}">']
+    step = max(0.5, math.ceil(max(hi - lo) / 10))
+    for x in np.arange(math.ceil(lo[0] / step) * step, hi[0], step):
+        at = px(x)
+        parts.append(f'<path d="M{at:.1f},26 v{height:.1f}"/><text x="{at:.1f}" y="{height+43:.1f}" '
+                     f'text-anchor="middle">{x:g}</text>')
+    for y in np.arange(math.ceil(lo[1] / step) * step, hi[1], step):
+        at = py(y)
+        parts.append(f'<path d="M54,{at:.1f} h{width:.1f}"/><text x="47" y="{at+4:.1f}" '
+                     f'text-anchor="end">{y:g}</text>')
+    for style, pts in series:
+        for x, y, size, opacity, description in pts:
+            side = scale * size
+            parts.append(f'<rect class="{style}" x="{px(x)-side/2:.1f}" y="{py(y)-side/2:.1f}" '
+                         f'width="{side:.1f}" height="{side:.1f}" opacity="{opacity:.2f}">'
+                         f'<title>{escape(description)}</title></rect>')
+    for x, y, label in markers:
+        parts.append(f'<circle class="base" cx="{px(x):.1f}" cy="{py(y):.1f}" r="5">'
+                     f'<title>{escape(label)}</title></circle><text class="base-label" x="{px(x)+8:.1f}" '
+                     f'y="{py(y)-7:.1f}">{escape(label)}</text>')
+    parts.append(f'<text x="{width/2+54:.1f}" y="{height+65:.1f}" text-anchor="middle">{escape(labels[0])}</text>'
+                 f'<text x="10" y="16">{escape(labels[1])}</text></svg>')
+    return ''.join(parts)
+
+
+STYLE = '''
+:root{color-scheme:light;--bg:#f6f6f1;--card:#fff;--ink:#172520;--muted:#485955;--line:#d4ddd7;
+--visited:#617985;--blue:#0b70a8;--hot:#bb410f;--lit:#188260;--block:#8121ac}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#101916;--card:#19241f;
+--ink:#e3eee9;--muted:#b1c1b9;--line:#42524b;--visited:#a1b4c2;--blue:#64c9f5;--hot:#ff9a62;--lit:#6fd9a1;--block:#dda3ff}}
+:root[data-theme=dark]{color-scheme:dark;--bg:#101916;--card:#19241f;--ink:#e3eee9;--muted:#b1c1b9;--line:#42524b;
+--visited:#a1b4c2;--blue:#64c9f5;--hot:#ff9a62;--lit:#6fd9a1;--block:#dda3ff}
+*{box-sizing:border-box}body{margin:auto;max-width:1120px;padding:24px;background:var(--bg);color:var(--ink);
+font:16px/1.5 system-ui,sans-serif}h1,h2,h3{line-height:1.2}h1{font-size:clamp(28px,6vw,44px);margin:25px 0 8px}
+p{max-width:85ch}.sub{margin:0;color:var(--muted)}button{float:right;cursor:pointer;border:1px solid var(--line);
+border-radius:6px;color:var(--ink);background:var(--card);padding:7px 12px;font:inherit}
+section,details{padding:14px 18px;margin:16px 0;border:1px solid var(--line);border-radius:8px;background:var(--card)}
+summary{cursor:pointer;font-weight:650}h2,h3{margin-top:12px}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;
+font-size:.92rem;font-variant-numeric:tabular-nums}th,td{padding:6px 9px;border-bottom:1px solid var(--line);text-align:left}
+th{white-space:nowrap}.maps{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(400px,100%),1fr));gap:12px}
+.map{width:100%;max-height:430px}.map text{font:12px system-ui;fill:var(--muted)}.map path{fill:none;stroke:var(--line)}
+.map .base-label{paint-order:stroke;stroke:var(--card);stroke-width:3px}.base{fill:var(--ink)}.visit{fill:var(--visited)}
+.loss{fill:var(--blue)}.shadow,.hot{fill:var(--hot)}.lit{fill:var(--lit)}.block{fill:var(--block)}
+.key{display:inline-block;width:.8em;height:.8em;margin-left:.6em;border-radius:2px}.plots{margin-top:10px}
+'''
+
+
+def html_page(title, recording, body):
+    return f'''<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>{escape(title)}</title>
+<style>{STYLE}</style><body><button id="theme" type="button">Toggle theme</button>
+<header><h1>{escape(title)}</h1><p class="sub">{escape(recording)}</p></header>
+<main>{body}</main><script>
+document.getElementById('theme').onclick=()=>{{
+const e=document.documentElement;
+const dark=e.dataset.theme?e.dataset.theme==='dark':matchMedia('(prefers-color-scheme:dark)').matches;
+e.dataset.theme=dark?'light':'dark';
+}};
+</script></body></html>'''
+
+
+def write_report(out, stem, title, data, body, *, replace=False):
+    out.mkdir(parents=True, exist_ok=True)
+    data_path, page_path = (out / f'{stem}.{ext}' for ext in ('json', 'html'))
+    if not replace and (data_path.exists() or page_path.exists()):
+        raise FileExistsError(f'{stem} outputs exist in {out}; choose a new output directory')
+    mode = 'w' if replace else 'x'
+    with data_path.open(mode, encoding='utf-8') as output:
+        output.write(json.dumps(data, allow_nan=False, separators=(',', ':')) + '\n')
+    with page_path.open(mode, encoding='utf-8') as output:
+        output.write(html_page(title, data['recording'], body))
+    return data_path

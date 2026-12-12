@@ -1,0 +1,445 @@
+"""Take in an openhouse capture and run lhtool in an isolated scratch folder."""
+
+import ctypes
+from ctypes import wintypes
+from dataclasses import dataclass
+import hashlib
+import json
+import math
+import os
+from pathlib import Path, PureWindowsPath
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+from .recording import open_lhraw
+
+
+CAPTURE_SUFFIXES = ('.lhraw', '.lhraw.gz')
+GB = 10 ** 9
+SCRATCH_BYTES_PER_HOUR = 2.2 * GB
+BELOW_NORMAL = 0x00004000 if os.name == 'nt' else 0
+NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+STEAMVR_MESSAGE = 'SteamVR is running (vrserver.exe). Exit SteamVR before replaying.'
+
+
+class RoomChanged(RuntimeError):
+    """The real room changed while the offline replay was running."""
+
+
+class SteamVRRunning(RuntimeError):
+    """SteamVR is active, so an offline replay cannot continue."""
+
+
+class InsufficientSpace(OSError):
+    """The scratch volume has less than the estimated space needed."""
+
+
+class RunCancelled(RuntimeError):
+    """The caller cancelled before the reports were published."""
+
+
+def check_cancel(cancel):
+    if cancel is not None and cancel():
+        raise RunCancelled('Cancelled')
+
+
+@dataclass(frozen=True)
+class Inputs:
+    recording: Path
+    room: Path
+    driver_log: Path | None = None
+
+
+@dataclass(frozen=True)
+class ReplayResult:
+    trace: Path
+    roommap: Path
+    stdout: Path
+
+
+def _local_appdata():
+    return Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local')
+
+
+def _real_room():
+    return Path(os.environ.get('APPDATA') or Path.home() / 'AppData' / 'Roaming') / 'lh'
+
+
+def _physical_entry(path, kind):
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    if kind(info.st_mode) and not getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return info
+    return None
+
+
+def _downloaded_lhtool(downloads):
+    if not _physical_entry(downloads, stat.S_ISDIR):
+        return None
+    releases = []
+    try:
+        for folder in downloads.glob('openhouse*'):
+            if info := _physical_entry(folder, stat.S_ISDIR):
+                releases.append((info.st_mtime_ns, folder))
+    except OSError:
+        return None
+    for _, folder in sorted(releases, reverse=True):
+        apps = folder / 'apps'
+        candidate = apps / 'lhtool.exe'
+        if _physical_entry(apps, stat.S_ISDIR) and _physical_entry(candidate, stat.S_ISREG):
+            return candidate.resolve()
+    return None
+
+
+def find_lhtool(explicit: Path | None = None) -> Path:
+    """Use an explicit file or search install locations, PATH, and unpacked Downloads."""
+    if explicit is not None:
+        candidate = Path(explicit).expanduser()
+        if candidate.is_file():
+            return candidate.resolve()
+        raise FileNotFoundError(f'The specified lhtool executable was not found: {candidate}')
+
+    local = _local_appdata()
+    installs = [local / 'openhouse' / 'package', local / 'openhouse', local / 'Programs' / 'openhouse']
+    if home := os.environ.get('OPENHOUSE_HOME'):
+        installs.insert(0, Path(home))
+    installs.extend(Path(os.environ[key]) / 'openhouse'
+                    for key in ('ProgramFiles', 'ProgramFiles(x86)') if os.environ.get(key))
+    candidates = [root / 'apps' / 'lhtool.exe' for root in installs]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+
+    path = os.environ.get('PATH', '')
+    entries = [Path(entry.strip('"')) for entry in path.split(os.pathsep) if entry.strip('"')]
+    # Python 3.10's shutil.which implicitly adds the current directory on Windows.
+    for entry in entries:
+        candidate = entry / 'lhtool.exe'
+        if candidate.is_file():
+            return candidate.resolve()
+
+    downloads = Path.home() / 'Downloads'
+    if candidate := _downloaded_lhtool(downloads):
+        print(f'Using lhtool.exe from the unpacked openhouse release at {candidate}', file=sys.stderr)
+        return candidate
+
+    searched = ', '.join(str(candidate) for candidate in candidates)
+    pattern = downloads / 'openhouse*' / 'apps' / 'lhtool.exe'
+    raise FileNotFoundError(
+        f'lhtool.exe was not found. Searched {searched}, PATH ({path or "empty"}), and {pattern}. '
+        "openhouse's installer does not keep lhtool.exe; it is in the release zip (apps\\lhtool.exe). "
+        'Unzip it and pass --lhtool PATH.')
+
+
+def _capture_stem(name):
+    for suffix in reversed(CAPTURE_SUFFIXES):
+        if name.lower().endswith(suffix):
+            return name[:-len(suffix)]
+    return None
+
+
+def _first_file(candidates):
+    return next((candidate for candidate in candidates if candidate.is_file()), None)
+
+
+def intake(path, *, scratch: Path | None = None, cancel=None) -> Inputs:
+    """Locate a capture and room map, or extract the selected bug-report members."""
+    path = Path(path).expanduser().resolve(strict=True)
+    if path.suffix.lower() == '.zip':
+        try:
+            with zipfile.ZipFile(path) as archive:
+                return _intake_zip(archive, scratch, cancel)
+        except zipfile.BadZipFile as error:
+            raise ValueError(f'Invalid bug-report zip: {path}') from error
+
+    stem = _capture_stem(path.name)
+    if stem is None or not path.is_file():
+        raise ValueError('Select an .lhraw recording or an openhouse bug-report zip.')
+    folder = path.parent
+    rooms = [folder / 'roommap.json', folder / 'config' / 'roommap.json']
+    logs = [folder / (stem + '.driver.jsonl.gz'), folder / 'vrserver.txt', folder / 'steamvr' / 'vrserver.txt']
+    if folder.name.lower() == 'recording':
+        rooms.append(folder.parent / 'config' / 'roommap.json')
+        logs.append(folder.parent / 'steamvr' / 'vrserver.txt')
+    room = _first_file(rooms)
+    if room is None:
+        raise ValueError('Missing roommap.json. Put the matching roommap.json beside the recording '
+                         'or select a bug-report zip that includes config/roommap.json.')
+    return Inputs(path, room, _first_file(logs))
+
+
+def _copy(reader, writer, cancel):
+    if cancel is None:
+        shutil.copyfileobj(reader, writer)
+        return
+    for chunk in iter(lambda: reader.read(1 << 20), b''):
+        check_cancel(cancel)
+        writer.write(chunk)
+
+
+def _intake_zip(archive, scratch, cancel):
+    members = {item.filename: item for item in archive.infolist() if not item.is_dir()}
+    captures = [item for item in members if item.startswith('recording/') and item.count('/') == 1
+                and _capture_stem(item.split('/')[1])]
+    if not captures:
+        raise ValueError('The bug-report zip is missing recording/*.lhraw. Export a bug report with a recording included.')
+    if len(captures) > 1:
+        raise ValueError('The bug-report zip contains several recordings. Extract the intended recording and its room map.')
+    room = 'config/roommap.json'
+    if room not in members:
+        raise ValueError('The bug-report zip is missing config/roommap.json. Export a bug report with its saved room map.')
+
+    capture = captures[0]
+    filename = capture.split('/')[1]
+    if not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*', filename) or PureWindowsPath(filename).is_reserved():
+        raise ValueError('The recording name in the bug-report zip is invalid.')
+    sidecar = _capture_stem(filename) + '.driver.jsonl.gz'
+    logs = [(f'recording/{sidecar}', sidecar), ('steamvr/vrserver.txt', 'vrserver.txt'),
+            ('steamvr/vrserver.previous.txt', 'vrserver.previous.txt')]
+    log = next(((source, name) for source, name in logs if source in members), None)
+    selected = [(capture, filename), (room, 'roommap.json')]
+    if log is not None:
+        selected.append(log)
+    parent = _scratch_location(scratch)
+    _require_space(parent, sum(members[name].file_size for name, _ in selected))
+    target = _new_scratch(parent, 'intake-')
+    for source, name in selected:
+        with archive.open(members[source]) as reader, (target / name).open('xb') as writer:
+            _copy(reader, writer, cancel)
+    return Inputs(target / filename, target / 'roommap.json', target / log[1] if log else None)
+
+
+def estimate_scratch_bytes(seconds: float) -> int:
+    """Estimate replay output space, with recording and room copies counted separately."""
+    return math.ceil(seconds / 3600 * SCRATCH_BYTES_PER_HOUR)
+
+
+def _duration(path, cancel):
+    start, end = math.inf, -math.inf
+    for index, event in enumerate(open_lhraw(path)):
+        if cancel is not None and index % 4096 == 0:
+            check_cancel(cancel)
+        if event[0] == 'report':
+            timestamp = event[1]
+            start, end = min(start, timestamp), max(end, timestamp)
+    if start == math.inf:
+        raise ValueError('The recording contains no reports. Select a recording with captured tracking data.')
+    duration = end - start
+    if not math.isfinite(duration):
+        raise ValueError('The recording timestamps do not give a valid duration.')
+    return duration
+
+
+def _scratch_location(scratch):
+    location = Path(scratch if scratch is not None else tempfile.gettempdir()).expanduser().resolve()
+    local = _local_appdata()
+    protected = [_real_room(), local / 'openhouse', local / 'openvr']
+    protected.extend(Path(os.environ[key]) / 'Steam' / 'config'
+                     for key in ('ProgramFiles', 'ProgramFiles(x86)') if os.environ.get(key))
+    protected.extend(Path(os.environ[key]) / suffix for key, suffix in (
+        ('LH_STEAM_ROOT', 'config'), ('LH_STEAM_CONFIG_DIR', ''), ('STEAMVR_PATH', 'config')) if os.environ.get(key))
+    try:
+        vrpaths = json.loads((local / 'openvr' / 'openvrpaths.vrpath').read_text(encoding='utf-8-sig'))
+        if isinstance(vrpaths, dict) and isinstance(vrpaths.get('config'), list):
+            protected.extend(Path(path) for path in vrpaths['config'] if isinstance(path, str) and path)
+    except (OSError, ValueError):
+        pass
+    if any(location.is_relative_to(root.resolve()) for root in protected):
+        raise ValueError('Choose a scratch folder outside the live openhouse and SteamVR data folders.')
+    return location
+
+
+def _require_space(location, needed):
+    existing = next(path for path in (location, *location.parents) if path.exists())
+    free = shutil.disk_usage(existing).free
+    if free < needed:
+        raise InsufficientSpace(f'Scratch at {location} needs {needed / GB:.2f} GB but has {free / GB:.2f} GB free. '
+                                'Choose a scratch folder on a drive with more free space.')
+
+
+def _new_scratch(parent, prefix):
+    parent.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
+
+
+def _offline_env(directory):
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith(('LH_', 'OPENHOUSE_'))}
+    for key, sub in (('APPDATA', 'appdata'), ('LOCALAPPDATA', 'localappdata'),
+                     ('TEMP', 'temp'), ('TMP', 'temp'), ('TMPDIR', 'temp'),
+                     ('LH_STEAM_ROOT', 'steam'), ('LH_STEAM_CONFIG_DIR', 'steam/config'),
+                     ('STEAMVR_PATH', 'no-steamvr')):
+        path = directory / sub
+        path.mkdir(parents=True, exist_ok=True)
+        env[key] = str(path)
+    env.update(LH_NO_STOCK_HMD='1', LH_TELEMETRY_PORT='0', LH_NO_BASESTATION_POWER='1')
+    return env
+
+
+def _room_snapshot(root):
+    """Hash each file and record its mtime, leaving reparse points untraversed."""
+    snapshot = {}
+    pending = [root]
+    while pending:
+        path = pending.pop()
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if path != root:
+                raise
+            return {}
+        rel = path.relative_to(root)
+        if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            if path == root:
+                raise OSError(f'Cannot verify the real room folder through a link: {root}')
+            snapshot[rel] = ('link', info.st_mtime_ns)
+        elif stat.S_ISDIR(info.st_mode):
+            snapshot[rel] = ('directory',)
+            pending.extend(path.iterdir())
+        elif stat.S_ISREG(info.st_mode):
+            digest = hashlib.sha256()
+            with path.open('rb') as stream:
+                for chunk in iter(lambda: stream.read(1 << 20), b''):
+                    digest.update(chunk)
+            snapshot[rel] = (digest.hexdigest(), info.st_size, info.st_mtime_ns)
+        else:
+            raise OSError(f'Cannot verify the real room entry: {path}')
+    return snapshot
+
+
+def _vrserver_running():
+    if os.name != 'nt':
+        return False
+
+    class ProcessEntry(ctypes.Structure):
+        _fields_ = [('size', wintypes.DWORD), ('usage', wintypes.DWORD), ('pid', wintypes.DWORD),
+                    ('heap', ctypes.c_size_t), ('module', wintypes.DWORD), ('threads', wintypes.DWORD),
+                    ('parent', wintypes.DWORD), ('priority', wintypes.LONG), ('flags', wintypes.DWORD),
+                    ('exe', wintypes.WCHAR * 260)]
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    snapshot = kernel.CreateToolhelp32Snapshot
+    snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+    snapshot.restype = wintypes.HANDLE
+    first, advance = kernel.Process32FirstW, kernel.Process32NextW
+    for function in (first, advance):
+        function.argtypes = (wintypes.HANDLE, ctypes.POINTER(ProcessEntry))
+        function.restype = wintypes.BOOL
+    close = kernel.CloseHandle
+    close.argtypes = (wintypes.HANDLE,)
+    close.restype = wintypes.BOOL
+
+    handle = snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        entry = ProcessEntry(size=ctypes.sizeof(ProcessEntry))
+        found = first(handle, ctypes.byref(entry))
+        while found:
+            if entry.exe.casefold() == 'vrserver.exe':
+                return True
+            found = advance(handle, ctypes.byref(entry))
+        if ctypes.get_last_error() != 18:  # ERROR_NO_MORE_FILES
+            raise ctypes.WinError(ctypes.get_last_error())
+        return False
+    finally:
+        close(handle)
+
+
+def _check_steamvr():
+    if _vrserver_running():
+        raise SteamVRRunning(STEAMVR_MESSAGE)
+
+
+def _tool_command(lhtool):
+    # Explicit Python stand-ins let the runner be tested with the same subprocess path.
+    return [sys.executable, str(lhtool)] if lhtool.suffix.lower() == '.py' else [str(lhtool)]
+
+
+def _run_session(command, directory, env, stdout, stderr, cancel):
+    with stdout.open('xb') as out, stderr.open('xb') as err:
+        _check_steamvr()
+        check_cancel(cancel)
+        with subprocess.Popen(command, cwd=directory, env=env, stdout=out, stderr=err,
+                              creationflags=BELOW_NORMAL | NO_WINDOW) as process:
+            try:
+                while True:
+                    try:
+                        return process.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        _check_steamvr()
+                        check_cancel(cancel)
+            except BaseException:
+                if process.poll() is None:
+                    process.terminate()
+                raise
+
+
+def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None) -> ReplayResult:
+    """Replay a capture and return its scratch outputs only after the guard passes."""
+    _check_steamvr()
+    check_cancel(cancel)
+    tool = find_lhtool(lhtool)
+    location = _scratch_location(scratch)
+    needed = estimate_scratch_bytes(_duration(inputs.recording, cancel))
+    needed += inputs.recording.stat().st_size + inputs.room.stat().st_size
+    _require_space(location, needed)
+
+    directory = _new_scratch(location, 'replay-')
+    capture = directory / inputs.recording.name
+    result = ReplayResult(directory / 'trace.jsonl', directory / 'roommap.json', directory / 'stdout.jsonl')
+    stderr = directory / 'stderr.txt'
+    if cancel is None:
+        shutil.copyfile(inputs.recording, capture)
+    else:
+        with inputs.recording.open('rb') as reader, capture.open('xb') as writer:
+            _copy(reader, writer, cancel)
+    shutil.copyfile(inputs.room, result.roommap)
+    command = _tool_command(tool) + ['session', str(capture), '--rate', '20', '--trace', str(result.trace),
+                                    '--room', str(result.roommap), '--steam-db', '-', '--preinit', '-',
+                                    '--smoothing', '0.06']
+    env = _offline_env(directory)
+    real_room = _real_room()
+    before = _room_snapshot(real_room)
+    guard_message = f'the real {real_room} changed during the replay: stop and check'
+    try:
+        exit_code = _run_session(command, directory, env, result.stdout, stderr, cancel)
+    finally:
+        try:
+            after = _room_snapshot(real_room)
+        except OSError as error:
+            raise RoomChanged(guard_message) from error
+        if before != after:
+            raise RoomChanged(guard_message)
+    _check_steamvr()
+    check_cancel(cancel)
+    if exit_code:
+        raise RuntimeError(f'lhtool exited with {exit_code}; see {stderr}')
+    if not result.trace.is_file() or not result.roommap.is_file():
+        raise RuntimeError(f'lhtool did not leave both trace.jsonl and roommap.json; see {stderr}')
+    return result
+
+
+def capabilities(lhtool: Path, *, scratch: Path | None = None) -> set[str]:
+    """Read the optional capability response, with stock lhtool's usage as a fallback."""
+    tool = Path(lhtool).expanduser().resolve(strict=True)
+    directory = _new_scratch(_scratch_location(scratch), 'capabilities-')
+    result = subprocess.run(_tool_command(tool) + ['capabilities'], cwd=directory, env=_offline_env(directory),
+                            capture_output=True, text=True, errors='replace', timeout=30, creationflags=BELOW_NORMAL)
+    if result.returncode == 0:
+        try:
+            response = json.loads(result.stdout)
+        except ValueError:
+            response = None
+        features = response.get('capabilities') if isinstance(response, dict) else response
+        if isinstance(features, list) and all(isinstance(feature, str) for feature in features):
+            return set(features)
+    if 'lhtool session' in result.stdout + result.stderr:
+        return {'replay'}
+    raise RuntimeError(f'Could not determine replay capabilities for {tool}.')

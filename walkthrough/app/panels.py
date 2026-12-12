@@ -1,0 +1,228 @@
+"""Render a completed Walkthrough report in the desktop tabs."""
+
+from dataclasses import dataclass
+import json
+
+from imgui_bundle import imgui, implot
+import numpy as np
+
+from walkthrough.anonymize import ROOM_DATA
+from walkthrough.report import pct
+
+from . import theme, view3d
+
+
+@dataclass
+class PanelData:
+    body: dict
+    radio: dict
+    coverage: dict
+    room: dict
+    timelines: dict
+
+    @classmethod
+    def load(cls, result):
+        body, radio, coverage = (json.loads((result.out / name).read_bytes()) for name in
+                                 ('body_roles.json', 'loss_map.json', 'occlusion_map.json'))
+        embedded = ROOM_DATA.search((result.out / 'room3d.html').read_text(encoding='utf-8'))
+        if embedded is None:
+            raise ValueError('The 3D report is missing its room data.')
+        room = json.loads(embedded[2])
+        timelines = {}
+        for serial, row in radio['devices'].items():
+            bins = row['time_counts']
+            seconds = np.array([i * radio['time_bin_s'] for i, _, _ in bins], dtype=float)
+            loss = np.array([float('nan') if not received + missing else pct(missing, received + missing)
+                             for _, received, missing in bins], dtype=float)
+            timelines[serial] = seconds, loss
+        return cls(body, radio, coverage, room, timelines)
+
+
+def _table(name, columns, rows):
+    if imgui.begin_table(name, len(columns), theme.TABLE_FLAGS):
+        for column in columns:
+            imgui.table_setup_column(column)
+        imgui.table_headers_row()
+        for row in rows:
+            imgui.table_next_row()
+            for item in row:
+                imgui.table_next_column()
+                imgui.text_unformatted(str(item))
+        imgui.end_table()
+
+
+def _number(value, unit='', digits=1):
+    return f'{value:.{digits}f}{unit}' if value is not None else '-'
+
+
+def overview(app):
+    imgui.begin_disabled(app.busy or app.dialog is not None)
+    if imgui.button('Open recording or bug report'):
+        app.pick_recording()
+    imgui.same_line()
+    if imgui.button('Open recordings folder'):
+        app.open_folder(app.recordings)
+    if imgui.button('Choose lhtool.exe'):
+        app.pick_lhtool()
+    imgui.same_line()
+    if imgui.button('Choose reflections JSON'):
+        app.pick_reflections()
+    imgui.end_disabled()
+    if app.lhtool:
+        imgui.text_wrapped(f'Replay tool: {app.lhtool}')
+    if app.reflections:
+        imgui.text_wrapped(f'Reflections for next run: {app.reflections.name}')
+    if app.data is None:
+        imgui.text_disabled('Drop an .lhraw, .lhraw.gz or bug-report .zip here to start.')
+        return
+    data = app.data
+    imgui.spacing()
+    imgui.separator_text('Session')
+    duration = float(data.room['duration'])
+    _table('session', ('Field', 'Value'), (
+        ('Recording', data.body['recording']), ('Duration', f'{duration / 60:.1f} min ({duration:g} s)'),
+        ('Tracked devices', len(data.body['devices'])), ('Wireless devices', len(data.radio['devices'])),
+        ('Base stations', len(data.coverage['bases'])),
+        ('Floor', _number(data.coverage['floor']['y_m'], ' m', 2)),
+    ))
+    imgui.spacing()
+    if len(data.coverage['bases']) == 1:
+        imgui.text_colored(theme.WARN, 'One base station in this session')
+    if imgui.button('Open report index'):
+        app.open_report('index.html')
+
+
+def body(app):
+    devices = app.data.body['devices']
+    if not any(row['evidence']['pose_s'] for row in devices.values()):
+        imgui.text_disabled('Not enough valid poses to infer body roles.')
+    else:
+        imgui.text_wrapped('Body roles and confidence scores are inferred from recorded motion and replay poses.')
+        _table('roles', ('Device', 'Likely role', 'Score', 'Pose time', 'Height', 'Gyro RMS'), (
+            (serial, row['guess'], f'{row["confidence"]:.0%}', _number(ev['pose_s'], ' s'),
+             _number(ev['height_m'], ' m', 2), _number(ev['gyro_rms_dps'], ' deg/s'))
+            for serial, row in devices.items() if (ev := row['evidence'])
+        ))
+        imgui.spacing()
+        imgui.separator_text('Motion evidence')
+        _table('motion', ('Device', 'Model', 'Below head', 'Horizontal swing', 'P95 position spread'), (
+            (serial, row['model'] or '-', _number(ev['below_head_m'], ' m', 2),
+             _number(ev['horizontal_swing_p80_m'], ' m', 2), _number(ev['position_spread_p95_m'], ' m', 2))
+            for serial, row in devices.items() if (ev := row['evidence'])
+        ))
+    if imgui.button('Open body report'):
+        app.open_report('body_roles.html')
+
+
+def radio(app):
+    devices = app.data.radio['devices']
+    if not devices:
+        imgui.text_disabled('No wireless devices in this recording.')
+    else:
+        imgui.text_wrapped('Missing motion samples are counted from the capture. Receiver bearings are inferred.')
+        _table('wireless', ('Device', 'Receiver', 'Samples', 'Missing', 'Loss', 'Hot spots'), (
+            (serial, row['receiver'] or '-', f'{row["received"]:,}', f'{row["missing"]:,}',
+             _number(row['missing_pct'], '%', 2), sum(int(cell[4]) for cell in row['floor_cells']))
+            for serial, row in devices.items()
+        ))
+        imgui.spacing()
+        imgui.separator_text('Loss over time')
+        names = list(devices)
+        imgui.set_next_item_width(imgui.get_font_size() * 22)
+        _, app.radio_device = imgui.combo('Device', app.radio_device, names)
+        serial = names[app.radio_device]
+        row = devices[serial]
+        seconds, loss = app.data.timelines[serial]
+        observed = loss[np.isfinite(loss)]
+        if observed.size and implot.begin_plot('##wireless-timeline', (-1, imgui.get_font_size() * 15),
+                                               implot.Flags_.no_legend):
+            implot.setup_axes('Session time (s)', 'Missing (%)')
+            implot.setup_axes_limits(0, max(seconds[-1], app.data.radio['time_bin_s']),
+                                     0, max(1, observed.max() * 1.2))
+            implot.set_next_line_style(theme.ACCENT, 2)
+            implot.set_next_marker_style(implot.Marker_.circle, 2)
+            implot.plot_line('Missing motion samples', seconds, loss)
+            implot.end_plot()
+        if not observed.size:
+            imgui.text_disabled('Not enough motion samples to plot loss.')
+        bearing = row['direction'].get('bearing_deg')
+        if bearing is not None:
+            imgui.text_unformatted(f'Estimated receiver bearing: {bearing:.0f} deg')
+        else:
+            imgui.text_wrapped(row['direction'].get('reason') or 'Not enough data to estimate receiver bearing.')
+    if imgui.button('Open radio report'):
+        app.open_report('loss_map.html')
+
+
+def base_stations(app):
+    bases = app.data.coverage['bases']
+    if not bases:
+        imgui.text_disabled('No placed base stations in the saved room.')
+    else:
+        if len(bases) == 1:
+            imgui.text_colored(theme.WARN, 'Coverage is from one base station.')
+        imgui.text_wrapped('Light hits are measured. Expected sweeps, shadows and blockers are inferred.')
+        _table('stations', ('Base station', 'Channel', 'Sweeps seen', 'Expected', 'Lit voxels', 'Shadow voxels'), (
+            (name, base['channel'] or '-', f'{sum(d["seen"] for d in base["devices"]):,}',
+             f'{sum(d["expected"] for d in base["devices"]):,}', base['lit_voxels'], base['shadow_voxels'])
+            for name, base in bases.items()
+        ))
+        if not any(base['lit_voxels'] or base['shadow_voxels'] for base in bases.values()):
+            imgui.text_disabled('Not enough data to classify any voxels as lit or shadowed.')
+        imgui.spacing()
+        imgui.separator_text('Inferred blockers')
+        blockers = [(name, blocker) for name, base in bases.items() for blocker in base['blockers']]
+        if blockers:
+            _table('blockers', ('Base', 'Confidence', 'Room position (m)', 'Shadow rays', 'Clear rays'), (
+                (name, b['confidence'], ', '.join(f'{v:.2f}' for v in b['xyz_m']), b['shadow_rays'], b['lit_rays'])
+                for name, b in blockers
+            ))
+        else:
+            imgui.text_disabled('No blocker passed the clearance checks.')
+    if imgui.button('Open coverage report'):
+        app.open_report('occlusion_map.html')
+
+
+def reflections(app):
+    layer = app.data.room['reflections'] if app.data is not None else None
+    if layer and layer['note'] != 'None found. No reflections JSON supplied.':
+        imgui.text_wrapped(layer['note'])
+        _table('reflected', ('Layer', 'Count'), (('Fitted surfaces', len(layer['surfaces'])),
+                                                 ('Sampled hit locations', len(layer['hits']))))
+        if imgui.button('Open reflections in 3D view'):
+            app.open_report('room3d.html')
+    else:
+        imgui.text_colored(theme.WARN, 'Reflections needs the hit-log lhtool')
+        imgui.text_wrapped('Choose the reflections JSON on Overview before opening a recording.')
+
+
+def share(app):
+    imgui.text_wrapped('Share creates a local HTML bundle and PNGs with tracker, base and receiver identifiers replaced.')
+    imgui.text_wrapped('The pages still show room geometry and device paths. Review them before sharing.')
+    imgui.begin_disabled(app.result is None or app.busy or app.dialog is not None)
+    if imgui.button('Share'):
+        app.pick_share_folder()
+    imgui.end_disabled()
+    if app.shared_path:
+        imgui.spacing()
+        imgui.text_wrapped(str(app.shared_path))
+        if imgui.button('Open export folder'):
+            app.open_folder(app.shared_path)
+
+
+TABS = {
+    'Overview': overview,
+    'Body': body,
+    'Radio': radio,
+    'Base stations': base_stations,
+    '3D room': view3d.draw,
+    'Reflections': reflections,
+    'Export/Share': share,
+}
+
+
+def draw(app):
+    if app.data is None and app.tab in {'Body', 'Radio', 'Base stations', '3D room'}:
+        imgui.text_disabled('Open a recording or bug report on Overview to see results.')
+    else:
+        TABS[app.tab](app)

@@ -1,0 +1,336 @@
+"""Measure Lighthouse 2.0 coverage and carve candidate room blockers."""
+import argparse
+from collections import Counter, defaultdict
+from html import escape
+from pathlib import Path
+
+import numpy as np
+
+from .body_roles import frame
+from .report import fmt, load, lower_priority, map_svg, pct, quat_to_matrix, table, walk_voxels, write_report
+from .extract import SOB_PERIOD_TICKS
+
+VOXEL = .2
+RADIUS = .35
+MIN_EXPECTED = 140
+SHADOW_MAX = .22
+LIT_MIN = .68
+# Valve Index Base Station 2.0 specs give a 160 x 115 degree field of view.
+# https://www.valvesoftware.com/en/index/base-stations
+BASE_HFOV_DEG = 80.
+BASE_VFOV_DEG = 57.5
+TITLE = 'Where base-station light reached'
+
+
+def reaches_base(pos, q, normals, points, base, base_rot, minimum,
+                 hfov_deg=BASE_HFOV_DEG, vfov_deg=BASE_VFOV_DEG):
+    """Test calibrated sensor normals from each actual sensor position in the room."""
+    towards = base - pos
+    local = -towards @ base_rot
+    front = -local[:, 2]
+    horizontal, vertical = np.tan(np.radians([hfov_deg, vfov_deg]))
+    cone = (front > .05) & (abs(local[:, 0]) <= horizontal * front)
+    cone &= abs(local[:, 1]) <= vertical * np.hypot(front, local[:, 0])
+    keep = np.flatnonzero(cone)
+    visible = np.zeros(len(pos), bool)
+    if not len(keep):
+        return visible
+    rotation = quat_to_matrix(q[keep])
+    in_imu = np.einsum('nji,nj->ni', rotation, towards[keep])
+    ray = in_imu[:, None, :] - points[None, :, :]
+    facing = np.einsum('nsi,si->ns', ray, normals) >= .3 * np.linalg.norm(ray, axis=-1)
+    visible[keep] = (facing & (np.linalg.norm(normals, axis=1) > .5)).sum(axis=1) >= minimum
+    return visible
+
+
+def capsule_blocked(base, pos, head, floor):
+    """Check a ray against a vertical capsule, leaving 22 cm at its wearable end."""
+    v = pos - base
+    length = np.linalg.norm(v, axis=1)
+    end = np.maximum(0., 1. - .22 / np.maximum(.01, length))
+    a = base - head
+    vv = np.einsum('ni,ni->n', v, v)
+    near = np.zeros(len(pos), bool)
+    for at in (head[:, 1], np.full(len(pos), floor)):
+        rel = a.copy()
+        rel[:, 1] = base[1] - at
+        t = np.clip(-np.einsum('ni,ni->n', rel, v) / np.maximum(vv, 1e-9), 0, end)
+        near |= np.linalg.norm(rel + t[:, None] * v, axis=1) < RADIUS
+    # The cylinder between the two caps. Evaluate its horizontal closest approach
+    # over the height interval that the shortened ray actually passes through.
+    u, w = a[:, [0, 2]], v[:, [0, 2]]
+    horizontal = np.einsum('ni,ni->n', w, w)
+    vy = v[:, 1]
+    moving_y = abs(vy) > 1e-9
+    t1 = np.divide(floor - base[1], vy, out=np.full(len(pos), -np.inf), where=moving_y)
+    t2 = np.divide(head[:, 1] - base[1], vy, out=np.full(len(pos), np.inf), where=moving_y)
+    tmin = np.maximum(0, np.minimum(t1, t2))
+    tmax = np.minimum(end, np.maximum(t1, t2))
+    clipped = np.clip(-np.einsum('ni,ni->n', u, w) / np.maximum(horizontal, 1e-9), tmin, tmax)
+    y_possible = moving_y | ((floor <= base[1]) & (base[1] <= head[:, 1]))
+    near |= (tmin <= tmax) & y_possible & (np.linalg.norm(u + clipped[:, None] * w, axis=1) < RADIUS)
+    return (end > 0) & near
+
+
+def carve(base, cells, occupied, floor):
+    """Carve by independent endpoint voxels. Clear rays veto their crossed voxels."""
+    shadow, lit = defaultdict(list), Counter()
+    lit_cells = [c for c in cells if c['classification'] == 'lit']
+    for cell in lit_cells:
+        p = np.asarray(cell['centre_xyz_m'])
+        # Add four off-centre rays to protect nearby bright paths from centre rounding.
+        targets = np.vstack((p, p + VOXEL * .24 * np.array([[1,1,1],[-1,-1,1],[1,-1,-1],[-1,1,-1]])))
+        crossed = {v for target in targets for v in walk_voxels(base, target, VOXEL)}
+        lit.update(crossed)
+    if len(lit_cells) < 5:
+        return [], [], len(lit_cells)
+    for cell in (c for c in cells if c['classification'] == 'shadow'):
+        for v in walk_voxels(base, cell['centre_xyz_m'], VOXEL):
+            if v not in lit and v not in occupied:
+                shadow[v].append(cell)
+    surviving = {}
+    for k, targets in shadow.items():
+        center = (np.array(k) + .5) * VOXEL
+        if len(targets) < 4 or np.linalg.norm(center - base) < .55 or (floor is not None and center[1] < floor):
+            continue
+        surviving[k] = targets
+    candidates = []
+    for k, targets in sorted(surviving.items(), key=lambda item: -len(item[1])):
+        center = (np.array(k) + .5) * VOXEL
+        if any(np.linalg.norm(center - np.array(c['xyz_m'])) < .65 for c in candidates):
+            continue
+        a = np.asarray([c['centre_xyz_m'] for c in targets])
+        span = np.column_stack((a.min(axis=0), a.max(axis=0)))
+        target_devices = sorted({d for c in targets for d in c['devices']})
+        median_seen = float(np.median([c['seen_pct'] for c in targets]))
+        # Single-view carving gives a line or cone. Compare depths of all supporting
+        # voxels that share at least half the same shadow target IDs.
+        ids = {tuple(c['ijk']) for c in targets}
+        common_depths = [float(np.linalg.norm((np.asarray(v)+.5)*VOXEL-base))
+                         for v, ts in surviving.items()
+                         if len(ids & {tuple(c['ijk']) for c in ts}) >= max(4, (len(ids)+1)//2)]
+        spread = max(common_depths) - min(common_depths)
+        confidence = 'probable' if len(targets) >= 8 and len(target_devices) >= 2 and spread <= .8 else 'weak'
+        candidates.append({'xyz_m': center.round(3).tolist(), 'height_m': round(float(center[1]-floor), 3) if floor is not None else None,
+                           'blocked_xyz_range_m': span.round(3).tolist(), 'shadow_rays': len(targets),
+                           'lit_rays': 0, 'median_target_seen_pct': round(median_seen, 2),
+                           'devices': target_devices, 'confidence': confidence, 'compatible_depth_range_m':
+                           [round(min(common_depths), 2), round(max(common_depths), 2)]})
+        if len(candidates) >= 3:
+            break
+    rays = [[*map(int, k), len(v)] for k, v in surviving.items()]
+    return candidates, rays, len(lit_cells)
+
+
+def base_rows(info, a, valid, head, floor, station, minimum,
+              hfov_deg=BASE_HFOV_DEG, vfov_deg=BASE_VFOV_DEG):
+    channel = info['channels'][station]
+    base = a['base_pos'][station]
+    bins = len(valid)
+    bwidth = info['bin_s']
+    t = np.arange(bins)
+    heard = a['beams'][:, :, station].sum(axis=1)
+    activity = (t*bwidth / 2).astype(int)
+    active = np.bincount(activity, weights=heard)[activity] >= 3
+    if 1 <= channel <= 16:
+        rate = 2 * 48e6 / SOB_PERIOD_TICKS[channel-1]
+        boundaries = np.floor(np.arange(bins+1) * bwidth * rate).astype(int)
+        sweeps = np.diff(boundaries)
+    else:
+        sweeps = np.zeros(bins, int)
+        active[:] = False
+    device_rows = []
+    positions, labels, time_blocks, weights = [], [], [], []
+    for i, d in enumerate(info['devices']):
+        indices = np.flatnonzero(valid[:, i])
+        pos = a['pos'][indices, i]
+        facing = reaches_base(pos, a['quat'][indices, i], a['normals'][i], a['points'][i],
+                              base, a['base_rot'][station], minimum, hfov_deg, vfov_deg)
+        expect = sweeps[indices] * active[indices] * facing
+        eligible = expect > 0
+        raw = a['seen'][indices, i, station].astype(int)
+        seen = np.minimum(raw, expect)
+        if head is not None and floor is not None and i != head:
+            have_head = valid[indices, head]
+            h = a['pos'][indices, head]
+            blocked = have_head & eligible & capsule_blocked(base, pos, h, floor)
+        else:
+            have_head = np.zeros(len(pos), bool) if i != head else np.ones(len(pos), bool)
+            blocked = np.zeros(len(pos), bool)
+        # Don't treat a complete or severe radio dropout as evidence about light.
+        wire = any(link != 'wired' for link, _, _ in info['metadata'][i]['endpoints'])
+        r = a['received'][indices, i]
+        m = a['missing'][indices, i]
+        poor_radio = (r < 5) | (m > 2*r) if wire else np.zeros(len(pos), bool)
+        use = ~blocked & ~poor_radio
+        weight = np.column_stack((np.ones(len(pos), int), expect, seen, expect*use, seen*use,
+                                  expect*blocked, (expect-seen)*blocked, expect*poor_radio*~blocked,
+                                  expect*~have_head, (raw-seen)*eligible))
+        positions.append(pos)
+        weights.append(weight)
+        time_blocks.append((indices*bwidth / 30).astype(int))
+        labels.append(np.full(len(pos), i))
+        n, expected, hit, adjusted, adj_hit, bd, bd_miss, rd, no_head, clipped = map(int, weight.sum(axis=0))
+        device_rows.append({'device': d, 'pose_bins': n, 'expected': expected, 'seen': hit, 'adjusted_expected': adjusted,
+                            'adjusted_seen': adj_hit, 'body_discount': bd, 'body_unseen_discount': bd_miss,
+                            'radio_discount': rd, 'expected_without_head_pose': no_head,
+                            'excess_seen_in_eligible_bins': clipped})
+    pos = np.concatenate(positions) if positions else np.empty((0, 3))
+    label = np.concatenate(labels) if labels else np.empty(0, dtype=int)
+    blocks = np.concatenate(time_blocks) if time_blocks else np.empty(0, dtype=int)
+    w = np.concatenate(weights) if weights else np.empty((0, 10), dtype=int)
+    voxels = np.floor(pos / VOXEL).astype(int)
+    keys, g = np.unique(voxels, axis=0, return_inverse=True)
+    sums = [np.bincount(g, weights=column, minlength=len(keys)).astype(int) for column in w.T]
+    counts = sums[0]
+    center = np.column_stack([np.bincount(g, weights=pos[:, i], minlength=len(keys)) / counts for i in range(3)])
+    keep = w[:, 3] > 0
+    devs = defaultdict(list)
+    for j, i in np.unique(np.column_stack((g[keep], label[keep])), axis=0):
+        devs[int(j)].append(info['devices'][i])
+    observed = np.unique(np.column_stack((g[keep], blocks[keep])), axis=0)
+    time_count = np.bincount(observed[:, 0], minlength=len(keys))
+    cells = []
+    for j, (k, weights, p, recurrence) in enumerate(zip(keys, zip(*sums), center, time_count)):
+        n, exp, hit, adjust, adj_hit, body, body_fail, radio, unknown, clipped = map(int, weights)
+        assert adj_hit <= adjust <= exp and body + radio + adjust == exp
+        ratio = adj_hit / adjust if adjust else 0.
+        category = 'visited'
+        if adjust >= MIN_EXPECTED and ratio >= LIT_MIN:
+            category = 'lit'
+        if adjust >= MIN_EXPECTED and ratio <= SHADOW_MAX and (recurrence >= 2 or len(devs[j]) >= 2):
+            category = 'shadow'
+        cells.append({'ijk': k.tolist(), 'centre_xyz_m': p.round(4).tolist(), 'pose_bins': n,
+                      'expected': exp, 'seen': hit, 'adjusted_expected': adjust, 'adjusted_seen': adj_hit,
+                      'seen_pct': pct(adj_hit, adjust), 'body_discount': body, 'body_unseen_discount': body_fail,
+                      'radio_discount': radio, 'expected_without_head_pose': unknown, 'excess_seen': clipped,
+                      'classification': category, 'time_blocks': int(recurrence), 'devices': devs[j]})
+    candidates, carved, nlit = carve(base, cells, set(map(tuple, keys)), floor)
+    return {'channel': channel, 'base_xyz_m': base.tolist(), 'active_s': round(float(active.sum()*bwidth), 1),
+            'devices': device_rows, 'cells': cells, 'blockers': candidates, 'carved': carved,
+            'lit_voxels': nlit, 'shadow_voxels': sum(c['classification'] == 'shadow' for c in cells)}
+
+
+def analyze(info, a, minimum, hfov_deg=BASE_HFOV_DEG, vfov_deg=BASE_VFOV_DEG):
+    valid, _, head, reason, floor, _, _, _ = frame(info, a)
+    results = {'recording': info['recording'], 'inputs': info.get('inputs'), 'voxel_m': VOXEL, 'floor': floor,
+               'min_facing_sensors': minimum, 'base_hfov_deg': hfov_deg, 'base_vfov_deg': vfov_deg,
+               'body_radius_m': RADIUS, 'head_reason': reason,
+               'head_device': info['devices'][head] if head is not None else None,
+               'minimum_expected': MIN_EXPECTED, 'shadow_max_pct': SHADOW_MAX * 100,
+               'lit_min_pct': LIT_MIN * 100, 'bases': {}}
+    for i, name in enumerate(info['stations']):
+        results['bases'][name] = base_rows(info, a, valid, head, floor['y_m'], i, minimum, hfov_deg, vfov_deg)
+    return results
+
+
+def projection(base, station, horiz, vertical, floor, *, short_stations=True):
+    series = {k: {} for k in ('visit', 'lit', 'shadow', 'block')}
+    shift = floor if vertical == 1 and floor is not None else 0.
+    for cell in base['cells']:
+        key = cell['ijk'][horiz], cell['ijk'][vertical]
+        cls = cell['classification']
+        style = 'visit' if cls == 'visited' else cls
+        weight = cell['pose_bins'] if style == 'visit' else cell['adjusted_expected']
+        note = f'Voxel {cell["ijk"]}: {cell["adjusted_seen"]:,}/{cell["adjusted_expected"]:,} seen/expected'
+        old = series[style].get(key)
+        if old is None or old[0] < weight:
+            series[style][key] = (weight, note)
+    for *k, rays in base['carved']:
+        key = k[horiz], k[vertical]
+        old = series['block'].get(key)
+        if old is None or old[0] < rays:
+            series['block'][key] = rays, f'Possible blocker voxel {k} crossed by {rays} shadow rays'
+    pts = [(style, [((x+.5)*VOXEL, (y+.5)*VOXEL-shift, VOXEL, .35 if style == 'visit' else .83, title)
+                    for (x,y), (_, title) in group.items()]) for style, group in series.items()]
+    p = base['base_xyz_m']
+    axes = ['Room x (m)', 'Height above floor (m)' if floor is not None else 'Room y (m)'] if vertical == 1 else [
+        'Room x (m)', 'Room z (m)']
+    return map_svg(pts, [(p[horiz], p[vertical]-shift, station[-4:] if short_stations else station)],
+                   axes, flip_y=vertical == 1)
+
+
+def render(data, *, short_stations=True):
+    sections = []
+    rows = []
+    for station, base in data['bases'].items():
+        exp = sum(d['expected'] for d in base['devices'])
+        hit = sum(d['seen'] for d in base['devices'])
+        adj = sum(d['adjusted_expected'] for d in base['devices'])
+        adj_hit = sum(d['adjusted_seen'] for d in base['devices'])
+        disc = sum(d['body_unseen_discount'] for d in base['devices'])
+        rows.append((station, base['channel'] or '—', f'{exp:,}', fmt(pct(hit,exp)), fmt(pct(adj_hit,adj)),
+                     f'{disc:,}', fmt(pct(disc, exp-hit)), base['shadow_voxels'], base['lit_voxels'], len(base['carved'])))
+        listed = []
+        for c in base['blockers']:
+            x, _, z = c['xyz_m']
+            xr, _, zr = c['blocked_xyz_range_m']
+            low, high = c['compatible_depth_range_m']
+            listed.append(f'<li>{escape(c["confidence"].capitalize())} blocker near x={x:.2f}, z={z:.2f} m, '
+                          f'height {fmt(c["height_m"])} m. It could dim this base for devices at x={xr[0]:.2f} to '
+                          f'{xr[1]:.2f} m, z={zr[0]:.2f} to {zr[1]:.2f} m. {c["shadow_rays"]} shadow rays, '
+                          f'0 clear rays. Compatible distances from the base {low:.2f}–{high:.2f} m.</li>')
+        f = data['floor']['y_m']
+        dev = [(d['device'], d['expected'], d['seen'], d['adjusted_expected'], d['adjusted_seen'],
+                d['body_discount'], d['body_unseen_discount'], d['radio_discount'],
+                d['expected_without_head_pose']) for d in base['devices']]
+        sections.append(f'<section><h2>{escape(station)} · channel {base["channel"] or "unmapped"}</h2>'
+                        '<div class="maps"><div><h3>Top-down</h3>'
+                        + projection(base, station, 0, 2, f, short_stations=short_stations)
+                        + '</div><div><h3>Side view along z</h3>'
+                        + projection(base, station, 0, 1, f, short_stations=short_stations)
+                        + '</div></div><h3>Inferred blockers</h3>'
+                        + ('<ul>' + ''.join(listed) + '</ul>' if listed else
+                           '<p>No blocker crossed by at least four distinct shadow rays passed the clearance checks.</p>')
+                        + '<details><summary>Coverage counts by device</summary>'
+                        + table(['Device', 'Expected', 'Seen', 'Adjusted expected', 'Adjusted seen', 'Body removed',
+                                 'Body unseen removed', 'Radio removed', 'Expected with no head pose'], dev)
+                        + '</details></section>')
+    note = '' if any(base['lit_voxels'] or base['shadow_voxels'] for base in data['bases'].values()) else (
+        '<p>Not enough data to classify any voxels as lit or shadowed.</p>')
+    return ('<section><h2>Optical coverage</h2>' + note + '<p>Measured light hits are grouped by base, device and sweep. '
+            'At least two distinct sensors must report a hit for a sweep to be seen. Expected counts are modeled '
+            f'from rotor cadence in 0.1-second bins where at least {data["min_facing_sensors"]} sensors face '
+            f'an active base and the pose lies within the station’s ±{data["base_hfov_deg"]:g}° horizontal and '
+            f'±{data["base_vfov_deg"]:g}° vertical field of view. Openhouse supplies fresh poses. Sweep timing '
+            'within each bin is approximate. Observed sweeps are capped at the number expected in that bin.</p>'
+            '<p>The adjusted columns exclude rays crossing the estimated 0.35 m body capsule and bins with '
+            'severely impaired radio. Areas visited with limited support stay gray. '
+            '<span class="key" style="background:var(--lit)"></span> Well-lit '
+            '<span class="key" style="background:var(--hot)"></span> Shadowed '
+            '<span class="key" style="background:var(--block)"></span> Possible blocker.</p>'
+            + table(['Base', 'Ch', 'Expected', 'Seen %', 'Adjusted seen %', 'Unseen body removed',
+                     'Share of raw misses %', 'Shadow voxels', 'Lit voxels', 'Carved voxels'], rows)
+            + '<p>Shadows and obstacles are inferred. A single base can constrain a direction more tightly than '
+            'a depth. Sensitive sensor orientations, remaining radio loss and imperfect poses can resemble a shadow. '
+            'Untested space has no coverage estimate.</p></section>' + ''.join(sections))
+
+
+def half_angle(value):
+    degrees = float(value)
+    if not 0 < degrees < 90:
+        raise argparse.ArgumentTypeError('expected a half-angle strictly between 0 and 90 degrees')
+    return degrees
+
+
+def main(*, priority=lower_priority):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('cache', type=Path)
+    ap.add_argument('--out', type=Path, required=True)
+    ap.add_argument('--min-facing', type=int, default=3, choices=range(1, 25), metavar='N')
+    ap.add_argument('--base-hfov-deg', type=half_angle, default=BASE_HFOV_DEG, help='horizontal half-angle (default 80)')
+    ap.add_argument('--base-vfov-deg', type=half_angle, default=BASE_VFOV_DEG, help='vertical half-angle (default 57.5)')
+    args = ap.parse_args()
+    priority()
+    run(args.cache, args.out, args.base_hfov_deg, args.base_vfov_deg, minimum=args.min_facing)
+
+
+def run(cache, out, hfov_deg=BASE_HFOV_DEG, vfov_deg=BASE_VFOV_DEG, *, minimum=3):
+    info, arrays = load(cache, 'pos', 'quat', 'kind', 'motion', 'base_pos', 'base_rot', 'normals', 'points',
+                        'received', 'missing', 'beams', 'seen')
+    data = analyze(info, arrays, minimum, hfov_deg, vfov_deg)
+    return write_report(Path(out), 'occlusion_map', TITLE, data, render(data))
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,922 @@
+"""Reader and decoder for openhouse .lhraw recordings (pure Python, standard library).
+
+This is a line-by-line port of the parts of openhouse's C++ transport that turn raw HID
+reports into device data, so that the numbers can be cross-checked against
+`lhtool stats` (which runs the C++ on the same file):
+
+  src/transport/usb/raw_capture.cpp     file format (LHRAW001, endpoint and report records)
+  src/transport/usb/usb_transport.cpp   ReportDecoder::OnReport / ResetWireless
+  src/transport/usb/report_parser.cpp   WirelessReportParser, ImuReportParser, OpticalReportParser
+  src/transport/usb/wireless_decoder.cpp LegacyDecoder, Wv2Decoder
+  src/transport/usb/tick_unwrapper.hpp  48 MHz tick unwrapping (shared per device)
+
+Ported from openhouse 9167d6c and updated against 73fc4ea, including gzip and joined capture
+segments. Wired buttons reports are routed and counted but not decoded (see _ButtonsParser).
+Devices on upstream's Doorman Dongle (USB 6767:0727, upstream doorman_dongle.cpp) are recorded as wired-kind
+endpoints (IMU 0x20, light 0x21/0x28, buttons) with interface = slot and the device's own serial; they decode
+like wired devices. For them only, the IMU parser also hands the 8-bit sample sequence byte to Sink.on_imu_seq.
+Dongle packet ages and radio preambles are consumed before these HID reports are captured.
+
+Instead of tracking, the decoder hands every decoded item to a sink object with the
+host time of the HID report that carried it, so analyses can use both clocks:
+  device time  = unwrapped 48 MHz device ticks (when the device stamped the sample)
+  host time    = when the PC read the HID report (steady clock, seconds)
+
+openhouse source license
+
+MIT License
+
+Copyright (c) 2026 YusufOzmen01
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+"""
+import gzip
+import io
+import math
+import mmap
+from pathlib import Path
+import struct
+import zlib
+
+MAGIC = b'LHRAW001'
+SUPPORTED_VERSIONS = frozenset({1})
+KIND_IMU, KIND_OPTICAL, KIND_WIRELESS, KIND_BUTTONS = 0, 1, 2, 3
+DOORMAN_VID, DOORMAN_PID = 0x6767, 0x0727   # upstream's Doorman Dongle (doorman_dongle.cpp kVid / kPid)
+KIND_NAMES = {0: 'wired IMU', 1: 'wired optical', 2: 'wireless', 3: 'wired buttons'}
+TICK = 1.0 / 48e6
+HALF_TICK = 1.0 / 96e6
+# report_parser.cpp: full-scale per range index (0..3)
+ACCEL_FULL_SCALE_G = (2.0, 4.0, 8.0, 16.0)
+GYRO_FULL_SCALE_DPS = (250.0, 500.0, 1000.0, 2000.0)
+
+_U32 = struct.Struct('<I')
+_IMU6 = struct.Struct('<6h')
+_REPORT = struct.Struct('<dHBH')
+_ENDPOINT = struct.Struct('<HHHBBI')
+_RANGES = struct.Struct('<bbI')
+_MAX_CAPTURE_STRING = 64 << 20  # RawCaptureReader's string bound
+
+
+class UnsupportedRecording(ValueError):
+    """The input is an LHRAW capture from an unsupported format version."""
+
+
+def _version_of(header, bad_magic='not an .lhraw file (bad magic)'):
+    if len(header) < len(MAGIC):
+        raise ValueError('not an .lhraw file (too short)')
+    if header == MAGIC:
+        return 1
+    version = header[5:]
+    if header.startswith(b'LHRAW') and version.isdigit():
+        raise UnsupportedRecording(f'unsupported recording version {version.decode("ascii")}')
+    raise ValueError(bad_magic)
+
+
+class Reader:
+    """Repeatably reads a capture as raw records or decodes it into a Sink."""
+
+    def __init__(self, path: Path, version: int):
+        self.path = path
+        self.version = version
+
+    def __iter__(self):
+        return read_records(self.path)
+
+    def decode(self, sink):
+        """Return (capture start time, error or None) after decoding into sink."""
+        return decode_file(self.path, sink)
+
+
+def open_lhraw(path) -> Reader:
+    """Validate a plain or gzip-compressed capture header before reading records."""
+    path = Path(path)
+    with path.open('rb') as stream:
+        header = stream.read(len(MAGIC))
+        if header.startswith(b'\x1f\x8b'):
+            stream.seek(0)
+            try:
+                with gzip.GzipFile(fileobj=stream) as capture:
+                    header = capture.read(len(MAGIC))
+            except (EOFError, gzip.BadGzipFile, zlib.error) as ex:
+                raise ValueError('invalid gzip capture: %s' % ex) from ex
+    return Reader(path, _version_of(header))
+
+
+class Endpoint:
+    __slots__ = ('ep', 'vid', 'pid', 'iface', 'kind', 'serial', 'gyro_range', 'accel_range', 'config_json')
+
+    def __init__(self, ep, vid, pid, iface, kind, serial, gyro_range, accel_range, config_json):
+        self.ep, self.vid, self.pid, self.iface, self.kind = ep, vid, pid, iface, kind
+        self.serial, self.gyro_range, self.accel_range, self.config_json = serial, gyro_range, accel_range, config_json
+
+
+def is_doorman(e):
+    """True for an endpoint the driver opened for a device on a Doorman Dongle (USB 6767:0727)."""
+    return e.vid == DOORMAN_VID and e.pid == DOORMAN_PID
+
+
+def read_records(path):
+    """Yields ('endpoint', Endpoint) and ('report', host_time, ep, last_in_batch, bytes)
+    in file order, as RawCaptureReader::ReadAll. Raises ValueError on a malformed file
+    (after yielding everything before the error). Unlike the C++, an endpoint of a kind
+    newer than KIND_BUTTONS is yielded rather than refused (the record carries its own
+    lengths); Decoder skips it and its reports."""
+    with open(path, 'rb') as f:
+        prefix = f.read(len(MAGIC))
+        if prefix.startswith(b'\x1f\x8b'):
+            f.seek(0)
+            try:
+                with io.BufferedReader(gzip.GzipFile(fileobj=f), 1 << 20) as stream:
+                    yield from _read_records(stream)
+            except (EOFError, gzip.BadGzipFile, zlib.error) as ex:
+                raise ValueError('invalid gzip capture: %s' % ex) from ex
+            return
+        if len(prefix) < len(MAGIC):
+            raise ValueError('not an .lhraw file (too short)')
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as stream:
+            yield from _read_records(stream)
+
+
+def _read_records(stream):
+    read = stream.read
+
+    def read_exact(size, field):
+        data = read(size)
+        if len(data) != size:
+            raise ValueError('truncated %s at byte %d' % (field, stream.tell() - len(data)))
+        return data
+
+    _version_of(read(len(MAGIC)))
+
+    seen = {}
+    while rtype := read(1):
+        if rtype == b'\x02':
+            host, ep, last, n = _REPORT.unpack(read_exact(_REPORT.size, 'report record'))
+            if last > 1 or not math.isfinite(host):
+                raise ValueError('bad report record at byte %d' % stream.tell())
+            yield ('report', host, ep, last == 1, read_exact(n, 'report data'))
+        elif rtype == b'\x01':
+            fields = read_exact(_ENDPOINT.size, 'endpoint record')
+            ep, vid, pid, iface, kind, n = _ENDPOINT.unpack(fields)
+            if n > _MAX_CAPTURE_STRING:
+                raise ValueError('invalid endpoint serial length at byte %d' % stream.tell())
+            serial = read_exact(n, 'endpoint serial')
+            ranges = read_exact(_RANGES.size, 'endpoint ranges')
+            gyro, accel, n = _RANGES.unpack(ranges)
+            if not (-1 <= gyro <= 3 and -1 <= accel <= 3):
+                raise ValueError('bad endpoint record')
+            if n > _MAX_CAPTURE_STRING:
+                raise ValueError('invalid endpoint config length at byte %d' % stream.tell())
+            config = read_exact(n, 'endpoint config')
+            record = fields, serial, ranges, config
+            if seen.get(ep) != record:
+                seen[ep] = record
+                yield ('endpoint', Endpoint(ep, vid, pid, iface, kind, serial.decode('latin-1'), gyro, accel,
+                                            config.decode('utf-8', 'replace')))
+        elif rtype == MAGIC[:1]:
+            offset = stream.tell() - 1
+            header = rtype + read_exact(len(MAGIC) - 1, 'joined capture header')
+            _version_of(header, 'bad joined capture header at byte %d' % offset)
+        else:
+            raise ValueError('unknown record type %d at byte %d' % (rtype[0], stream.tell() - 1))
+
+
+class TickUnwrapper:
+    """tick_unwrapper.hpp"""
+    __slots__ = ('last',)
+
+    def __init__(self):
+        self.last = 0
+
+    def unwrap(self, raw, bits):
+        span = 1 << bits
+        half = 1 << (bits - 1)
+        v = (self.last & -span) | (raw & (span - 1))
+        if v < self.last - half:
+            v += span
+        if self.last + half < v:
+            v -= span
+        if bits == 32 or self.last < v:
+            self.last = v
+        return v
+
+
+class DeviceState:
+    __slots__ = ('id', 'ticks', 'gyro_range', 'accel_range')
+
+    def __init__(self, ident):
+        self.id = ident
+        self.ticks = TickUnwrapper()
+        self.gyro_range = -1
+        self.accel_range = -1
+
+
+class Packet:
+    """WirelessPacket (only the fields the analyses use are kept, offsets as the C++)."""
+    __slots__ = ('pulses', 'lh2', 'has_imu', 'imu_raw', 'imu_ts', 'has_battery', 'battery', 'version_change',
+                 'new_version', 'has_event', 'event_value', 'event_ts', 'has_input')
+
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.pulses = []          # (sensor, ts32, width) in chronological order
+        self.lh2 = []             # (type, channel, sensor, ts24, half_tick, bit26, bit27)
+        self.has_imu = False
+        self.imu_raw = None
+        self.imu_ts = 0
+        self.has_battery = False
+        self.battery = 0
+        self.version_change = False
+        self.new_version = 0
+        self.has_event = False
+        self.event_value = 0
+        self.event_ts = 0
+        self.has_input = False
+
+
+def _reconstruct_ts(msb, ref, ts):
+    # wireless_decoder.cpp LegacyDecoder::ReconstructTs
+    ts &= 0xffffff
+    a = (((msb - 1) & 0xff) << 24) | ts
+    b = ((msb & 0xff) << 24) | ts
+    c = (((msb + 1) & 0xff) << 24) | ts
+
+    def dist(x):
+        d = (x - ref) & 0xffffffff if ref < x else (ref - x) & 0xffffffff
+        if 0x80000000 < d:
+            d = (-d) & 0xffffffff
+        return d
+
+    da, db, dc = dist(a), dist(b), dist(c)
+    if da < db:
+        return a if da < dc else c
+    return b if db < dc else c
+
+
+def _decode_lightcap(p, off, n, out):
+    """LegacyDecoder::DecodeLightcap on p[off:off+n]; appends to out.pulses."""
+    out.pulses = []
+    if n == 0:
+        return True
+    if n < 5:
+        return False
+    try:
+        times = [[(p[off + n - 1] << 16) | p[off + n - 3] | (p[off + n - 2] << 8), False]]
+        state = {'back': n - 4}
+
+        def read_varint():
+            acc = 0
+            idx = state['back'] - 1
+            while True:
+                c = p[off + idx + 1]
+                state['back'] = idx
+                acc = ((acc << 7) | (c & 0x7f)) & 0xffffffff
+                if c & 0x80:
+                    break
+                idx -= 1
+                if idx == -2:
+                    return None
+            if state['back'] == -1:
+                return None
+            return acc
+
+        pulses = []
+        k = 1
+        while True:
+            b = p[off + k - 1]
+            it = 0
+            while it < len(times) and times[it][1]:
+                it += 1
+            if it == len(times):
+                v = read_varint()
+                if v is None:
+                    return False
+                times.append([(times[-1][0] - v) & 0xffffffff, False])
+                it = len(times) - 1
+            need = it + 1 + (b & 7)
+            while len(times) <= need:
+                v = read_varint()
+                if v is None:
+                    return False
+                times.append([(times[-1][0] - v) & 0xffffffff, False])
+            start, end = times[it], times[need]
+            if start[1] or end[1]:
+                return False
+            start[1] = end[1] = True
+            width = (start[0] - end[0]) & 0xffffffff
+            if 0xffff < width:
+                return False
+            pulses.insert(0, (b >> 3, end[0], width & 0xffff))
+            if state['back'] <= k and len(times) <= k * 2:
+                break
+            k += 1
+        out.pulses = pulses
+        return k - 1 == state['back']
+    except IndexError:
+        return False
+
+
+def legacy_decode(msb, p, off, n, out):
+    """LegacyDecoder::Decode. p[off] = time LSB, n = packet length byte."""
+    out.clear()
+    end = off + n
+    q = off + 1
+    if end == q:
+        return True
+    try:
+        lsb = p[off]
+        b1 = p[off + 1]
+        if (b1 >> 3) == 0x1c:  # 0xe0..0xe7 status header
+            if (b1 & 1) == 0:
+                q = off + 2
+            else:
+                out.has_battery = True
+                out.battery = p[off + 2]
+                q = off + 3
+            if b1 & 2:
+                out.version_change = True
+                out.new_version = p[q]
+                q += 1
+            q += 1 if (b1 & 4) else 0
+            if q == end:
+                return True
+        b = p[q]
+        t = b >> 3
+        r = q
+        imu = False
+        if t == 0x1e or t == 0x1f:
+            out.has_input = True
+            if (b & 7) == 0:
+                r = q + 9
+            else:
+                r = q + 1
+                if b & 1:
+                    r = q + 2
+                if b & 4:
+                    r += 1
+                if b & 2:
+                    r += 4
+            imu = t == 0x1f
+        elif t == 0x1c:
+            return False
+        elif t == 0x1d:
+            r = q + 1
+            imu = True
+        if imu:
+            out.imu_ts = ((msb << 24) | (lsb << 16) | (p[r] << 8)) & 0xffffffff
+            out.imu_raw = bytes(p[r + 1:r + 13])
+            if len(out.imu_raw) != 12:
+                return False
+            out.has_imu = True
+            r += 0xd
+    except IndexError:
+        return False
+    if not _decode_lightcap(p, r, end - r, out):
+        return False
+    ref = (((msb << 24) | (lsb << 16)) - 0x744800) & 0xffffffff
+    out.pulses = [(s, _reconstruct_ts(msb, ref, ts), w) for (s, ts, w) in out.pulses]
+    return True
+
+
+class Wv2Decoder:
+    """Wv2Decoder::Decode with its sub-protocol state."""
+    __slots__ = ('optical_sub', 'controller_sub')
+
+    def __init__(self, optical_sub=0xff, controller_sub=0xff):
+        self.optical_sub = optical_sub
+        self.controller_sub = controller_sub
+
+    def copy(self):
+        return Wv2Decoder(self.optical_sub, self.controller_sub)
+
+    def decode(self, msb, p, off, n, out):
+        out.clear()
+        if n < 2:
+            return False
+        try:
+            f = p[off + 1]
+            if (f & 0x80) and n < 15:
+                if f == 0xe2 and n == 3:
+                    out.version_change = True
+                    out.new_version = p[off + 2]
+                return True
+            light, inp, meta = f & 0x10, f & 0x20, f & 0x40
+            if not meta:
+                sections = (1 if inp else 0) + (1 if light else 0)
+            elif not inp:
+                sections = 2 if light else 1
+            else:
+                if light:
+                    return False
+                sections = 2
+            lsb = p[off]
+            q = 2
+            if f & 0x80:
+                q = 0xf
+                out.imu_ts = ((p[off + 2] << 8) | (lsb << 16) | (msb << 24)) & 0xffffffff
+                out.imu_raw = bytes(p[off + 3:off + 15])
+                out.has_imu = True
+            ln = (f & 0xf) + 1
+            if meta:
+                if sections != 2:
+                    ln = n - q
+                    if ln <= 0:
+                        return False
+                if q + ln > n:
+                    return False
+                m = p[off + q]
+                if 1 + (m & 0xf0).bit_count() > ln:
+                    return False
+                r = q + 1
+                if m & 0x40:
+                    out.has_event = True
+                    out.event_value = p[off + q + 1]
+                    r = q + 2
+                    out.event_ts = out.imu_ts if out.has_imu else (((msb << 24) | (lsb << 16)) & 0xffffffff)
+                if m & 0x80:
+                    out.has_battery = True
+                    out.battery = p[off + r]
+                    r += 1
+                if m & 0x20:
+                    self.optical_sub = p[off + r]
+                    r += 1
+                if m & 0x10:
+                    self.controller_sub = p[off + r]
+                    r += 1
+                q += ln
+                if r > q:
+                    return False
+                if inp:
+                    ln = n - q
+                    if ln < 1:
+                        return False
+            elif inp and sections != 2:
+                ln = n - q
+                if ln < 1:
+                    return False
+            if inp:
+                if ln > n - q:
+                    return False
+                cs = self.controller_sub
+                if cs == 2:
+                    if ln > 4:
+                        out.has_input = True
+                elif cs < 3:
+                    if cs == 0:
+                        if ln >= 0x1c:
+                            return False
+                        buf = bytes([lsb]) + bytes(p[off + q:off + q + ln]) + bytes(0x20)
+                        tmp = Packet()
+                        if not legacy_decode(msb, buf, 0, ln + 1, tmp):
+                            return False
+                        out.has_input = tmp.has_input
+                    else:
+                        out.has_input = True
+                elif cs == 0xff:
+                    return False
+                q += ln
+            if not light:
+                return self.controller_sub != 0xff and self.optical_sub != 0xff
+            if self.optical_sub == 1:
+                e = n
+                channel = -1
+                while q < e:
+                    b = p[off + q]
+                    if (b & 1) == 0:
+                        if q + 4 > e:
+                            break
+                        (w,) = _U32.unpack_from(p, off + q)
+                        if channel == -1:
+                            return False
+                        if (w & 2) == 0:
+                            out.lh2.append((1, channel, -1, (w >> 2) & 0xffffff, 0, (w >> 26) & 1, (w >> 27) & 1))
+                        else:
+                            out.lh2.append((0, channel, w >> 27, (w >> 3) & 0xffffff, (w >> 2) & 1, 0, 0))
+                        q += 4
+                    else:
+                        if (b & 0xf) == 1:
+                            channel = b >> 4
+                        q += 1
+                if q != e:
+                    return False
+                return self.controller_sub != 0xff
+            if self.optical_sub == 0xff:
+                return False
+            if self.optical_sub == 0:
+                ll = n - q
+                if not 0 <= ll < 0x1c:
+                    return False
+                buf = bytes([lsb]) + bytes(p[off + q:off + q + ll]) + bytes(0x20)
+                tmp = Packet()
+                if not legacy_decode(msb, buf, 0, ll + 1, tmp):
+                    return False
+                out.pulses = tmp.pulses
+                return self.controller_sub != 0xff
+            return self.controller_sub != 0xff
+        except (IndexError, struct.error):
+            return False
+
+
+class Sink:
+    """Receives decoded data. Every method gets the endpoint id and the report host time."""
+
+    def on_endpoint(self, e): pass
+    def on_attach(self, serial, ep, host): pass
+    def on_radio_reset(self, serial, ep, host, why): pass
+    def on_report(self, serial, ep, host, report_id, length): pass
+    # slot 0/1 of a report; ok = decoded; imu_ticks = None or unwrapped ticks of this packet's IMU
+    # version = the decoder's protocol state when the packet arrived (0 legacy/probing, 1 Wv2, 2 waiting)
+    def on_packet(self, serial, ep, host, slot, ok, header_ticks, length_byte, version): pass
+    def on_imu(self, serial, ep, host, ticks, raw6, new, ranges_known): pass
+    # Doorman Dongle endpoints only: the sample's 8-bit sequence byte (byte 16 of the 17-byte wired sample, upstream
+    # ohcodec.h "acc[3], gyro[3] s16, t u32, seq u8"), called just before on_imu for the same new sample
+    def on_imu_seq(self, serial, ep, host, ticks, seq): pass
+    def on_battery(self, serial, ep, host, raw): pass
+    def on_lh2_beam(self, serial, ep, host, ticks, channel, bit26, bit27): pass
+    def on_lh2_sensor(self, serial, ep, host, time_s, channel, sensor): pass
+    def on_pulse(self, serial, ep, host, ticks, width, sensor): pass
+    def on_aux(self, serial, ep, host): pass
+    # something the decoder read but did not decode: an endpoint of unknown kind, a report on one,
+    # or a wired buttons report (what = a short description; ep = the endpoint id)
+    def on_skipped(self, what, ep, host): pass
+
+
+class _WirelessParser:
+    """WirelessReportParser (report_parser.cpp)."""
+
+    def __init__(self, dev, sink, serial, ep, known=(0xff, 0xff)):
+        self.dev, self.sink, self.serial, self.ep = dev, sink, serial, ep
+        self.version = 0
+        self.known = known
+        optical, controller = known
+        self.wv2 = Wv2Decoder(optical, controller)
+        self.probe = [Wv2Decoder(k, 0 if controller == 0xff else controller) for k in (1, 0)]
+        self.probe_decoded = [0, 0]
+        self.pkt = Packet()
+        self.last_imu_ticks = None  # ImuEmitter::lastTicks_ (INT64_MIN)
+
+    def decode_packet(self, data, off, host, slot):
+        """DecodePacket on data[off:off+29]. Returns (ok, imu_ticks or None)."""
+        msb = data[off]
+        length = data[off + 1]
+        header_ticks = None
+        if length < 1 or length > 27:
+            self.sink.on_packet(self.serial, self.ep, host, slot, False, None, length, self.version)
+            return False, None
+        pkt = self.pkt
+        version_before = self.version
+        if self.version == 0:
+            ok = legacy_decode(msb, data, off + 2, length, pkt)
+            if ok:
+                self.probe_decoded[0] = self.probe_decoded[1] = 0
+            else:
+                for k in range(2):
+                    probed = Packet()
+                    if not self.probe[k].decode(msb, data, off + 2, length, probed):
+                        self.probe_decoded[k] = 0
+                        continue
+                    self.probe_decoded[k] += 1
+                    if self.probe_decoded[k] < 20:
+                        continue
+                    self.version = 1
+                    self.wv2 = self.probe[k].copy()
+                    self.pkt = pkt = probed
+                    ok = True
+                    break
+        elif self.version == 1:
+            ok = self.wv2.decode(msb, data, off + 2, length, pkt)
+        else:
+            if length == 3 and data[off + 3] == 0xe2:
+                self.version = data[off + 4]
+                self.sink.on_packet(self.serial, self.ep, host, slot, True, None, length, 2)
+                return True, None
+            self.sink.on_packet(self.serial, self.ep, host, slot, False, None, length, self.version)
+            return False, None
+        self.sink.on_packet(self.serial, self.ep, host, slot, ok, ((msb << 24) | (data[off + 2] << 16)), length, version_before)
+        if not ok:
+            return False, None
+        if self.version == 1:
+            self.known = self.wv2.optical_sub, self.wv2.controller_sub
+        if pkt.version_change and self.version != pkt.new_version:
+            self.version = pkt.new_version
+            return True, None
+        ticks = self.dev.ticks
+        imu_ticks = None
+        if pkt.has_imu:
+            t = ticks.unwrap(pkt.imu_ts, 32)
+            imu_ticks = t
+            new = self.last_imu_ticks is None or t > self.last_imu_ticks
+            known = self.dev.accel_range >= 0 and self.dev.gyro_range >= 0
+            if new:
+                self.last_imu_ticks = t
+            self.sink.on_imu(self.serial, self.ep, host, t, _IMU6.unpack(pkt.imu_raw), new, known)
+        if pkt.has_battery:
+            self.sink.on_battery(self.serial, self.ep, host, pkt.battery)
+        if pkt.has_event:
+            ticks.unwrap(pkt.event_ts, 32)
+            self.sink.on_aux(self.serial, self.ep, host)
+        for (typ, channel, sensor, ts24, half, bit26, bit27) in pkt.lh2:
+            t = ticks.unwrap(ts24, 24)
+            if typ == 1:
+                self.sink.on_lh2_beam(self.serial, self.ep, host, t, channel, bit26, bit27)
+            else:
+                self.sink.on_lh2_sensor(self.serial, self.ep, host, t * TICK + (HALF_TICK if half else 0.0), channel, sensor)
+        for (sensor, ts, width) in pkt.pulses:
+            t = ticks.unwrap(ts, 32)
+            if sensor < 0xf7:
+                self.sink.on_pulse(self.serial, self.ep, host, t, width, sensor & 0x1f)
+            else:
+                self.sink.on_aux(self.serial, self.ep, host)
+        return True, imu_ticks
+
+    def parse(self, host, data, last):
+        n = len(data)
+        if n < 1 or (data[0] != 0x23 and data[0] != 0x24):
+            return
+        if n < 30:
+            return
+        self.decode_packet(data, 1, host, 0)
+        if data[0] == 0x24 and n >= 59:
+            self.decode_packet(data, 0x1e, host, 1)
+
+
+class _ImuParser:
+    """ImuReportParser (wired report 0x20)."""
+
+    def __init__(self, dev, sink, serial, ep, seq=False):
+        self.dev, self.sink, self.serial, self.ep = dev, sink, serial, ep
+        self.last_imu_ticks = None
+        self.seq = seq    # Doorman Dongle endpoint: also report each sample's sequence byte
+
+    def parse(self, host, data, last):
+        if len(data) < 1 + 3 * 17 or data[0] != 0x20:
+            return
+        stamps = []
+        for i in range(3):
+            (raw,) = _U32.unpack_from(data, 1 + 17 * i + 12)
+            stamps.append(self.dev.ticks.unwrap(raw, 32))
+        oldest = min(range(3), key=lambda i: (stamps[i], i))
+        for k in range(3):
+            i = (k + oldest) % 3
+            (raw,) = _U32.unpack_from(data, 1 + 17 * i + 12)
+            t = self.dev.ticks.unwrap(raw, 32)
+            new = self.last_imu_ticks is None or t > self.last_imu_ticks
+            if not new:
+                continue
+            self.last_imu_ticks = t
+            known = self.dev.accel_range >= 0 and self.dev.gyro_range >= 0
+            if self.seq:
+                self.sink.on_imu_seq(self.serial, self.ep, host, t, data[1 + 17 * i + 16])
+            self.sink.on_imu(self.serial, self.ep, host, t, struct.unpack_from('<6h', data, 1 + 17 * i), True, known)
+
+
+class _OpticalParser:
+    """OpticalReportParser (wired): LH1 pulses (0x21, 0x25) and the LH2 stream (0x28)."""
+
+    def __init__(self, dev, sink, serial, ep):
+        self.dev, self.sink, self.serial, self.ep = dev, sink, serial, ep
+
+    def parse(self, host, data, last):
+        if not data:
+            return
+        rid = data[0]
+        ticks = self.dev.ticks
+        if rid == 0x21 and len(data) >= 0x39:
+            for p in range(1, 0x39, 8):
+                if data[p] == 0xff:
+                    continue
+                (raw,) = _U32.unpack_from(data, p + 4)
+                t = ticks.unwrap(raw, 28)
+                (w,) = struct.unpack_from('<H', data, p + 2)
+                if w != 0xffff:
+                    self._pulse(host, t, w, data[p])
+        elif rid == 0x25 and len(data) >= 0x40:
+            for p in range(1, 0x40, 7):
+                (w,) = struct.unpack_from('<H', data, p + 1)
+                if w == 0xffff:
+                    continue
+                (raw,) = _U32.unpack_from(data, p + 3)
+                t = ticks.unwrap(raw, 28)
+                self._pulse(host, t, w, data[p])
+        elif rid == 0x28 and len(data) >= 2:
+            p = 2
+            end = p + min(data[1], len(data) - 2)
+            channel = -1
+            while p < end:
+                b = data[p]
+                if b & 1:
+                    if (b & 0xf) == 3:
+                        if p + 4 > end:
+                            return
+                        (w,) = _U32.unpack_from(data, p)
+                        ticks.unwrap((w >> 4) & 0xffffff, 24)
+                        self.sink.on_aux(self.serial, self.ep, host)
+                        p += 4
+                    else:
+                        if (b & 0xf) == 1:
+                            channel = b >> 4
+                        p += 1
+                    continue
+                if p + 4 > end:
+                    return
+                (w,) = _U32.unpack_from(data, p)
+                p += 4
+                if channel == -1:
+                    return
+                if (w & 2) == 0:
+                    t = ticks.unwrap((w >> 2) & 0xffffff, 24)
+                    self.sink.on_lh2_beam(self.serial, self.ep, host, t, channel, (w >> 26) & 1, (w >> 27) & 1)
+                else:
+                    t = ticks.unwrap((w >> 3) & 0xffffff, 24)
+                    self.sink.on_lh2_sensor(self.serial, self.ep, host, t * TICK + (HALF_TICK if w & 4 else 0.0), channel, w >> 27)
+
+    def _pulse(self, host, t, w, sensor):
+        if sensor < 0xf7:
+            self.sink.on_pulse(self.serial, self.ep, host, t, w, sensor & 0x1f)
+        else:
+            self.sink.on_aux(self.serial, self.ep, host)
+
+
+class _ButtonsParser:
+    """ButtonsReportParser (wired buttons interface, report 0x01): buttons, trigger, axes and a
+    battery byte. Not ported: no analysis here uses them. The C++ only reads the device clock
+    (ticks.Last()) and never advances it, so skipping these reports changes no other data."""
+
+    def __init__(self, sink, ep):
+        self.sink, self.ep = sink, ep
+
+    def parse(self, host, data, last):
+        self.sink.on_skipped('wired buttons report (not decoded)', self.ep, host)
+
+
+class Decoder:
+    """ReportDecoder (usb_transport.cpp), feeding a Sink."""
+
+    def __init__(self, sink):
+        self.sink = sink
+        self.devices = {}   # serial -> DeviceState
+        self.eps = {}       # ep -> dict
+        self.unknown_eps = set()  # endpoint ids last announced with a kind this decoder does not know
+
+    def add_endpoint(self, e):
+        if e.kind not in KIND_NAMES:  # newer than this port: skip it and, later, its reports
+            self.eps.pop(e.ep, None)
+            self.unknown_eps.add(e.ep)
+            self.sink.on_skipped('endpoint of unknown kind %d' % e.kind, e.ep, None)
+            return
+        self.unknown_eps.discard(e.ep)
+        dev = self.devices.get(e.serial)
+        if dev is None:
+            dev = self.devices[e.serial] = DeviceState(e.serial)
+        if e.gyro_range >= 0:
+            dev.gyro_range = e.gyro_range
+        if e.accel_range >= 0:
+            dev.accel_range = e.accel_range
+        st = {'info': e, 'last_wireless': 0.0, 'connected': True}
+        if e.kind == KIND_IMU:
+            st['parser'] = _ImuParser(dev, self.sink, e.serial, e.ep, seq=is_doorman(e))
+        elif e.kind == KIND_OPTICAL:
+            st['parser'] = _OpticalParser(dev, self.sink, e.serial, e.ep)
+        elif e.kind == KIND_BUTTONS:
+            st['parser'] = _ButtonsParser(self.sink, e.ep)
+        else:
+            st['parser'] = _WirelessParser(dev, self.sink, e.serial, e.ep)
+        self.eps[e.ep] = st
+        self.sink.on_endpoint(e)
+
+    def _reset_wireless(self, st, host, why, same_device=False):
+        e = st['info']
+        dev = DeviceState(e.serial)
+        dev.gyro_range, dev.accel_range = e.gyro_range, e.accel_range
+        self.devices[e.serial] = dev
+        known = st['parser'].known if same_device else (0xff, 0xff)
+        st['parser'] = _WirelessParser(dev, self.sink, e.serial, e.ep, known)
+        st['connected'] = False
+        st['last_wireless'] = 0.0
+        self.sink.on_radio_reset(e.serial, e.ep, host, why)
+
+    def on_report(self, host, ep, last, data):
+        st = self.eps.get(ep)
+        if st is None:
+            if ep in self.unknown_eps:
+                self.sink.on_skipped('report on an endpoint of unknown kind', ep, host)
+            return
+        e = st['info']
+        n = len(data)
+        if n:
+            self.sink.on_report(e.serial, ep, host, data[0], n)
+        if e.kind != KIND_WIRELESS:
+            st['parser'].parse(host, data, last)
+            return
+        if not n:
+            return
+        if data[0] == 0x26:
+            self._reset_wireless(st, host, 'off notification (report 0x26)')
+            return
+        if data[0] != 0x23 and data[0] != 0x24:
+            return
+        if st['last_wireless'] and host - st['last_wireless'] > 1.0:
+            self._reset_wireless(st, host, 'radio gap > 1 s', same_device=True)
+        if not st['connected']:
+            st['connected'] = True
+            self.sink.on_attach(e.serial, ep, host)
+        st['last_wireless'] = host
+        st['parser'].parse(host, data, last)
+
+
+def decode_file(path, sink):
+    """Decodes a whole recording into `sink`. Returns (capture_start_host_time, error or None)."""
+    dec = Decoder(sink)
+    start = None
+    error = None
+    try:
+        for rec in read_records(path):
+            if rec[0] == 'report':
+                _, host, ep, last, data = rec
+                if start is None and host > 0:
+                    start = host
+                dec.on_report(host, ep, last, data)
+            else:
+                dec.add_endpoint(rec[1])
+    except ValueError as ex:
+        error = str(ex)
+    return start, error
+
+
+class StatsSink(Sink):
+    """Mirror of lhtool's StatsSink (apps/lhtool/main.cpp), for the cross-check."""
+
+    def __init__(self):
+        self.devs = {}
+
+    def _d(self, serial):
+        d = self.devs.get(serial)
+        if d is None:
+            d = self.devs[serial] = {'imu': 0, 'pulses': 0, 'beam': 0, 'sensor_words': 0, 'first': 0.0, 'last': 0.0,
+                                     'channels': {}, 'sensors': {}}
+        return d
+
+    def on_endpoint(self, e):
+        self._d(e.serial)
+
+    def on_imu(self, serial, ep, host, ticks, raw6, new, ranges_known):
+        if not (new and ranges_known):
+            return
+        d = self._d(serial)
+        d['imu'] += 1
+        t = ticks * TICK
+        if d['first'] == 0:
+            d['first'] = t
+        d['last'] = t
+
+    def on_lh2_beam(self, serial, ep, host, ticks, channel, bit26, bit27):
+        d = self._d(serial)
+        d['beam'] += 1
+        d['channels'][channel] = d['channels'].get(channel, 0) + 1
+
+    def on_lh2_sensor(self, serial, ep, host, time_s, channel, sensor):
+        d = self._d(serial)
+        d['sensor_words'] += 1
+        d['sensors'][sensor] = d['sensors'].get(sensor, 0) + 1
+
+    def on_pulse(self, serial, ep, host, ticks, width, sensor):
+        d = self._d(serial)
+        d['pulses'] += 1
+        d['sensors'][sensor] = d['sensors'].get(sensor, 0) + 1
+
+    def lines(self):
+        out = []
+        for serial in sorted(self.devs):
+            d = self.devs[serial]
+            span = d['last'] - d['first']
+            out.append('%s: imu=%d (%.0f Hz) pulses=%d lh2beam=%d lh2sensor=%d' % (
+                serial, d['imu'], d['imu'] / span if span > 0 else 0.0, d['pulses'], d['beam'], d['sensor_words']))
+            if d['channels']:
+                out.append('  lh2 channels: ' + ' '.join('%d:%d' % kv for kv in sorted(d['channels'].items())))
+        return out
+
+
+def _main():
+    import sys
+    s = StatsSink()
+    start, err = decode_file(sys.argv[1], s)
+    print('\n'.join(s.lines()))
+    if err:
+        print('decode error:', err)

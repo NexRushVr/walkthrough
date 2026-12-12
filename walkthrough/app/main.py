@@ -1,0 +1,366 @@
+"""Walkthrough desktop controller, frame loop and Windows entry point."""
+
+import argparse
+import os
+from pathlib import Path
+from queue import Empty, SimpleQueue
+import sys
+from tempfile import TemporaryDirectory, gettempdir, mkdtemp
+from threading import Event, Thread
+
+from walkthrough import cli, replay
+from walkthrough.report import lower_priority
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog='walkthrough-app', description=__doc__)
+    parser.add_argument('--smoke', action='store_true', help='render each tab offscreen using a synthetic room')
+    parser.add_argument('--screenshots', type=Path, metavar='DIR', help='save PNGs of the synthetic tabs with --smoke')
+    args = parser.parse_args(argv)
+    if args.screenshots and not args.smoke:
+        parser.error('--screenshots requires --smoke')
+    try:
+        from imgui_bundle import portable_file_dialogs
+    except ImportError as error:
+        parser.exit(1, f'Install walkthrough[app] for the desktop app: {error}\n')
+    lower_priority()
+    try:
+        if args.smoke:
+            from .demo import make_result
+
+            with TemporaryDirectory(prefix='walkthrough-smoke-') as temporary:
+                root = Path(temporary)
+                app = App(root, root)
+                app.load(make_result(root))
+                _run_window(app, args.screenshots, smoke=True)
+        else:
+            reports = replay._local_appdata() / 'Walkthrough' / 'Reports'
+            scratch = replay._scratch_location(gettempdir())
+            _run_window(App(reports, scratch))
+    except (OSError, RuntimeError) as error:
+        if sys.stderr is not None:
+            print(f'Walkthrough: {error}', file=sys.stderr)
+        elif not args.smoke:
+            portable_file_dialogs.message('Walkthrough', str(error)).result()
+        return 1
+    return 0
+
+
+class App:
+    def __init__(self, reports, scratch):
+        self.reports = reports
+        self.scratch = scratch
+        self.recordings = replay._local_appdata() / 'openhouse' / 'recordings'
+        self.lhtool = None
+        self.reflections = None
+        self.tab = 'Overview'
+        self.result = None
+        self.data = None
+        self.radio_device = 0
+        self.status = 'Ready'
+        self.error = False
+        self.fraction = 0.
+        self.shared_path = None
+        self.dialog = None
+        self.dialog_action = None
+        self.events = SimpleQueue()
+        self.cancel = Event()
+        self.worker = None
+
+    @property
+    def busy(self):
+        return self.worker is not None
+
+    def load(self, result, data=None):
+        from .panels import PanelData
+
+        self.result = result
+        self.data = PanelData.load(result) if data is None else data
+        self.radio_device = 0
+        self.shared_path = None
+        self.tab = 'Overview'
+        self.status = 'Reports ready'
+
+    def _start(self, task):
+        self.cancel.clear()
+        self.error = False
+        self.fraction = 0.
+        self.status = 'Starting'
+
+        def progress(stage, fraction):
+            self.events.put(('progress', (stage, fraction)))
+
+        def work():
+            try:
+                self.events.put(task(progress, self.cancel.is_set))
+            except replay.RunCancelled:
+                self.events.put(('cancelled', 'Cancelled'))
+            except Exception as error:
+                self.events.put(('error', str(error)))
+
+        self.worker = Thread(target=work, name='walkthrough-worker')
+        self.worker.start()
+
+    def start_recording(self, source):
+        if self.busy:
+            return
+        if replay._capture_stem(source.name) is None and source.suffix.lower() != '.zip':
+            self.status = 'Select an .lhraw, .lhraw.gz or bug-report .zip.'
+            self.error = True
+            return
+        lhtool, reflections = self.lhtool, self.reflections
+
+        def analyze(progress, cancel):
+            from .panels import PanelData
+
+            self.reports.mkdir(parents=True, exist_ok=True)
+            out = Path(mkdtemp(prefix='session-', dir=self.reports)) / 'report'
+            result = cli.run_all(source, out, False, progress, cancel, lhtool=lhtool,
+                                 reflections=reflections, scratch_dir=self.scratch)
+            return 'loaded', (result, PanelData.load(result))
+
+        self._start(analyze)
+
+    def _start_share(self, parent):
+        if self.result is None or self.busy:
+            return
+        result = self.result
+
+        def write_share(progress, cancel):
+            from .share import export
+
+            return 'shared', export(result, parent, self.scratch, progress, cancel)
+
+        self._start(write_share)
+
+    def _pick_file(self, title, folder, filters, action):
+        from imgui_bundle import portable_file_dialogs
+
+        self.dialog = portable_file_dialogs.open_file(title, str(folder), filters)
+        self.dialog_action = action
+
+    def pick_recording(self):
+        folder = self.recordings if self.recordings.is_dir() else Path.home()
+        self._pick_file('Open an openhouse recording', folder,
+                        ['Recordings and bug reports', '*.lhraw *.lhraw.gz *.zip'], self.start_recording)
+
+    def pick_lhtool(self):
+        self._pick_file('Choose lhtool.exe', Path.home(), ['Replay tool', 'lhtool.exe'],
+                        lambda path: setattr(self, 'lhtool', path))
+
+    def pick_reflections(self):
+        self._pick_file('Choose reflections JSON', Path.home(), ['Reflections report', '*.json'],
+                        lambda path: setattr(self, 'reflections', path))
+
+    def pick_share_folder(self):
+        from imgui_bundle import portable_file_dialogs
+
+        self.dialog = portable_file_dialogs.select_folder('Choose a folder for the share bundle', str(Path.home()))
+        self.dialog_action = self._start_share
+
+    def open_folder(self, folder):
+        try:
+            if not folder.is_dir():
+                raise FileNotFoundError(f'Folder unavailable: {folder}')
+            os.startfile(folder)
+        except OSError as error:
+            self.status, self.error = str(error), True
+
+    def open_report(self, name):
+        from .share import open_page
+
+        try:
+            open_page(self.result.out / name, self.scratch)
+        except OSError as error:
+            self.status, self.error = str(error), True
+
+    def poll(self):
+        if self.dialog is not None and self.dialog.ready(0):
+            path = self.dialog.result()
+            action = self.dialog_action
+            self.dialog = self.dialog_action = None
+            if path:
+                action(Path(path[0] if isinstance(path, list) else path))
+        while True:
+            try:
+                event, value = self.events.get_nowait()
+            except Empty:
+                return
+            if event == 'progress':
+                if not self.cancel.is_set():
+                    self.status, self.fraction = value
+                continue
+            self.worker.join()
+            self.worker = None
+            if event == 'loaded':
+                self.load(*value)
+            elif event == 'shared':
+                self.shared_path = value.out
+                self.status = value.note or f'Share bundle ready ({value.png_count} PNGs)'
+            else:
+                self.status, self.error = value, event == 'error'
+
+    def render(self, title_font):
+        from imgui_bundle import imgui
+
+        from . import panels, theme
+
+        self.poll()
+        viewport = imgui.get_main_viewport()
+        imgui.set_next_window_pos(viewport.work_pos)
+        imgui.set_next_window_size(viewport.work_size)
+        imgui.begin('##walkthrough', flags=(imgui.WindowFlags_.no_decoration | imgui.WindowFlags_.no_move |
+                                            imgui.WindowFlags_.no_saved_settings | imgui.WindowFlags_.no_scrollbar))
+        style = imgui.get_style()
+        height = imgui.get_content_region_avail().y - imgui.get_frame_height_with_spacing() - 6
+        sidebar_width = max(imgui.get_font_size() * 15, imgui.calc_text_size('Walkthrough').x * 2 + 74)
+        imgui.begin_child('sidebar', (sidebar_width, height), imgui.ChildFlags_.border)
+        theme.mark(imgui.get_font_size() * 2)
+        theme.heading('Walkthrough', title_font)
+        imgui.spacing()
+        imgui.separator()
+        imgui.spacing()
+        imgui.push_style_var(imgui.StyleVar_.item_spacing, (style.item_spacing.x, 4))
+        for tab in panels.TABS:
+            if theme.navigation(tab, self.tab == tab):
+                self.tab = tab
+        imgui.pop_style_var()
+        imgui.set_cursor_pos_y(max(imgui.get_cursor_pos_y(), height - imgui.get_frame_height_with_spacing() - 9))
+        about = imgui.button('About')
+        imgui.end_child()
+        imgui.same_line()
+        imgui.push_style_color(imgui.Col_.child_bg, (0, 0, 0, 0))
+        imgui.begin_child('page', (0, height), imgui.ChildFlags_.always_use_window_padding)
+        imgui.pop_style_color()
+        theme.heading(self.tab, title_font)
+        imgui.spacing()
+        panels.draw(self)
+        imgui.end_child()
+        imgui.separator()
+        if self.busy:
+            width = max(1, imgui.get_content_region_avail().x - imgui.get_font_size() * 10)
+            imgui.progress_bar(self.fraction, (width, 0), self.status)
+            imgui.same_line()
+            imgui.begin_disabled(self.cancel.is_set())
+            if imgui.button('Cancel'):
+                self.cancel.set()
+                self.status = 'Cancelling...'
+            imgui.end_disabled()
+        else:
+            imgui.text_colored(theme.BAD if self.error else theme.GOOD, self.status.split('\n')[0])
+            if self.error or self.status.startswith('PNG'):
+                if imgui.is_item_hovered():
+                    imgui.set_tooltip(self.status)
+        if about:
+            imgui.open_popup('About Walkthrough')
+        visible, _ = imgui.begin_popup_modal('About Walkthrough', flags=imgui.WindowFlags_.always_auto_resize)
+        if visible:
+            theme.heading('Walkthrough', title_font)
+            imgui.text_unformatted('A walkthrough of your openhouse sessions.')
+            imgui.text_unformatted('for openhouse, not affiliated')
+            if imgui.button('Close'):
+                imgui.close_current_popup()
+            imgui.end_popup()
+        imgui.end()
+
+
+def _save_frame(path, width, height):
+    from OpenGL import GL
+    from PIL import Image
+
+    GL.glPixelStorei(GL.GL_PACK_ALIGNMENT, 1)
+    pixels = GL.glReadPixels(0, 0, width, height, GL.GL_RGB, GL.GL_UNSIGNED_BYTE)
+    image = Image.frombytes('RGB', (width, height), pixels).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+    with path.open('xb') as stream:
+        image.save(stream, format='PNG')
+
+
+def _run_window(app, screenshots=None, *, smoke=False):
+    from imgui_bundle import imgui, implot
+    from imgui_bundle.python_backends.glfw_backend import GlfwRenderer
+    import glfw
+    from OpenGL import GL
+    from PIL import Image
+
+    from . import panels, theme
+
+    if not glfw.init():
+        raise RuntimeError('Could not initialize the desktop graphics backend.')
+    window = context = plot_context = renderer = None
+    try:
+        glfw.window_hint(glfw.VISIBLE, not smoke)
+        glfw.window_hint(glfw.CONTEXT_VERSION_MAJOR, 3)
+        glfw.window_hint(glfw.CONTEXT_VERSION_MINOR, 3)
+        glfw.window_hint(glfw.OPENGL_PROFILE, glfw.OPENGL_CORE_PROFILE)
+        window = glfw.create_window(1200, 735, 'Walkthrough', None, None)
+        if window is None or not window:
+            raise RuntimeError('Walkthrough needs a desktop graphics driver with OpenGL 3.3.')
+        glfw.set_window_size_limits(window, 820, 500, glfw.DONT_CARE, glfw.DONT_CARE)
+        with Image.open(Path(__file__).with_name('walkthrough.ico')) as icon:
+            glfw.set_window_icon(window, 1, icon.convert('RGBA'))
+        glfw.make_context_current(window)
+        glfw.swap_interval(0 if smoke else 1)
+        context = imgui.create_context()
+        plot_context = implot.create_context()
+        io = imgui.get_io()
+        io.set_ini_filename('')
+        io.config_flags |= imgui.ConfigFlags_.nav_enable_keyboard
+        scale = 1.0 if smoke else max(1.0, min(2.0, glfw.get_window_content_scale(window)[0]))
+        theme.apply(scale)
+        title = theme.load_fonts(scale)
+        renderer = GlfwRenderer(window)
+
+        def drop(_window, paths):
+            if len(paths) == 1 and app.dialog is None:
+                app.start_recording(Path(paths[0]))
+            elif len(paths) != 1 and not app.busy:
+                app.status, app.error = 'Drop one recording at a time.', True
+
+        glfw.set_drop_callback(window, drop)
+
+        def frame(save_to=None):
+            renderer.process_inputs()
+            imgui.new_frame()
+            app.render(title)
+            imgui.render()
+            width, height = glfw.get_framebuffer_size(window)
+            GL.glViewport(0, 0, width, height)
+            GL.glClearColor(.067, .075, .098, 1)
+            GL.glClear(GL.GL_COLOR_BUFFER_BIT)
+            draw = imgui.get_draw_data()
+            renderer.render(draw)
+            if smoke and draw.total_vtx_count == 0:
+                raise RuntimeError(f'{app.tab} did not produce draw data.')
+            if save_to is not None:
+                _save_frame(save_to, width, height)
+            glfw.swap_buffers(window)
+
+        if smoke:
+            if screenshots is not None:
+                screenshots.mkdir(parents=True, exist_ok=True)
+            for number, tab in enumerate(panels.TABS, 1):
+                app.tab = tab
+                glfw.poll_events()
+                for _ in range(2):
+                    frame()
+                name = tab.lower().replace('/', '-').replace(' ', '-')
+                frame(screenshots / f'{number:02d}-{name}.png' if screenshots is not None else None)
+                print(f'{tab}: rendered 3 frames')
+        else:
+            while not glfw.window_should_close(window):
+                glfw.wait_events_timeout(1 / (30 if app.busy else 60))
+                if not glfw.get_window_attrib(window, glfw.ICONIFIED):
+                    frame()
+    finally:
+        if app.worker is not None:
+            app.cancel.set()
+            app.worker.join()
+        if renderer is not None:
+            renderer.shutdown()
+        if plot_context is not None:
+            implot.destroy_context(plot_context)
+        if context is not None:
+            imgui.destroy_context(context)
+        if window:
+            glfw.destroy_window(window)
+        glfw.terminate()

@@ -1,0 +1,599 @@
+"""Build the analysis cache from the existing placement extractor and session-report rules."""
+import argparse
+import array
+import bisect
+import collections
+from collections import defaultdict
+from contextlib import contextmanager
+import hashlib
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+
+from . import gaps, recording as lhraw
+from .report import lower_priority, quat_to_matrix
+from .replay import ReplayResult
+
+BIN = 0.1
+SOB_PERIOD_TICKS = [959000, 957000, 953000, 949000, 947000, 943000, 941000, 939000, 937000, 929000, 919000,
+                    911000, 907000, 901000, 893000, 887000]
+FRESH_LIGHT_S = 0.2
+MAX_INTERP_GAP_S = 4.0
+
+
+def slerp(q0, q1, f):
+    """Row-wise slerp between unit quaternions q0, q1 (N x 4) at fractions f (N)."""
+    q0 = q0 / np.linalg.norm(q0, axis=-1, keepdims=True)
+    q1 = q1 / np.linalg.norm(q1, axis=-1, keepdims=True)
+    d = np.sum(q0 * q1, axis=-1)
+    q1 = np.where(d[:, None] < 0, -q1, q1)
+    d = np.abs(d)
+    th = np.arccos(np.clip(d, -1, 1))
+    s = np.sin(th)
+    small = s < 1e-6
+    a = np.where(small, 1 - f, np.sin((1 - f) * th) / np.where(small, 1, s))
+    b = np.where(small, f, np.sin(f * th) / np.where(small, 1, s))
+    q = a[:, None] * q0 + b[:, None] * q1
+    return q / np.linalg.norm(q, axis=-1, keepdims=True)
+
+
+def imu_frame_model(config_json):
+    """(points N x 3, normals N x 3, hw_channel_of_index list) in the IMU frame, exactly as
+    TrackedObjectModel::FromJson + InImuFrame (openhouse src/tracking/tracked_object.cpp)."""
+    j = json.loads(config_json)
+    lc = j['lighthouse_config']
+    pts = np.array(lc['modelPoints'], float)
+    nrm = np.array(lc['modelNormals'], float)
+    cmap = lc.get('channelMap', list(range(len(pts))))
+    imu = j.get('imu', j)
+    if 'trackref_from_imu' in j:
+        p = j['trackref_from_imu']
+        q = np.array([p[3], p[0], p[1], p[2]], float)
+        t = np.array(p[4:7], float)
+        Rq = quat_to_matrix(q)
+    else:
+        x = np.array(imu.get('plus_x', [1, 0, 0]), float)
+        z = np.array(imu.get('plus_z', [0, 0, 1]), float)
+        t = np.array(imu.get('position', [0, 0, 0]), float)
+        x = x / np.linalg.norm(x)
+        z = z / np.linalg.norm(z)
+        c1 = np.cross(z, x)
+        c1 /= np.linalg.norm(c1)
+        c2 = np.cross(x, c1)
+        c2 /= np.linalg.norm(c2)
+        Rq = np.stack([x, c1, c2], axis=1)      # objectFromImu rotation
+    # InImuFrame: p' = R^T (p - t), n' = R^T n
+    pi = (pts - t) @ Rq
+    ni = nrm @ Rq
+    ni /= np.linalg.norm(ni, axis=1, keepdims=True)
+    model = j.get('model_number') or j.get('model_name') or ''
+    return pi, ni, list(cmap), model
+
+
+def poses_on_bins(tr, nbins, binw):
+    """Pose at each bin centre from light-fresh trace rows; gaps up to MAX_INTERP_GAP_S are bridged by
+    interpolation (the replay's own output freezes in gaps, which would be wrong for geometry)."""
+    pos = np.zeros((nbins, 3), np.float32)
+    quat = np.zeros((nbins, 4), np.float32)
+    quat[:, 0] = 1
+    kind = np.zeros(nbins, np.uint8)
+    t, fresh, p, q = tr
+    if len(t) == 0 or not fresh.any():
+        return pos, quat, kind
+    tf, pf, qf = t[fresh], p[fresh], q[fresh]
+    tc = (np.arange(nbins) + 0.5) * binw
+    i = np.searchsorted(tf, tc)
+    lo = np.clip(i - 1, 0, len(tf) - 1)
+    hi = np.clip(i, 0, len(tf) - 1)
+    dlo = tc - tf[lo]
+    dhi = tf[hi] - tc
+    near = np.where(np.abs(dlo) <= np.abs(dhi), lo, hi)
+    dnear = np.abs(tc - tf[near])
+    direct = dnear <= 0.03
+    span = tf[hi] - tf[lo]
+    bridge = (~direct) & (i > 0) & (i < len(tf)) & (span <= MAX_INTERP_GAP_S) & (span > 0)
+    pos[direct] = pf[near[direct]]
+    quat[direct] = qf[near[direct]]
+    kind[direct] = 1
+    if bridge.any():
+        fr = np.clip(dlo[bridge] / span[bridge], 0, 1)
+        pos[bridge] = pf[lo[bridge]] + (pf[hi[bridge]] - pf[lo[bridge]]) * fr[:, None]
+        quat[bridge] = slerp(qf[lo[bridge]], qf[hi[bridge]], fr)
+        kind[bridge] = 2
+    return pos, quat, kind
+
+
+class ChannelLight:
+    """Raw LH2 light from one base-station channel on one device, per revolution and sweep.
+
+    A beam word marks the start of a rotor revolution (angle 0); a hit's angle is
+    2*pi*(t - beam)/period and the first half turn is plane 0, the second plane 1
+    (disambiguator_sob.cpp). One (revolution, plane) with at least one hit is one sweep:
+    the same unit as one optical frame in the driver."""
+
+    def __init__(self, channel):
+        self.channel = channel
+        self.nominal = SOB_PERIOD_TICKS[channel] / 48e6
+        self.period = self.nominal
+        self.last_beam = None
+        self.rev = 0
+        self.beams = 0
+        self.words = 0
+        self.words_unassigned = 0
+        self.open = {}
+        # beams, sweeps, sensor_sum, welllit(>=4), words, sweeps>=2, eligible (>=2 sensors left after the duplicate
+        # rule, own and next beam word seen), sweeps with a sensor hit twice, sensors hit twice
+        self.bins = collections.defaultdict(lambda: [0, 0, 0, 0, 0, 0, 0, 0, 0])
+        self.beam_revs = set()
+        self.hist = [0] * 33
+        self.first_rt = None
+        self.last_rt = None
+
+    def reset(self):
+        self.flush(None)
+        self.last_beam = None
+
+    def beam(self, t, b):
+        if self.last_beam is not None:
+            d = t - self.last_beam
+            if abs(d) > 10.0:
+                self.flush(None)
+                self.last_beam = None
+            elif d <= 0:
+                return
+        if self.last_beam is None:
+            self.rev += 1000  # a new anchor never shares revolution ids with the old one
+        else:
+            d = t - self.last_beam
+            revs = round(d / self.period)
+            if revs <= 0:
+                return
+            if revs == 1 and 0.995 * self.period < d < 1.005 * self.period:
+                self.period += (d - self.period) * 0.03  # as SobDisambiguator::OnBeamWord
+            self.rev += revs
+        self.last_beam = t
+        self.beams += 1
+        self.bins[b][0] += 1
+        self.beam_revs.add(self.rev)
+        self.flush(self.rev - 2)
+        if len(self.beam_revs) > 64:
+            self.beam_revs = {r for r in self.beam_revs if r > self.rev - 16}
+
+    def hit(self, t, sensor, b):
+        self.words += 1
+        self.bins[b][4] += 1
+        if self.last_beam is None or abs(t - self.last_beam) > 10.0:
+            self.words_unassigned += 1
+            return
+        ph = (t - self.last_beam) / self.period
+        r = math.floor(ph)
+        key = (self.rev + r, 1 if ph - r >= 0.5 else 0)
+        e = self.open.get(key)
+        bit = 1 << sensor
+        if e is None:
+            self.open[key] = [bit, b, 0]
+        else:
+            if e[0] & bit:
+                e[2] |= bit  # this sensor was already hit in this sweep
+            e[0] |= bit
+
+    def flush(self, before):
+        for key in [k for k in self.open if before is None or k[0] < before]:
+            mask, b, dup = self.open.pop(key)
+            n = mask.bit_count()
+            nd = dup.bit_count()
+            self.hist[n] += 1
+            c = self.bins[b]
+            c[1] += 1
+            c[2] += n
+            c[3] += n >= 4
+            c[5] += n >= 2
+            # The driver keeps a sensor only if it appears once in the frame (LighthouseDirect::Gather), and
+            # LighthouseDirect::OnFrame drops a frame unless both its syncs are real: this revolution's beam
+            # word and the next one's (SobDisambiguator::Emit marks a predicted sync as not real).
+            c[6] += (n - nd) >= 2 and key[0] in self.beam_revs and (key[0] + 1) in self.beam_revs
+            c[7] += nd > 0
+            c[8] += nd
+
+
+class Sweeps(ChannelLight):
+    """Reuse the decoder's revolution/plane reconstruction and keep two-sensor sweeps."""
+
+    def __init__(self, channel, mask):
+        super().__init__(channel)
+        self.mask = mask
+        self.seen = array.array('i')
+        self.first_hits = 0
+
+    def hit(self, t, sensor, b):
+        if self.mask & (1 << sensor):
+            super().hit(t, sensor, b)
+
+    def flush(self, before):
+        for key in [k for k in self.open if before is None or k[0] < before]:
+            mask, b, _ = self.open.pop(key)
+            self.first_hits += 1
+            if mask.bit_count() >= 2:
+                self.seen.append(b)
+
+
+def report_rate(reports):
+    """Reports per second over their observed span."""
+    span = reports[-1] - reports[0] if len(reports) > 1 else 0
+    return (len(reports) - 1) / span if span > 0 else 0
+
+
+class Stream:
+    def __init__(self):
+        self.host = array.array('d')
+        self.ticks = array.array('q')
+        self.breaks = set()
+        self.reports = array.array('d')
+        self.motion = array.array('d')
+        self.segments = []
+        self.energy = defaultdict(lambda: [0, 0., 0.])
+
+    def restart(self):
+        if self.ticks:
+            self.breaks.add(len(self.ticks))
+
+    def missing(self, n):
+        """Same count as session_report.py, using its device-period and pause rules."""
+        bins = np.zeros(n, np.uint32)
+        unplaced = bins.copy()
+        if not self.segments or not any(link != gaps.LINK_WIRED for _, link in self.segments):
+            return bins, unplaced, {}
+        if len(self.ticks) < 3:
+            return bins, unplaced, {}
+        deltas = np.diff(np.asarray(self.ticks))
+        steps = deltas.copy()
+        excluded = np.array(sorted(k - 1 for k in self.breaks if k < len(self.ticks)), dtype=int)
+        if len(excluded) < len(steps):
+            steps[excluded] = np.iinfo(steps.dtype).max
+        else:
+            excluded = excluded[:0]
+        middle = (len(steps) - len(excluded)) // 2
+        steps.partition(middle)
+        period = int(steps[middle])
+        if period <= 0:
+            return bins, unplaced, {'error': 'nonpositive median IMU step'}
+        starts, links = zip(*self.segments)
+        motion = self.motion, report_rate(self.motion)
+        reports = self.reports, report_rate(self.reports)
+
+        def rep_at(i):
+            return motion if links[bisect.bisect_right(starts, i) - 1] == gaps.LINK_DOORMAN else reports
+
+        total, gap_events, pauses, _, _, _ = gaps.imu_step_rule(
+            deltas.tolist(), self.host, period, *reports, self.breaks, rep_at)
+        for end, duration, count in gap_events:
+            b = max(0, int(end / BIN))
+            bins[b] += count
+            if duration > 0.2:
+                unplaced[b] += count
+        assert int(bins.sum()) == total
+        return bins, unplaced, {'missing': total, 'received': len(self.ticks), 'period_ticks': period,
+                                 'gap_events': len(gap_events), 'excluded_pauses': len(pauses),
+                                 'stream_restarts': len(self.breaks)}
+
+
+def model_fields(cfg):
+    j = json.loads(cfg)
+    forward = np.array([0., 0., -1.])
+    ref = j.get('trackref_from_imu')
+    if ref:
+        forward = -quat_to_matrix(np.array([ref[3], *ref[:3]]))[2]
+    else:
+        imu = j.get('imu', j)
+        axis = np.asarray(imu.get('plus_z', [0, 0, 1]), float)
+        if np.linalg.norm(axis) > 0:
+            forward = -axis / np.linalg.norm(axis)
+    return {'model': j.get('model_number') or j.get('model_name') or '',
+            'class': j.get('device_class', ''), 'hardware_role': j.get('tracked_controller_role', ''),
+            'imu_forward': forward.tolist()}
+
+
+class AnalysisSink(lhraw.Sink):
+    """Placement's capture origin and sensor model, with bounded sweep/energy storage."""
+
+    def __init__(self):
+        self.t0 = None
+        self.cfg = {}
+        self.streams = defaultdict(Stream)
+        self.optical = {}
+        self.links = {}
+        self.endpoints = {}
+        self.sensor_masks = {}
+        self.device_endpoints = defaultdict(set)
+        self.ranges = {}
+        self.last_bin = 0
+        self.report_bin = 0
+
+    def on_endpoint(self, e):
+        if e.config_json:
+            self.cfg[e.serial] = e.config_json
+        if not e.serial.startswith('LHR-'):
+            return
+        link = self.links[e.ep] = gaps.link_of(e)
+        self.endpoints[e.ep] = e
+        self.device_endpoints[e.serial].add((link, e.pid, e.iface))
+        ranges = self.ranges.setdefault(e.serial, [-1, -1])
+        for i, (value, scales) in enumerate(((e.accel_range, lhraw.ACCEL_FULL_SCALE_G),
+                                             (e.gyro_range, lhraw.GYRO_FULL_SCALE_DPS))):
+            if 0 <= value < len(scales):
+                ranges[i] = value
+        if link == gaps.LINK_DOORMAN and e.kind == lhraw.KIND_IMU:
+            self.streams[e.serial].restart()
+            self.on_radio_reset(e.serial, e.ep, None, 'Doorman reconnect')
+        if e.config_json and e.serial not in self.sensor_masks:
+            try:
+                _, _, channels, _ = imu_frame_model(e.config_json)
+                self.sensor_masks[e.serial] = sum(1 << c for c in set(channels) if 0 <= c < 32)
+            except (KeyError, ValueError):
+                pass
+
+    def on_report(self, serial, ep, host, report_id, length):
+        if self.t0 is None and host > 0:
+            self.t0 = host
+        if self.t0 is None:
+            return
+        rt = host - self.t0
+        # Capture endpoints are merged in write order. A few initial timestamps
+        # can precede the first written report; keep them in the first time bin.
+        self.report_bin = max(0, int(rt / BIN))
+        self.last_bin = max(self.last_bin, self.report_bin)
+        link = self.links.get(ep)
+        if link is None:
+            return
+        stream = self.streams[serial]
+        stream.reports.append(rt)
+        if link == gaps.LINK_DOORMAN and report_id == 0x20 and self.endpoints[ep].kind == lhraw.KIND_IMU:
+            if stream.motion and rt - stream.motion[-1] > 1:
+                stream.restart()
+            stream.motion.append(rt)
+
+    def on_radio_reset(self, serial, ep, host, why):
+        for sweep in self.optical.get(serial, {}).values():
+            sweep.reset()
+
+    def on_imu(self, serial, ep, host, ticks, raw6, new, known):
+        if not new or ep not in self.endpoints or self.t0 is None:
+            return
+        stream = self.streams[serial]
+        link = self.links[ep]
+        if not stream.segments or stream.segments[-1][1] != link:
+            stream.segments.append((len(stream.ticks), link))
+        stream.ticks.append(ticks)
+        stream.host.append(host - self.t0)
+        ar, gr = self.ranges[serial]
+        if known and ar >= 0 and gr >= 0:
+            a, b, c, x, y, z = raw6
+            accel = math.sqrt(a*a + b*b + c*c) * lhraw.ACCEL_FULL_SCALE_G[ar] / 32768 - 1
+            gyro2 = (x*x + y*y + z*z) * (lhraw.GYRO_FULL_SCALE_DPS[gr] / 32768)**2
+            row = stream.energy[self.report_bin]
+            row[0] += 1
+            row[1] += accel**2
+            row[2] += gyro2
+
+    def on_lh2_beam(self, serial, ep, host, ticks, channel, bit26, bit27):
+        mask = self.sensor_masks.get(serial)
+        if not mask or self.t0 is None or host < self.t0:
+            return
+        channels = self.optical.get(serial)
+        if channels is None:
+            channels = self.optical[serial] = {}
+        sw = channels.get(channel)
+        if sw is None:
+            sw = channels[channel] = Sweeps(channel, mask)
+        sw.beam(ticks * lhraw.TICK, self.report_bin)
+
+    def on_lh2_sensor(self, serial, ep, host, t, channel, sensor):
+        sw = self.optical.get(serial, {}).get(channel)
+        if sw is not None and host >= self.t0:
+            sw.hit(t, sensor, self.report_bin)
+
+
+def read_poses(trace, t0, devices, n):
+    """Placement pose sampler, retaining at most one light-fresh row per 25 ms per device."""
+    rows = {d: (array.array('d'), array.array('f'), array.array('f')) for d in devices}
+    last = {}
+    with trace.open('rb') as f:
+        for line in f:
+            if b'"position"' not in line or b'"tracking"' not in line:
+                continue
+            j = json.loads(line)
+            d = j['serial']
+            if d not in rows or not j['valid'] or j['state'] != 'tracking' or j['ft'] <= 0:
+                continue
+            if not -0.005 <= j['pt'] - j['ft'] < FRESH_LIGHT_S:
+                continue
+            rt = j['t'] - t0
+            mark = math.floor(rt / 0.025)
+            if d in last and mark <= last[d]:
+                continue
+            last[d] = mark
+            t, p, q = rows[d]
+            t.append(rt)
+            p.extend(j['position'])
+            q.extend(j['orientation'])
+    pos = np.empty((n, len(devices), 3), np.float32)
+    quat = np.empty((n, len(devices), 4), np.float32)
+    kind = np.empty((n, len(devices)), np.uint8)
+    for i, d in enumerate(devices):
+        t, p, q = map(np.asarray, rows[d])
+        data = t, np.ones(len(t), bool), p.reshape(-1, 3), q.reshape(-1, 4)
+        pos[:, i], quat[:, i], kind[:, i] = poses_on_bins(data, n, BIN)
+    return pos, quat, kind
+
+
+def room_data(room_path, stdout):
+    with room_path.open(encoding='utf-8') as f:
+        rooms = json.load(f).get('rooms', [])
+    if not rooms:
+        raise ValueError('The replay roommap.json contains no solved rooms.')
+    room = max(rooms, key=lambda item: len(item.get('bases', [])))
+    stations = sorted(({'name': 'LHB-%08X' % base['serial'],
+                        'pos': np.array(base['pose']['position'], float),
+                        'R': quat_to_matrix(base['pose']['orientation'])}
+                       for base in room.get('bases', [])), key=lambda station: station['name'])
+    channels = {}
+    with stdout.open('rb') as f:
+        for line in f:
+            if b'"channel"' in line and b'"base"' in line:
+                j = json.loads(line)
+                channels[j['base']] = int(j['channel'])
+    floor = next((room[k] for k in ('floorY', 'floor_y') if isinstance(room.get(k), (float, int))), None)
+    if room.get('floorAligned') is True:
+        floor = 0.
+    bases = [s['name'] for s in stations]
+    ch = [channels.get(s, 0) for s in bases]
+    if len({c for c in ch if c}) != sum(c != 0 for c in ch):
+        raise ValueError('Replay assigned the same channel to more than one room station')
+    return stations, bases, ch, floor
+
+
+@contextmanager
+def replay_completion(pid):
+    """Hold the replay's Windows process handle while decoding, then check its exit."""
+    if pid is None:
+        yield None
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.WaitForSingleObject.restype = wintypes.DWORD
+    k.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = k.OpenProcess(0x00101000, False, pid)  # synchronize and query limited information
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    def complete():
+        print(f'Waiting for the replay process ({pid}) before reading its outputs.', flush=True)
+        while (result := k.WaitForSingleObject(handle, 15000)) == 258:
+            pass
+        if result != 0:
+            raise ctypes.WinError(ctypes.get_last_error())
+        code = wintypes.DWORD()
+        if not k.GetExitCodeProcess(handle, ctypes.byref(code)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if code.value:
+            raise RuntimeError(f'Replay process {pid} exited with {code.value}')
+
+    try:
+        yield complete
+    finally:
+        k.CloseHandle(handle)
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def build(recording, replay_result):
+    """Build cache.npz next to a completed replay trace and return its path."""
+    return build_cache(recording, replay_result, replay_result.trace.with_name('cache.npz'))
+
+
+def build_cache(recording, replay_result, out, wait=None):
+    recording, out = Path(recording), Path(out)
+    trace = replay_result.trace
+    if out.exists():
+        raise FileExistsError(out)
+    sink = AnalysisSink()
+    start, error = lhraw.decode_file(recording, sink)
+    if start is None or error:
+        if error and error.startswith('unsupported recording version'):
+            raise lhraw.UnsupportedRecording(error)
+        raise ValueError(f'Incomplete decoding: {error or "the recording contains no reports"}')
+    n = sink.last_bin + 1
+    device_order = [serial for serial in sink.device_endpoints if serial in sink.cfg or serial in sink.streams]
+    devices = sorted(device_order)
+    if sink.t0 is None:
+        sink.t0 = start
+    print(f'Decoded {n} bins, {len(devices)} devices.', flush=True)
+    if wait:
+        wait()
+    print('Reading the completed replay and counting gaps.', flush=True)
+    stations, bases, channels, floor = room_data(replay_result.roommap, replay_result.stdout)
+    shape = (n, len(devices))
+    motion = np.zeros((*shape, 3), np.float32)
+    received = np.zeros(shape, np.uint32)
+    missing, unplaced = received.copy(), received.copy()
+    seen = np.zeros((*shape, len(bases)), np.uint16)
+    beams = seen.copy()
+    pos, quat, kind = read_poses(trace, sink.t0, devices, n)
+    metadata = []
+    points, normals = [], []
+    for i, d in enumerate(devices):
+        cfg = sink.cfg.get(d, '{}')
+        fields = model_fields(cfg)
+        fields['endpoints'] = sorted(sink.device_endpoints[d])
+        try:
+            p, normal, _, _ = imu_frame_model(cfg)
+        except (KeyError, ValueError):
+            p = normal = np.empty((0, 3))
+        points.append(p)
+        normals.append(normal)
+        stream = sink.streams.pop(d, Stream())
+        host_bins = np.maximum(0, (np.asarray(stream.host) / BIN).astype(int))
+        received[:, i] = np.bincount(host_bins, minlength=n)
+        missing[:, i], unplaced[:, i], fields['gap_check'] = stream.missing(n)
+        if stream.energy:
+            motion[list(stream.energy), i] = list(stream.energy.values())
+        metadata.append(fields)
+        for s, ch in enumerate(channels):
+            sw = sink.optical.get(d, {}).get(ch - 1)
+            if sw is None:
+                continue
+            sw.flush(None)
+            seen[:, i, s] = np.bincount(np.asarray(sw.seen), minlength=n)
+            keys = list(sw.bins)
+            if keys:
+                beams[keys, i, s] = [sw.bins[k][0] for k in keys]
+    size = max(map(len, points), default=0)
+    pm = np.zeros((len(devices), size, 3))
+    nm = np.zeros_like(pm)
+    for i, (p, normal) in enumerate(zip(points, normals)):
+        pm[i, :len(p)], nm[i, :len(p)] = p, normal
+    inputs = {k: {'file': p.name, 'sha256': sha256(p)} for k, p in
+              (('recording', recording), ('trace', trace), ('room', replay_result.roommap),
+               ('replay_events', replay_result.stdout))}
+    info = {'recording': recording.name.removesuffix('.lhraw'), 'capture_start': sink.t0,
+            'bin_s': BIN, 'devices': devices, 'device_order': device_order, 'metadata': metadata, 'stations': bases,
+            'channels': channels, 'documented_floor_y_m': floor, 'inputs': inputs}
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open('xb') as f:
+        np.savez_compressed(f, info=json.dumps(info), pos=pos, quat=quat, kind=kind, received=received,
+                            missing=missing, unplaced=unplaced, motion=motion, points=pm, normals=nm,
+                            seen=seen, beams=beams, base_pos=[s['pos'] for s in stations],
+                            base_rot=[s['R'] for s in stations])
+    print(f'Wrote {out}', flush=True)
+    return out
+
+
+def main(*, priority=lower_priority):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--recording', type=Path, required=True)
+    ap.add_argument('--trace', type=Path, required=True)
+    ap.add_argument('--out', type=Path, required=True)
+    ap.add_argument('--replay-pid', type=int, help="Windows lhtool PID. Decode during replay and wait for its successful exit.")
+    args = ap.parse_args()
+    priority()
+    with replay_completion(args.replay_pid) as wait:
+        replay = ReplayResult(args.trace, args.trace.with_name('roommap.json'), args.trace.with_name('stdout.jsonl'))
+        build_cache(args.recording, replay, args.out, wait)
+
+
+if __name__ == '__main__':
+    main()

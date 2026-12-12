@@ -1,0 +1,215 @@
+"""Create a local anonymized HTML bundle and render its pages with isolated Edge."""
+
+import base64
+from contextlib import closing, suppress
+from dataclasses import dataclass
+import http.client
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory, mkdtemp
+from time import monotonic, sleep
+
+import websocket
+
+from walkthrough import anonymize, cli, replay
+
+
+HTML = ('index.html', *(name for name, _ in cli.PAGES))
+EDGE_FLAGS = ('--no-first-run', '--no-default-browser-check', '--disable-background-networking',
+              '--disable-component-update', '--disable-sync', '--disable-extensions', '--disable-default-apps',
+              '--disable-domain-reliability', '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND')
+WIDTH, HEIGHT, MAX_PNG_HEIGHT = 1440, 900, 8000
+
+
+@dataclass(frozen=True)
+class ShareResult:
+    out: Path
+    png_count: int
+    note: str = ''
+
+
+def find_edge():
+    for name in ('ProgramFiles(x86)', 'ProgramFiles', 'LOCALAPPDATA'):
+        if root := os.environ.get(name):
+            path = Path(root) / 'Microsoft' / 'Edge' / 'Application' / 'msedge.exe'
+            if path.is_file():
+                return path
+    return None
+
+
+def open_page(page, scratch):
+    edge = find_edge()
+    if edge is None:
+        raise FileNotFoundError(f'Edge is unavailable. The HTML report is at {page}.')
+    profile = Path(mkdtemp(prefix='edge-view-', dir=scratch))
+    subprocess.Popen([str(edge), f'--user-data-dir={profile}', *EDGE_FLAGS, '--new-window', page.as_uri()],
+                     creationflags=replay.BELOW_NORMAL)
+
+
+class _DevTools:
+    def __init__(self, socket, cancel):
+        self.socket = socket
+        self.cancel = cancel
+        self.sequence = 0
+
+    def call(self, method, **params):
+        replay.check_cancel(self.cancel)
+        self.sequence += 1
+        self.socket.send(json.dumps({'id': self.sequence, 'method': method, 'params': params}))
+        deadline = monotonic() + 45
+        while monotonic() < deadline:
+            replay.check_cancel(self.cancel)
+            try:
+                response = json.loads(self.socket.recv())
+            except websocket.WebSocketTimeoutException:
+                continue
+            if response.get('id') != self.sequence:
+                continue
+            if 'error' in response:
+                raise RuntimeError(f'Edge {method}: {response["error"]["message"]}')
+            return response['result']
+        raise TimeoutError(f'Edge did not finish {method}.')
+
+    def evaluate(self, expression, *, await_promise=False):
+        result = self.call('Runtime.evaluate', expression=expression, returnByValue=True,
+                           awaitPromise=await_promise)
+        if 'exceptionDetails' in result:
+            return None  # The previous page's JavaScript context may be navigating away.
+        return result['result'].get('value')
+
+
+def _edge_target(profile, process, cancel):
+    marker = profile / 'DevToolsActivePort'
+    deadline = monotonic() + 20
+    while monotonic() < deadline and process.poll() is None:
+        replay.check_cancel(cancel)
+        if marker.is_file():
+            port, _, _ = marker.read_text(encoding='ascii').partition('\n')
+            if port.isdecimal():
+                with closing(http.client.HTTPConnection('127.0.0.1', int(port), timeout=1)) as connection:
+                    try:
+                        connection.request('GET', '/json/list')
+                        targets = json.load(connection.getresponse())
+                        if target := next((t for t in targets if t['type'] == 'page'), None):
+                            return f'ws://127.0.0.1:{port}/devtools/page/{target["id"]}'
+                    except (OSError, http.client.HTTPException, ValueError):
+                        pass
+        sleep(.1)
+    raise RuntimeError('Edge did not start its local screenshot session.')
+
+
+def _capture(devtools, source, target):
+    url = source.as_uri()
+    navigation = devtools.call('Page.navigate', url=url)
+    if navigation.get('errorText'):
+        raise RuntimeError(f'Edge could not open {source.name}: {navigation["errorText"]}')
+    deadline = monotonic() + 20
+    room = source.name == 'room3d.html'
+    ready = 'document.querySelector("#stage")?.dataset.loaded === "true"' if room else 'true'
+    while monotonic() < deadline:
+        if devtools.evaluate(f'location.href === {json.dumps(url)} && document.readyState === "complete" && {ready}'):
+            break
+        if room:
+            error = devtools.evaluate('document.querySelector("#error:not([hidden])")?.textContent')
+            if error and ('WebGL' in error or 'interrupted' in error):
+                raise RuntimeError(error)
+        sleep(.1)
+    else:
+        raise TimeoutError(f'{source.name} did not finish rendering in Edge.')
+    if not room:
+        devtools.evaluate('document.querySelectorAll("details").forEach(section => section.open = true)')
+    devtools.evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))',
+                      await_promise=True)
+    height = math.ceil(devtools.call('Page.getLayoutMetrics')['cssContentSize']['height'])
+    images = []
+    for offset in range(0, height, MAX_PNG_HEIGHT):
+        clip = {'x': 0, 'y': offset, 'width': WIDTH, 'height': min(MAX_PNG_HEIGHT, height - offset), 'scale': 1}
+        name = f'{source.stem}-{offset // MAX_PNG_HEIGHT + 1}' if height > MAX_PNG_HEIGHT else source.stem
+        image = target / f'{name}.png'
+        capture = devtools.call('Page.captureScreenshot', format='png', captureBeyondViewport=True,
+                               fromSurface=True, clip=clip)
+        with image.open('xb') as stream:
+            stream.write(base64.b64decode(capture['data'], validate=True))
+        images.append(image)
+    return images
+
+
+def _render_pngs(edge, staging, scratch, on_progress, cancel):
+    with TemporaryDirectory(prefix='edge-png-', dir=scratch) as profile_name:
+        profile = Path(profile_name)
+        command = [str(edge), f'--user-data-dir={profile}', *EDGE_FLAGS, '--headless=new', '--remote-debugging-port=0',
+                   '--enable-unsafe-swiftshader', '--use-angle=swiftshader', '--hide-scrollbars', 'about:blank']
+        with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              creationflags=replay.BELOW_NORMAL | replay.NO_WINDOW) as process:
+            endpoint = None
+            try:
+                endpoint = _edge_target(profile, process, cancel)
+                with closing(websocket.create_connection(endpoint, timeout=1, suppress_origin=True,
+                                                         http_no_proxy=['127.0.0.1'])) as socket:
+                    devtools = _DevTools(socket, cancel)
+                    devtools.call('Network.enable')
+                    devtools.call('Network.setBlockedURLs', urls=['http://*', 'https://*', 'ws://*', 'wss://*'])
+                    devtools.call('Emulation.setDeviceMetricsOverride', width=WIDTH, height=HEIGHT,
+                                  deviceScaleFactor=1, mobile=False)
+                    devtools.call('Emulation.setEmulatedMedia', features=[{'name': 'prefers-color-scheme', 'value': 'dark'}])
+                    images = []
+                    for index, name in enumerate(HTML):
+                        on_progress(f'Rendering {name}', .45 + .50 * index / len(HTML))
+                        images.extend(_capture(devtools, staging / name, staging))
+                    return images
+            finally:
+                if endpoint is not None and process.poll() is None:
+                    with suppress(OSError, subprocess.TimeoutExpired, websocket.WebSocketException):
+                        with closing(websocket.create_connection(endpoint, timeout=2, suppress_origin=True,
+                                                                 http_no_proxy=['127.0.0.1'])) as socket:
+                            socket.send('{"id":1,"method":"Browser.close"}')
+                            process.wait(timeout=6)
+                if process.poll() is None:
+                    process.terminate()
+
+
+def export(result, parent, scratch, on_progress=lambda *_: None, cancel=None):
+    parent = replay._scratch_location(parent)
+    scratch = replay._scratch_location(scratch)
+    scratch.mkdir(parents=True, exist_ok=True)
+    on_progress('Replacing identifiers', .15)
+    replay.check_cancel(cancel)
+    with TemporaryDirectory(prefix='share-', dir=scratch) as temporary:
+        staging = Path(temporary)
+        for name in cli.OUTPUT_FILES:
+            shutil.copyfile(result.out / name, staging / name)
+        anonymize.apply(staging, result.share_labels or {}, shared_recording='Shared session')
+        cli._write_index(staging / 'index.html', 'Shared session')
+
+        images, note = [], ''
+        if edge := find_edge():
+            try:
+                images = _render_pngs(edge, staging, scratch, on_progress, cancel)
+            except replay.RunCancelled:
+                raise
+            except (OSError, RuntimeError, websocket.WebSocketException) as error:
+                note = f'PNG export unavailable: {error}'
+        else:
+            note = 'PNGs skipped because Microsoft Edge is unavailable.'
+
+        on_progress('Writing share bundle', .98)
+        replay.check_cancel(cancel)
+        parent.mkdir(parents=True, exist_ok=True)
+        out = Path(mkdtemp(prefix='Walkthrough-share-', dir=parent))
+        files = [*(staging / name for name in HTML), *images]
+        created = []
+        try:
+            for source in files:
+                destination = out / source.name
+                with source.open('rb') as reader, destination.open('xb') as writer:
+                    created.append(destination)
+                    shutil.copyfileobj(reader, writer)
+        except OSError:
+            for path in created:
+                path.unlink(missing_ok=True)
+            raise
+    return ShareResult(out, len(images), note)
