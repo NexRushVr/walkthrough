@@ -1,9 +1,11 @@
+from html import escape
 import json
 import re
 
 import numpy as np
+import pytest
 
-from walkthrough import anonymize, cli
+from walkthrough import anonymize, cli, loss_map
 from fixtures.make_synthetic import DEVICES, STATION
 from test_cli import run_cli
 
@@ -56,38 +58,88 @@ def test_numeric_receiver_label_preserves_report_numbers(run_cli, tmp_path):
     assert '"channel":1' in room
 
 
-def test_identifiers_in_any_format_are_replaced(tmp_path):
-    names = {'LHR-QWERTYUIOP': 'Tracker 1', 'VENDOR_puck.7': 'Tracker 2', '31415926': 'Tracker 3',
-             'LHB-XYZ99': 'Base ch 1', 'RADIO-Z': 'Receiver A'}
-    data = {'recording': 'private', 'devices': {name: {'missing': 31415926} for name in names},
-            'note': 'lhr-qwertyuiop near VENDOR_puck.7, then LHR-OTHERUNIT', 'device': '31415926'}
-    (tmp_path / 'extra.json').write_text(json.dumps(data), encoding='utf-8')
-    (tmp_path / 'index.html').write_text('<p>VENDOR_puck.7 LHB-XYZ99 radio-z 31415926 rows</p>', encoding='utf-8')
-    anonymize.apply(tmp_path, names, shared_recording='Shared session')
-    shared = json.loads((tmp_path / 'extra.json').read_bytes())
-    assert set(shared['devices']) == set(names.values())
-    assert shared['devices']['Tracker 1']['missing'] == 31415926
-    assert shared['device'] == 'Tracker 3'
-    assert shared['note'] == 'Tracker 1 near Tracker 2, then Tracker 4'
-    # A numeric serial cannot be told from a count in free text, so numbers there stay as they are.
-    assert (tmp_path / 'index.html').read_text(encoding='utf-8') == '<p>Tracker 2 Base ch 1 Receiver A 31415926 rows</p>'
-
-
-def test_unusual_serial_does_not_reach_the_reports(run_cli, tmp_path, monkeypatch):
-    run, recording, _ = run_cli
+def rename(monkeypatch, device=None, receiver=None):
+    """Give the synthetic session a different device or receiver name before the reports are built."""
     build = cli.extract.build
 
     def renamed(*args):
         cache = build(*args)
         with np.load(cache) as source:
             arrays = {name: source[name] for name in source.files}
-        arrays['info'] = np.array(str(arrays['info']).replace(DEVICES[1], 'LHR-ZZTRACKER'))
+        info = json.loads(str(arrays['info']))
+        if device is not None:
+            for field in ('devices', 'device_order'):
+                info[field] = [device if name == DEVICES[1] else name for name in info.get(field, info['devices'])]
+        arrays['info'] = np.array(json.dumps(info))
         with open(cache, 'wb') as stream:
             np.savez_compressed(stream, **arrays)
         return cache
 
     monkeypatch.setattr(cli.extract, 'build', renamed)
+    if receiver is not None:
+        render = loss_map.run
+
+        def run(cache, out, *args, **kwargs):
+            result = render(cache, out, *args, **kwargs)
+            path = out / 'loss_map.json'
+            path.write_text(path.read_text(encoding='utf-8').replace('TEST-RADIO-A', receiver), encoding='utf-8')
+            return result
+
+        monkeypatch.setattr(loss_map, 'run', run)
+
+
+def room_data(out):
+    return json.loads(anonymize.ROOM_DATA.search((out / 'room3d.html').read_text(encoding='utf-8'))[2])
+
+
+@pytest.mark.parametrize('name', ['LHR-ZZTRACKER', 'lhr-lower_case-9', 'VENDOR_puck.7', 'A&B<tracker>9', '31415926'])
+def test_unusual_device_names_do_not_reach_the_reports(run_cli, tmp_path, monkeypatch, name):
+    run, _, _ = run_cli
+    rename(monkeypatch, device=name)
     out = tmp_path / 'share'
     assert run(out, '--anonymize') == 0
     for path in out.iterdir():
-        assert b'zztracker' not in path.read_bytes().lower(), path.name
+        content = path.read_text(encoding='utf-8').lower()
+        assert name.lower() not in content and escape(name.lower()) not in content, path.name
+    assert {row['id'] for row in room_data(out)['paths']} == {'Tracker 1', 'Tracker 2'}
+
+
+@pytest.mark.parametrize('name', ['import', 'const', 'Room', 'Fewer', '0.29', 'devices'])
+@pytest.mark.parametrize('kind', ['device', 'receiver'])
+def test_ordinary_words_as_names_leave_pages_intact(run_cli, tmp_path, monkeypatch, kind, name):
+    run, _, _ = run_cli
+    baseline, out = tmp_path / 'baseline', tmp_path / 'share'
+    with monkeypatch.context() as patch:
+        rename(patch, **{kind: 'LHR-00000000' if kind == 'device' else 'TEST-RADIO-A'})
+        assert run(baseline, '--anonymize') == 0
+    rename(monkeypatch, **{kind: name})
+    assert run(out, '--anonymize') == 0
+    for path in baseline.iterdir():
+        # Receivers are lettered in name order, so a new name can change the letter but nothing else.
+        pages = [re.sub(r'Receiver [A-Z]\b', 'Receiver', (folder / path.name).read_text(encoding='utf-8'))
+                 for folder in (baseline, out)]
+        assert pages[0] == pages[1], path.name
+
+
+def test_reflections_text_is_not_kept(run_cli, tmp_path):
+    run, _, _ = run_cli
+    reflections = tmp_path / 'reflections.json'
+    reflections.write_text(json.dumps({
+        'surfaces': [{'id': 'my wall', 'facing': 'secret', 'hull_world': [[0, 0, 0], [1, 0, 0], [0, 1, 0]],
+                      'points_sample': [[0, 0, 0]]}],
+        'marks': [{'place': [0., 1., -1.], 'reflected_hits': 3, 'device_id': '<my puck>'}]}), encoding='utf-8')
+    out = tmp_path / 'share'
+    assert run(out, '--anonymize', '--reflections', str(reflections)) == 0
+    layer = room_data(out)['reflections']
+    assert [row['label'] for row in layer['surfaces']] == ['Surface 1']
+    assert layer['hits'][0]['label'].startswith('Surface 1 ') and layer['hits'][-1]['device'] == 'Tracker 3'
+    assert not {'my wall', 'secret', 'my puck'} & {w for w in ('my wall', 'secret', 'my puck')
+                                                  if w in json.dumps(layer)}
+
+
+def test_leftover_identifier_stops_the_report(run_cli, tmp_path, monkeypatch):
+    run, _, _ = run_cli
+    monkeypatch.setattr(anonymize.occlusion_map, 'render', lambda *_, **__: f'<p>{STATION}</p>')
+    out = tmp_path / 'share'
+    assert run(out, '--anonymize') == 1
+    assert not out.exists()

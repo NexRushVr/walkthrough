@@ -8,10 +8,13 @@ import re
 from . import body_roles, loss_map, occlusion_map, room3d
 from .report import html_page
 
-SERIAL = re.compile(r'(?<![0-9A-Z])LH[RB]-[0-9A-Z]{4,}|OHDG-[0-9A-Z_-]*', re.IGNORECASE)
+SERIAL = re.compile(r'LH[RB]-[0-9A-Z_-]+|OHDG-[0-9A-Z_-]*', re.IGNORECASE)
 SLOT = re.compile(r'(?: slot |/)\d+$', re.IGNORECASE)
+DATA_URI = re.compile(r'data:text/javascript;base64,[0-9A-Za-z+/=]+')
 ROOM_DATA = re.compile(r'(<script id="room-data" type="application/json">)(.*?)(</script>)', re.DOTALL)
 RECEIVER_FIELDS = {'receiver', 'dongle', 'receiver_slot'}
+DEVICE_FIELDS = {'device', 'head_device', 'devices'}
+NAME_MAPS = {'devices': 'Tracker', 'bases': 'Base', 'stations': 'Base'}
 RECEIVER_MAPS = {'doorman_receivers', 'receiver_curve_checks', 'receiver_directions'}
 
 
@@ -24,7 +27,7 @@ def _letters(index):
 
 
 def build_mapping(info, loss):
-    devices = info.get('device_order', info['devices'])
+    devices = list(dict.fromkeys([*info.get('device_order', ()), *info['devices']]))
     label = {serial: f'Tracker {i}' for i, serial in enumerate(devices, 1)}
     label.update({station: f'Base ch {channel}' if channel else f'Base {i}'
                   for i, (station, channel) in enumerate(zip(info['stations'], info['channels']), 1)})
@@ -43,56 +46,63 @@ def build_mapping(info, loss):
     return label
 
 
-def _identifiers(labels):
-    """Match the session's own identifiers, whatever their format, then any serial-shaped text."""
-    # A short or numeric name such as receiver "0" would also match ordinary report text and numbers.
-    known = sorted((name for name in labels if len(name) >= 4 and not name.isdecimal()), key=len, reverse=True)
-    literal = [rf'(?<![0-9A-Z]){re.escape(name)}(?![0-9A-Z])' for name in known]
-    return re.compile('|'.join([*literal, SERIAL.pattern]), re.IGNORECASE)
+def _serial_like(name):
+    """Tell a name that can be searched for in text from an ordinary word or number."""
+    return len(name) >= 6 and any(c.isdigit() for c in name) and not name.replace('.', '').isdecimal()
 
 
 def apply(out_dir, mapping, *, shared_recording=None):
-    """Redact identifiers in the report bundle's UTF-8 JSON and HTML files."""
+    """Replace identifiers in the report data, then rebuild the pages from it.
+
+    Names are replaced in the fields that hold them. Finished page text and scripts are never searched, so a
+    device with an ordinary word as its name cannot change them.
+    """
     out = Path(out_dir)
     labels = {serial.upper(): label for serial, label in mapping.items()}
     used = set(labels.values())
-    identifiers = _identifiers(labels)
-    # Device and station names are also replaced when they are a whole value, even if short or numeric.
-    whole = {name: label for name, label in labels.items() if not label.startswith('Receiver ')}
+    names = sorted(filter(_serial_like, labels), key=len, reverse=True)
+    embedded = re.compile('|'.join([*map(re.escape, names), SERIAL.pattern]), re.IGNORECASE)
+    tracked = {name: label for name, label in labels.items() if not label.startswith('Receiver ')}
     generators = {
-        'LHR': (f'Tracker {i}' for i in count(1)),
-        'LHB': (f'Base {i}' for i in count(1)),
-        'OHD': (f'Receiver {_letters(i)}' for i in count(1)),
+        'Tracker': (f'Tracker {i}' for i in count(1)),
+        'Base': (f'Base {i}' for i in count(1)),
+        'Receiver': (f'Receiver {_letters(i)}' for i in count(1)),
     }
 
-    def label_serial(match):
-        serial = match[0].upper()
-        if serial not in labels:
-            labels[serial] = next(label for label in generators[serial[:3]] if label not in used)
-            used.add(labels[serial])
-        return labels[serial]
+    def label_name(name, kind):
+        name = name.upper()
+        if name not in labels:
+            labels[name] = next(label for label in generators[kind] if label not in used)
+            used.add(labels[name])
+        return labels[name]
+
+    def label_match(match):
+        kind = {'LHB': 'Base', 'OHD': 'Receiver'}.get(match[0][:3].upper(), 'Tracker')
+        return label_name(match[0], kind)
 
     def plain(text):
-        return whole.get(text.upper()) or identifiers.sub(label_serial, text)
+        return tracked.get(text.upper()) or embedded.sub(label_match, text)
 
     def receiver(text):
         parts = []
         for part in text.split(' / '):
             slot = SLOT.search(part)
             serial = part[:slot.start()] if slot else part
-            label = labels.get(serial.upper()) or identifiers.sub(label_serial, serial)
-            parts.append(label + (slot[0] if slot else ''))
+            parts.append((label_name(serial, 'Receiver') if serial else '') + (slot[0] if slot else ''))
         return ' / '.join(parts)
 
     def redact(value, field=None):
         if isinstance(value, dict):
-            key_label = receiver if field in RECEIVER_MAPS else plain
-            return {key_label(key): redact(item, key) for key, item in value.items()}
+            if field in NAME_MAPS:
+                return {label_name(key, NAME_MAPS[field]): redact(item) for key, item in value.items()}
+            return {receiver(key) if field in RECEIVER_MAPS else key: redact(item, key) for key, item in value.items()}
         if isinstance(value, list):
             if field == 'others':
                 return [[redact(at), redact(dongle, 'dongle')] for at, dongle in value]
-            return [redact(item, field) for item in value]
+            return [redact(item, field if isinstance(item, str) else None) for item in value]
         if isinstance(value, str):
+            if field in DEVICE_FIELDS and value:
+                return label_name(value, 'Tracker')
             return receiver(value) if field in RECEIVER_FIELDS else plain(value)
         return value
 
@@ -102,6 +112,20 @@ def apply(out_dir, mapping, *, shared_recording=None):
             for field in ('inputs', 'driver_sidecar', 'receiver_log'):
                 data.pop(field, None)
         return redact(data)
+
+    def reflection_data(layer):
+        # The reflections layer comes from another program, so none of its own text is kept.
+        surfaces = {}
+        for i, surface in enumerate(layer['surfaces'], 1):
+            surfaces.setdefault(surface['label'], f'Surface {i}')
+            surface.update(label=f'Surface {i}', facing=None)
+        for hit in layer['hits']:
+            origin, dot, kind = hit['label'].rpartition(' \u00b7 ')
+            if dot and origin.startswith('Surface '):
+                hit['label'] = surfaces.setdefault(origin, f'Surface {len(surfaces) + 1}') + dot + kind
+            if hit.get('device') is not None:
+                hit['device'] = label_name(str(hit['device']), 'Tracker')
+        return layer
 
     documents = {}
     for path in sorted(out.glob('*.json')):
@@ -114,18 +138,21 @@ def apply(out_dir, mapping, *, shared_recording=None):
         'loss_map': (loss_map.TITLE, lambda data: loss_map.render(data, short_stations=False)),
         'occlusion_map': (occlusion_map.TITLE, lambda data: occlusion_map.render(data, short_stations=False)),
     }
-    for path in sorted(out.glob('*.html')):
-        if path.stem in renderers and path.stem in documents:
-            title, render = renderers[path.stem]
-            data = documents[path.stem]
+    for stem, (title, render) in renderers.items():
+        path = out / f'{stem}.html'
+        if path.exists() and stem in documents:
+            data = documents[stem]
             path.write_text(html_page(title, data['recording'], render(data)), encoding='utf-8')
-        else:
-            text = path.read_bytes().decode('utf-8')
-            if path.name == 'room3d.html':
-                text = ROOM_DATA.sub(lambda match: match[1] + room3d.script_json(report_data(json.loads(match[2])))
-                                     + match[3], text)
-            path.write_bytes(identifiers.sub(label_serial, text).encode('utf-8'))
+    path = out / 'room3d.html'
+    if path.exists():
+        room = json.loads(ROOM_DATA.search(path.read_text(encoding='utf-8'))[2])
+        layer = reflection_data(room.pop('reflections'))
+        room = report_data(room)
+        room['reflections'] = layer
+        path.write_bytes(room3d.render(room))
 
+    known = re.compile('|'.join(map(re.escape, names)) or r'(?!)', re.IGNORECASE)
     for path in sorted((*out.glob('*.json'), *out.glob('*.html'))):
-        if identifiers.search(path.read_text(encoding='utf-8')):
+        text = DATA_URI.sub('', path.read_text(encoding='utf-8'))
+        if known.search(text) or SERIAL.search(text):
             raise RuntimeError(f'An identifier is still in {path.name}. The report was not anonymized.')

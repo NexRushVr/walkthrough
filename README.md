@@ -46,7 +46,7 @@ openhouse reconstructs the device positions during replay. Short sessions and pa
 
 ## Before you share a report
 
-Reports can include device serials and your room layout. Add `--anonymize` to replace device, base-station, and receiver identifiers with labels and remove the recording name. Use a generic `--out` folder name too. **Anonymized reports still show room geometry and motion.**
+Reports can include device serials and your room layout. Add `--anonymize` to replace device, base-station, and receiver identifiers with labels and remove the recording name. Hardware model names stay. Use a generic `--out` folder name too. **Anonymized reports still show room geometry and motion, so look through the pages before you post them.**
 
 ## Options
 
