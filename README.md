@@ -4,11 +4,13 @@ Walkthrough turns [openhouse](https://github.com/YusufOzmen01/openhouse) recordi
 
 It is an unofficial extension, independent of the openhouse project.
 
+**[Open the live demo](https://nexrushvr.github.io/walkthrough/)** to spin the 3D room around and look through the reports in your browser.
+
 ![3D view of the synthetic demo session with device paths, base-station coverage, a possible blocker and an area with higher wireless loss](docs/images/hero.png)
 
 *Built-in demo. The room and the session are synthetic.*
 
-## Try the demo
+## Build the demo yourself
 
 The demo needs Python 3.10 or later. It does not need openhouse, a headset, or a recording. Download this repository (**Code > Download ZIP**) and unzip it, or clone it. Then run this in its folder:
 
