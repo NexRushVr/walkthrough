@@ -42,12 +42,26 @@ a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 <main>
 <h1>Walkthrough</h1>
 <p>See where your base stations reach, where your trackers lose wireless samples, and what might be in the way. Walkthrough builds pages like these from an <a href="https://github.com/YusufOzmen01/openhouse">openhouse</a> recording.</p>
+<h2>A real session</h2>
+<p>Five minutes of full-body play in a real room: seven base stations, nine trackers and two controllers. Serials, names, receiver logs and dates were removed before replay. The room layout and the movement are real.</p>
+<p class="note">Want to run it yourself? <a href="https://github.com/NexRushVr/walkthrough/releases/download/example-session-1/walkthrough-example-session.zip">Download the recording</a> (64 MB) and follow <a href="https://github.com/NexRushVr/walkthrough#use-your-own-session">Use your own session</a>.</p>
+<a class="room" href="real/room3d.html">
+<img src="real-room.webp" width="1600" height="1024" alt="3D view of the real session with device paths, seven base stations and coverage">
+<span>Open the real 3D room &rarr;</span>
+</a>
+<ul class="pages">
+<li><a href="real/occlusion_map.html"><strong>Base-station coverage</strong><span>Real session</span></a></li>
+<li><a href="real/loss_map.html"><strong>Wireless loss</strong><span>Real session</span></a></li>
+<li><a href="real/body_roles.html"><strong>Body roles</strong><span>Real session</span></a></li>
+</ul>
+<h2>Synthetic demo</h2>
+<p>The session that <code>python -m walkthrough demo</code> builds, with a cabinet blocking one base station and one corner with higher wireless loss.</p>
 <a class="room" href="room3d.html">
 <img src="room.webp" width="1600" height="1024" alt="3D view of the demo room with device paths, base stations, a possible blocker and an area with higher wireless loss">
 <span>Open the 3D room &rarr;</span>
 </a>
 <p class="note">The room and the five-minute session are synthetic. No real person or room was recorded.</p>
-<h2>The other pages</h2>
+<h2>The synthetic pages</h2>
 <ul class="pages">
 <li><a href="occlusion_map.html"><strong>Base-station coverage</strong><span>Which station reached each device, and what might be in the way?</span></a></li>
 <li><a href="loss_map.html"><strong>Wireless loss</strong><span>Which device lost motion samples, when, and where in the room?</span></a></li>
