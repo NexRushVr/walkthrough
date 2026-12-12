@@ -28,8 +28,10 @@ a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .note { color: var(--muted); font-size: .92rem; }
 .room { display: block; margin: 1.8rem 0 .6rem; border: 1px solid var(--edge); border-radius: 10px; overflow: hidden; background: #0c1421; color: var(--ink); text-decoration: none; }
 .room img { display: block; width: 100%; height: auto; }
-.room span { display: block; padding: .85rem 1.1rem; border-top: 1px solid var(--edge); background: var(--panel); font-weight: 620; }
-.room:hover, .pages a:hover { border-color: var(--accent); }
+.room span { display: block; padding: .95rem 1.1rem; background: #f5a64b; color: #10151e; font-size: 1.15rem; font-weight: 700; }
+.room:hover span, .room:focus-visible span { background: #ffbf70; }
+.room:hover { border-color: #f5a64b; }
+.pages a:hover { border-color: var(--accent); }
 .pages { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 12px; padding: 0; margin: 0; list-style: none; }
 .pages a { display: block; height: 100%; padding: 1rem 1.1rem; border: 1px solid var(--edge); border-radius: 10px; background: var(--panel); text-decoration: none; }
 .pages strong { display: block; color: var(--accent); }
@@ -42,7 +44,7 @@ a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 <p>See where your base stations reach, where your trackers lose wireless samples, and what might be in the way. Walkthrough builds pages like these from an <a href="https://github.com/YusufOzmen01/openhouse">openhouse</a> recording.</p>
 <a class="room" href="room3d.html">
 <img src="room.webp" width="1600" height="1024" alt="3D view of the demo room with device paths, base stations, a possible blocker and an area with higher wireless loss">
-<span>Open the 3D room</span>
+<span>Open the 3D room &rarr;</span>
 </a>
 <p class="note">The room and the five-minute session are synthetic. No real person or room was recorded.</p>
 <h2>The other pages</h2>
