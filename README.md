@@ -1,48 +1,77 @@
 # Walkthrough
 
-A walkthrough of your openhouse sessions. Walkthrough is an unofficial extension for openhouse recordings and is independent of the openhouse project. Replay and reports run locally on Windows 10 or 11.
+Walkthrough turns [openhouse](https://github.com/YusufOzmen01/openhouse) recordings into reports on wireless sample loss, Lighthouse 2.0 coverage, and likely tracker placement. It runs locally on Windows 10 or 11 and has no telemetry.
 
-## Run a session
+It is an unofficial extension, independent of the openhouse project.
 
-Use Python 3.10 or later. From this folder, run `pip install numpy`. Unzip an openhouse release and find `apps\lhtool.exe` inside it. The openhouse installer does not keep this executable.
+![3D view of the synthetic demo session with device paths, base-station coverage, a possible blocker and an area with higher wireless loss](docs/images/hero.png)
 
-Use an openhouse bug-report zip that includes one recording and `config/roommap.json`, or a `.lhraw` or `.lhraw.gz` recording with its matching `roommap.json` beside it. Exit SteamVR before replaying.
+*Built-in demo. The room and the session are synthetic.*
+
+## Try the demo
+
+The demo needs Python 3.10 or later. It does not need openhouse, a headset, or a recording. Download this repository (**Code > Download ZIP**) and unzip it, or clone it. Then run this in its folder:
 
 ```powershell
-python -m walkthrough run session.zip --lhtool "path\to\apps\lhtool.exe" --out report --anonymize
+pip install numpy
+python -m walkthrough demo --out demo-report
 ```
 
-Open `report/index.html` for the HTML pages. Walkthrough also writes JSON for body roles, wireless loss, and base-station coverage.
+Open `demo-report\index.html`. The five-minute session has eleven devices, four base stations, a cabinet that blocks one station, and one part of the room with higher wireless loss.
 
-- `--lhtool PATH` picks the replay executable and raises an error if the file is missing. If omitted, Walkthrough checks openhouse install paths, `PATH`, and `Downloads\openhouse*\apps\lhtool.exe`.
-- `--out DIR` chooses the report folder. The default is `<capture-name>-walkthrough` in the current directory. Choose a generic directory name for sharing and a new directory to rerun the same capture.
-- `--anonymize` replaces device, base-station, and receiver identifiers with labels, uses `Shared session` as the recording name, and removes input names and hashes from the analysis JSON.
-- `--keep-scratch` preserves copies of the original recording and room map, the raw replay trace, and the analysis cache in the temporary folder for debugging. Keep this folder private.
-- `--reflections JSON` accepts a precomputed `.reflections.json` from a separate analyzer that processes hit logs. This release only displays the supplied layer.
+## Use your own session
+
+1. **Save a recording.** In the openhouse overlay, choose **Save last 5 minutes** right after something goes wrong. openhouse puts a bug-report zip in `Documents\openhouse reports`.
+2. **Get the replay tool.** Download the Windows zip from the [openhouse releases](https://github.com/YusufOzmen01/openhouse/releases) and unzip it. Walkthrough needs `apps\lhtool.exe`, which the openhouse installer does not keep. Tested with openhouse v1.0.5.
+3. **Exit SteamVR**, then run:
+
+```powershell
+python -m walkthrough run session.zip --lhtool "path\to\apps\lhtool.exe" --out report
+```
+
+Open `report\index.html`. Walkthrough also writes JSON for body roles, wireless loss, and base-station coverage.
+
+You can also pass a `.lhraw` or `.lhraw.gz` recording with its matching `roommap.json` beside it. Replay needs about 2.2 GB of temporary disk space per recorded hour, plus space for input copies.
 
 ## What the pages show
 
-| Page | What to look for |
-| --- | --- |
-| Body roles | Likely tracker positions on the body, with height, swing, gyro, acceleration, and step-rate summaries. |
-| Wireless loss | Missing wireless samples over time and place, receiver handoffs if logged, and estimated receiver direction when the data supports a fit. |
-| Base-station coverage | Where each base station was seen, likely shadows, and candidate blockers. |
-| 3D room | Station positions and replay paths, layered with coverage, inferred blockers, radio loss, and optional reflections. |
+| Page | Question it helps with | Evidence |
+| --- | --- | --- |
+| Body roles | Which tracker was on which body part? | Measured motion and replayed positions. The role and its score are estimates. |
+| Wireless loss | Which device lost motion samples, when, and where in the room? | Gaps in each device's own clock. Receiver direction and high-loss areas are estimates and do not identify a cause. |
+| Base-station coverage | Which station reached each device, and what might be in the way? | Recorded light hits. Shadows and blockers are modeled for Lighthouse 2.0 stations. |
+| 3D room | Where do paths, coverage, and loss line up? | All of the above in one view. Needs WebGL 2. |
 
-The evidence includes recorded light hits, device-clock sample gaps, and receiver diagnostics when available. Openhouse reconstructs poses during replay. Walkthrough uses that evidence to infer body roles, receiver bearings, shadows, and blockers. The 3D room displays inferred reflective surfaces when you supply the separate analyzer's results. The browser 3D view requires WebGL 2. Short sessions and limited motion or coverage can leave gaps in the analysis. Allow about 2.2 GB of temporary disk space per recorded hour for replay, plus space for input copies.
+openhouse reconstructs the device positions during replay. Short sessions and parts of the room you did not visit leave gaps.
 
-**Privacy.** Reports can include device serials and room layout. Before sharing, use `--anonymize` and choose a generic `--out` directory because the default includes the input name. Anonymized reports still show room geometry and motion.
+## Before you share a report
+
+Reports can include device serials and your room layout. Add `--anonymize` to replace device, base-station, and receiver identifiers with labels and remove the recording name. Use a generic `--out` folder name too. **Anonymized reports still show room geometry and motion.**
+
+## Options
+
+- `--lhtool PATH` picks the replay tool. If omitted, Walkthrough checks the openhouse install folders, `PATH`, and `Downloads\openhouse*\apps\lhtool.exe`.
+- `--out DIR` sets the report folder. The default is `<capture-name>-walkthrough`. Use a new folder for each run.
+- `--keep-scratch` keeps the recording copy, replay trace, and cache in the temporary folder for debugging. Keep those files private.
+- `--reflections JSON` shows a precomputed reflections layer in the 3D room. Walkthrough does not include the analyzer that makes one.
 
 ## Desktop app (optional)
 
-From this folder, install the optional Windows app with `pip install ".[app]"` and launch `walkthrough-app`. The Dear ImGui app opens recordings and bug-report zips, shows replay progress and the analysis in tabs, and offers anonymized sharing. The app requires OpenGL 3.3 and uses Microsoft Edge to open reports and create optional PNGs.
+```powershell
+pip install ".[app]"
+walkthrough-app
+```
 
-## Synthetic example
+Choose **Try the demo**, or open a recording or bug-report zip. The app needs OpenGL 3.3 and uses Microsoft Edge to open reports and create optional PNGs. It still needs `lhtool.exe` for your own sessions.
 
-These images are from an artificial test recording and room made for Walkthrough's test suite.
+## Demo pages
 
 | [Body roles](docs/images/body-roles.png) | [Wireless loss](docs/images/wireless-loss.png) |
 | --- | --- |
 | ![Body roles for the synthetic session](docs/images/body-roles.png) | ![Wireless loss for the synthetic session](docs/images/wireless-loss.png) |
 | **[Base-station coverage](docs/images/base-station-coverage.png)** | **[3D room](docs/images/room-3d.png)** |
-| ![Base-station coverage for the synthetic session](docs/images/base-station-coverage.png) | ![3D replay paths and one station in the synthetic room](docs/images/room-3d.png) |
+| ![Base-station coverage for the synthetic session](docs/images/base-station-coverage.png) | ![3D paths, optical shadows and radio loss in the synthetic room](docs/images/room-3d.png) |
+
+## Feedback
+
+Open an issue with your openhouse version, what you opened (zip or raw recording), and the first error or unclear result. Please leave device serials, room maps, and recordings out of public issues.

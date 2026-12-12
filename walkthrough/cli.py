@@ -26,6 +26,7 @@ class RunResult:
     index: Path
     scratch: Path | None
     share_labels: dict[str, str] | None = None
+    synthetic: bool = False
 
 
 def _write_index(path, recording):
@@ -52,6 +53,13 @@ def _publish(staged, out):
         for path in created:
             path.unlink(missing_ok=True)
         raise
+
+
+def _check_output(out):
+    if out.exists() and not out.is_dir():
+        raise FileExistsError(f'Choose an output directory: {out}')
+    if any((out / name).exists() or (out / name).is_symlink() for name in OUTPUT_FILES):
+        raise FileExistsError(f'Walkthrough outputs already exist in {out}. Choose a different --out directory.')
 
 
 def _render_reports(cache, staged, log, reflections, stage):
@@ -85,10 +93,7 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
 
     stage('Opening recording', 0.0)
     out = replay._scratch_location(out)
-    if out.exists() and not out.is_dir():
-        raise FileExistsError(f'Choose an output directory: {out}')
-    if any((out / name).exists() or (out / name).is_symlink() for name in OUTPUT_FILES):
-        raise FileExistsError(f'Walkthrough outputs already exist in {out}. Choose a different --out directory.')
+    _check_output(out)
     parent = replay._scratch_location(gettempdir() if scratch_dir is None else scratch_dir)
     parent.mkdir(parents=True, exist_ok=True)
     with ExitStack() as cleanup:
@@ -121,6 +126,8 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='walkthrough', description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
+    demo = commands.add_parser('demo', help='build reports for a synthetic session without a recording or replay')
+    demo.add_argument('--out', required=True, type=Path, metavar='DIR', help='report directory')
     run = commands.add_parser('run', help='build offline room and tracking reports')
     run.add_argument('source', type=Path, metavar='recording|bug-report.zip')
     run.add_argument('--out', type=Path, metavar='DIR', help='report directory (default: SOURCE-walkthrough)')
@@ -129,12 +136,17 @@ def main(argv=None):
     run.add_argument('--keep-scratch', action='store_true', help='keep replay files and the cache in the temp folder')
     run.add_argument('--reflections', type=Path, metavar='JSON', help='optional reflections layer for the 3D viewer')
     args = parser.parse_args(argv)
-    source_name = replay._capture_stem(args.source.name) or args.source.stem
-    out = args.out or Path(f'{source_name}-walkthrough')
     try:
         lower_priority()
-        result = run_all(args.source, out, args.anonymize, lhtool=args.lhtool,
-                         keep_scratch=args.keep_scratch, reflections=args.reflections)
+        if args.command == 'demo':
+            from .demo import run as run_demo
+
+            result = run_demo(args.out)
+        else:
+            source_name = replay._capture_stem(args.source.name) or args.source.stem
+            out = args.out or Path(f'{source_name}-walkthrough')
+            result = run_all(args.source, out, args.anonymize, lhtool=args.lhtool,
+                             keep_scratch=args.keep_scratch, reflections=args.reflections)
     except (OSError, ValueError, RuntimeError) as error:
         print(f'walkthrough: {error}', file=sys.stderr)
         return 1

@@ -182,8 +182,9 @@ def export(result, parent, scratch, on_progress=lambda *_: None, cancel=None):
         staging = Path(temporary)
         for name in cli.OUTPUT_FILES:
             shutil.copyfile(result.out / name, staging / name)
-        anonymize.apply(staging, result.share_labels or {}, shared_recording='Shared session')
-        cli._write_index(staging / 'index.html', 'Shared session')
+        if not result.synthetic:
+            anonymize.apply(staging, result.share_labels or {}, shared_recording='Shared session')
+            cli._write_index(staging / 'index.html', 'Shared session')
 
         images, note = [], ''
         if edge := find_edge():

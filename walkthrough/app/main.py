@@ -121,6 +121,21 @@ class App:
 
         self._start(analyze)
 
+    def start_demo(self):
+        if self.busy:
+            return
+
+        def analyze(progress, cancel):
+            from walkthrough.demo import run
+            from .panels import PanelData
+
+            self.reports.mkdir(parents=True, exist_ok=True)
+            out = Path(mkdtemp(prefix='demo-', dir=self.reports)) / 'report'
+            result = run(out, progress, cancel, scratch_dir=self.scratch)
+            return 'loaded', (result, PanelData.load(result))
+
+        self._start(analyze)
+
     def _start_share(self, parent):
         if self.result is None or self.busy:
             return
@@ -213,9 +228,14 @@ class App:
                                             imgui.WindowFlags_.no_saved_settings | imgui.WindowFlags_.no_scrollbar))
         style = imgui.get_style()
         height = imgui.get_content_region_avail().y - imgui.get_frame_height_with_spacing() - 6
-        sidebar_width = max(imgui.get_font_size() * 15, imgui.calc_text_size('Walkthrough').x * 2 + 74)
+        mark_size = imgui.get_font_size() * 2
+        imgui.push_font(title_font)
+        title_width = imgui.calc_text_size('Walkthrough').x
+        imgui.pop_font()
+        sidebar_width = max(imgui.get_font_size() * 15,
+                            mark_size + title_width + style.item_spacing.x + 2 * style.window_padding.x + 4)
         imgui.begin_child('sidebar', (sidebar_width, height), imgui.ChildFlags_.border)
-        theme.mark(imgui.get_font_size() * 2)
+        theme.mark(mark_size)
         theme.heading('Walkthrough', title_font)
         imgui.spacing()
         imgui.separator()
@@ -234,6 +254,11 @@ class App:
         imgui.pop_style_color()
         theme.heading(self.tab, title_font)
         imgui.spacing()
+        if self.result is not None and self.result.synthetic:
+            from walkthrough.demo import LABEL
+
+            imgui.text_colored(theme.ACCENT, LABEL)
+            imgui.spacing()
         panels.draw(self)
         imgui.end_child()
         imgui.separator()
@@ -275,7 +300,7 @@ def _save_frame(path, width, height):
         image.save(stream, format='PNG')
 
 
-def _run_window(app, screenshots=None, *, smoke=False):
+def _run_window(app, screenshots=None, *, smoke=False, capture_scale=1, capture_size=(1200, 735)):
     from imgui_bundle import imgui, implot
     from imgui_bundle.python_backends.glfw_backend import GlfwRenderer
     import glfw
@@ -292,7 +317,8 @@ def _run_window(app, screenshots=None, *, smoke=False):
         glfw.window_hint(glfw.CONTEXT_VERSION_MAJOR, 3)
         glfw.window_hint(glfw.CONTEXT_VERSION_MINOR, 3)
         glfw.window_hint(glfw.OPENGL_PROFILE, glfw.OPENGL_CORE_PROFILE)
-        window = glfw.create_window(1200, 735, 'Walkthrough', None, None)
+        width, height = (dimension * capture_scale for dimension in capture_size)
+        window = glfw.create_window(width, height, 'Walkthrough', None, None)
         if window is None or not window:
             raise RuntimeError('Walkthrough needs a desktop graphics driver with OpenGL 3.3.')
         glfw.set_window_size_limits(window, 820, 500, glfw.DONT_CARE, glfw.DONT_CARE)
@@ -305,7 +331,7 @@ def _run_window(app, screenshots=None, *, smoke=False):
         io = imgui.get_io()
         io.set_ini_filename('')
         io.config_flags |= imgui.ConfigFlags_.nav_enable_keyboard
-        scale = 1.0 if smoke else max(1.0, min(2.0, glfw.get_window_content_scale(window)[0]))
+        scale = capture_scale if smoke else max(1.0, min(2.0, glfw.get_window_content_scale(window)[0]))
         theme.apply(scale)
         title = theme.load_fonts(scale)
         renderer = GlfwRenderer(window)

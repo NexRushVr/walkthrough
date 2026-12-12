@@ -501,7 +501,7 @@ def render(data, *, short_stations=True):
                      f'<h3>Inferred receiver bearing {shown} · {escape(dr["confidence"])}</h3><p>{escape(details)}</p>'
                      '<h3>Bearing counts</h3>'
                      + table(['Bearing °', 'Room missing', 'Room loss %', 'Body missing', 'Body loss %'], angular)
-                     + '<h3>Candidate interference cells</h3>'
+                     + '<h3>Areas with higher sample loss</h3>'
                      + (table(['x m', 'z m', 'Loss %', 'Missing', 'Expected'], hot_rows) if hot_rows else
                         '<p>No cells passed the excess-loss threshold.</p>')
                      + render_radio(row, markers, data['duration_s']) + '</details>')

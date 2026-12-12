@@ -57,6 +57,9 @@ def _number(value, unit='', digits=1):
 
 def overview(app):
     imgui.begin_disabled(app.busy or app.dialog is not None)
+    if imgui.button('Try the demo'):
+        app.start_demo()
+    imgui.same_line()
     if imgui.button('Open recording or bug report'):
         app.pick_recording()
     imgui.same_line()
@@ -73,7 +76,7 @@ def overview(app):
     if app.reflections:
         imgui.text_wrapped(f'Reflections for next run: {app.reflections.name}')
     if app.data is None:
-        imgui.text_disabled('Drop an .lhraw, .lhraw.gz or bug-report .zip here to start.')
+        imgui.text_disabled('Drop an .lhraw, .lhraw.gz or bug-report .zip here, or try the demo.')
         return
     data = app.data
     imgui.spacing()
@@ -192,8 +195,8 @@ def reflections(app):
         if imgui.button('Open reflections in 3D view'):
             app.open_report('room3d.html')
     else:
-        imgui.text_colored(theme.WARN, 'Reflections needs the hit-log lhtool')
-        imgui.text_wrapped('Choose the reflections JSON on Overview before opening a recording.')
+        imgui.text_colored(theme.WARN, 'No reflections layer loaded')
+        imgui.text_wrapped('Walkthrough displays a reflections JSON made by a separate analyzer. Load one on Overview before opening a recording.')
 
 
 def share(app):
