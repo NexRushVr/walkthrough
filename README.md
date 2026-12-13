@@ -12,7 +12,7 @@ It is an unofficial extension, independent of the openhouse project.
 
 ## Real examples
 
-- **[A dance, replayed](docs/dance-example.md):** a VRChat dance with its tracking, the recording to download, and how the video and tracking were lined up.
+- **[A dance, replayed](docs/dance-example.md):** a VRChat dance with its tracking, the recording to download, and how the video and tracking were lined up. [Watch the video on X](https://x.com/i/status/2131858299486380403).
 - **[A five-minute session](https://github.com/NexRushVr/walkthrough/releases/tag/example-session-1):** full-body play in a room with seven base stations.
 
 ## Build the demo yourself

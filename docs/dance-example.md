@@ -2,7 +2,7 @@
 
 One VRChat dance, recorded twice at the same time: once as video, and once as the raw Lighthouse tracking that openhouse saw. This page explains how the two were put together, what you can download, and how to look at the tracking yourself.
 
-**[Open the dance in your browser](https://nexrushvr.github.io/walkthrough/dance/room3d.html)** · [Download the recording](https://github.com/NexRushVr/walkthrough/releases/tag/example-dance-1)
+**[Open the dance in your browser](https://nexrushvr.github.io/walkthrough/dance/room3d.html)** · [Download the recording](https://github.com/NexRushVr/walkthrough/releases/tag/example-dance-1) · [Watch the video on X](https://x.com/i/status/2131858299486380403)
 
 ## What was recorded
 
