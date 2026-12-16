@@ -1,5 +1,7 @@
 # Walkthrough
 
+> **AI-assisted:** built with help from AI coding tools.
+
 Walkthrough turns [openhouse](https://github.com/YusufOzmen01/openhouse) recordings into reports on wireless sample loss, Lighthouse 2.0 coverage, and likely tracker placement. It runs locally on Windows 10 or 11 and has no telemetry.
 
 It is an unofficial extension, independent of the openhouse project.
