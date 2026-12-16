@@ -1,13 +1,15 @@
 """Draw the WebGL panel in headless Edge and stream raw frames to FFmpeg."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import secrets
 import subprocess
 from threading import Thread
 
+from . import replay
 from .video_encode import COMMON, HEIGHT, WIDTH, hevc
 from .video_sync import FPS, media_input
 
@@ -78,10 +80,33 @@ def local_site(payload, pipe, frame_bytes):
             thread.join()
 
 
-def draw(payload, pipe, start, end, width=WIDTH, height=HEIGHT):
-    from playwright.sync_api import Error, sync_playwright
+@contextmanager
+def _driver(scratch):
+    """The driver creates browser profiles before launch options take effect."""
+    from playwright.sync_api import sync_playwright
 
-    with local_site(payload, pipe, width * height * 3 // 2) as address, sync_playwright() as playwright:
+    local = replay._scratch_location(replay.local_path(scratch))
+    if not local.is_dir():
+        raise ValueError('Missing local video scratch folder.')
+    saved = {k: os.environ.get(k) for k in ('TEMP', 'TMP', 'TMPDIR')}
+    with ExitStack() as stack:
+        try:
+            for key in saved:
+                os.environ[key] = str(local)
+            driver = stack.enter_context(sync_playwright())
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        yield driver
+
+
+def draw(payload, pipe, start, end, width=WIDTH, height=HEIGHT, *, scratch):
+    from playwright.sync_api import Error
+
+    with local_site(payload, pipe, width * height * 3 // 2) as address, _driver(scratch) as playwright:
         try:
             browser = playwright.chromium.launch(channel='msedge', headless=True, args=[
                 '--disable-background-networking', '--disable-component-update', '--no-first-run',
@@ -118,7 +143,7 @@ def render(ffmpeg, hardware, scratch, payload, start, end):
     print('Drawing the tracking panel in Microsoft Edge...', flush=True)
     with subprocess.Popen(cmd, stdin=subprocess.PIPE) as encoder:
         with encoder.stdin:
-            draw(payload, encoder.stdin, start, end)
+            draw(payload, encoder.stdin, start, end, scratch=scratch)
         if encoder.wait():
             raise RuntimeError('FFmpeg could not encode the panel. Check HEVC support and free disk space.')
     return panel

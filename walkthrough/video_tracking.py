@@ -22,7 +22,7 @@ def _key(value):
     return int(value.upper().removeprefix('LHB-'), 16)
 
 
-def stations(room_map, events):
+def stations(room_map, events, *, station_ids=None):
     """Prefer the solve containing the stations heard during this replay."""
     rooms = [room for room in room_map.get('rooms', []) if room.get('bases')]
     if not rooms:
@@ -60,6 +60,8 @@ def stations(room_map, events):
         if len(p) != 3 or len(q) != 4 or not all(map(math.isfinite, p + q)) or not any(q):
             raise ValueError('Invalid station pose. Include a matching room map.')
         result.append(dict(label=label, position=p, orientation=q))
+        if station_ids is not None:
+            station_ids.append(key)
     floor = next((room[k] for k in ('floorY', 'floor_y') if k in room), None)
     return result, 0. if room.get('floorAligned') else floor
 
@@ -84,19 +86,29 @@ def _poses(trace, origin):
     rows = defaultdict(list)
     with trace.open('rb') as stream:
         for line in stream:
-            if b'"position"' not in line:
+            if b'"valid"' not in line:
                 continue
             row = json.loads(line)
-            if row['valid'] and row['state'] in ('tracking', 'coasting'):
-                time = row.get('pt', row['t']) - origin
-                rows[row['serial']].append((time, row['state'] == 'tracking',
-                                            *row['position'], *row['orientation']))
+            if 'serial' not in row or 't' not in row:
+                continue
+            time = (row['t'] if row.get('pt') is None else row['pt']) - origin
+            if not math.isfinite(time):
+                continue
+            state = row.get('state')
+            usable = (row['valid'] and state in ('tracking', 'coasting')
+                      and row.get('position') and row.get('orientation'))
+            # Lost poses may have missing coordinates or a placeholder at
+            # the origin. Keep the timestamp without using that geometry.
+            pose = (*row['position'], *row['orientation']) if usable else (np.nan,) * 7
+            rows[row['serial']].append((time, state == 'tracking', *pose))
     return {key: np.array(values, float) for key, values in rows.items() if len(values) >= 2}
 
 
-def _sample(rows, grid):
+def _sample(rows, grid, *, strict=False):
     """Interpolate gaps for drawing only. Keep missing light orange through the gap."""
-    rows = rows[np.isfinite(rows).all(axis=1) & (np.linalg.norm(rows[:, 5:], axis=1) > .5)]
+    usable = np.isfinite(rows).all(axis=1) & (np.linalg.norm(rows[:, 5:], axis=1) > .5)
+    barriers = np.unique(rows[~usable | (rows[:, 1] != 1), 0])
+    rows = rows[usable]
     t, index = np.unique(rows[:, 0], return_index=True)
     rows = rows[index]
     if len(t) < 2:
@@ -105,6 +117,18 @@ def _sample(rows, grid):
     left = right - 1
     nearest = np.where(grid - t[left] < t[right] - grid, left, right)
     lit = (np.abs(t[nearest] - grid) < .026) & (rows[nearest, 1] == 1)
+    # Never bridge a lost pose, even if a valid row shares its timestamp.
+    # An exact sample depends only on itself, not the adjacent interval.
+    begin = np.where(grid >= t[right], t[right], np.minimum(grid, t[left]))
+    end = np.where(grid <= t[left], t[left], np.maximum(grid, t[right]))
+    lit &= np.searchsorted(barriers, begin) == np.searchsorted(barriers, end, side='right')
+    if strict:
+        # A fitted point depends on both raw interpolation endpoints and
+        # every grid sample in the five-tap smoother, even near a dropout.
+        good = rows[:, 1] == 1
+        lit &= ((grid == t[left]) & good[left]) | ((grid == t[right]) & good[right]) | (
+            (grid > t[left]) & (grid < t[right]) & good[left] & good[right] & (t[right] - t[left] <= .052))
+        lit = np.convolve(np.pad(lit.astype(int), 2, mode='edge'), np.ones(5), 'valid') == 5
     if not lit.any():
         return None
     p = np.column_stack([np.interp(grid, t, x) for x in rows[:, 2:5].T])
@@ -202,11 +226,12 @@ def links(names):
     return bones
 
 
-def panel(recording_path, result, start, end):
+def panel(recording_path, result, start, end, *, overlay=None):
     """Return display-only data, motion positions and the first recording frame."""
     origin, meta = _capture(recording_path)
     with result.stdout.open('rb') as events:
-        bases, floor = stations(json.loads(result.roommap.read_bytes()), events)
+        station_ids = []
+        bases, floor = stations(json.loads(result.roommap.read_bytes()), events, station_ids=station_ids)
     rows = _poses(result.trace, origin)
     if not rows:
         raise ValueError('No tracked poses. Check the recording and its room map.')
@@ -215,11 +240,16 @@ def panel(recording_path, result, start, end):
     if stop - first < 2 * FPS:
         raise ValueError(COVERAGE)
     grid = np.arange(first, stop) / FPS
-    samples = {d: s for d, r in rows.items() if (s := _sample(r, grid)) is not None}
+    samples = {d: s for d, r in rows.items() if (s := _sample(r, grid, strict=overlay is not None)) is not None}
     if not samples:
         raise ValueError('No tracked devices in the video window. Check the capture time.')
     roles = _roles(samples, meta, bases, floor)
     names = labels(roles['devices'])
+    if overlay is not None:
+        # Keep identifiers out of the display payload. Only the local optical
+        # report reader needs to match them to the same row/column order.
+        overlay.update(devices=list(names), station_ids=station_ids, epoch=origin,
+                       orientations=np.stack([samples[d][1] for d in names], axis=1))
     print('Devices: ' + ', '.join(names.values()), flush=True)
     print('Stations: ' + ', '.join(b['label'] for b in bases), flush=True)
     tracks = []

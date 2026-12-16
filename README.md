@@ -38,6 +38,8 @@ Follow the [setup and filming guide](docs/video.md) for the video extra, FFmpeg 
 python -m walkthrough video "2026-01-01 15-30-00.mp4" --recording "session.zip" --lhtool "openhouse\apps\lhtool.exe" --preview
 ```
 
+For a fixed camera, add `--style overlay --guided` to [draw tracking over the footage](docs/video.md#guided-overlay-beta).
+
 Check the motion and listen for voices before sharing. Remove `--preview` for the full vertical 4K video, H.264 copy and check JPG. Keep the raw recording private.
 
 ## Use your own session

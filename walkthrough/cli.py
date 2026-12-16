@@ -152,6 +152,9 @@ def main(argv=None):
             out = args.out or Path(f'{source_name}-walkthrough')
             result = run_all(args.source, out, args.anonymize, lhtool=args.lhtool,
                              keep_scratch=args.keep_scratch, reflections=args.reflections)
+    except KeyboardInterrupt:
+        print('walkthrough: Cancelled.', file=sys.stderr)
+        return 130
     except (OSError, ValueError, RuntimeError) as error:
         print(f'walkthrough: {error}', file=sys.stderr)
         return 1

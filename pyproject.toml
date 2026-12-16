@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "walkthrough"
-version = "0.2.0b1"
+version = "0.2.0b2"
 description = "A walkthrough of your openhouse sessions."
 requires-python = ">=3.10"
 dependencies = ["numpy"]
 
 [project.optional-dependencies]
-video = ["opencv-python-headless>=4.8", "playwright>=1.40"]
+video = ["opencv-python-headless>=4.8", "playwright>=1.40", "scipy>=1.9"]
 app = ["imgui-bundle==1.5.2", "websocket-client==1.9.2"]
 app-build = ["PyInstaller==6.22.3"]
 
@@ -24,5 +24,5 @@ walkthrough-app = "walkthrough.app.main:main"
 packages = ["walkthrough", "walkthrough.app"]
 
 [tool.setuptools.package-data]
-walkthrough = ["room3d.js", "room3d_template.html", "panel.html", "panel.js", "vendor/*.js", "vendor/*.txt"]
+walkthrough = ["room3d.js", "room3d_template.html", "panel.html", "panel.js", "overlay.html", "overlay.js", "vendor/*.js", "vendor/*.txt"]
 "walkthrough.app" = ["walkthrough.ico"]

@@ -55,6 +55,51 @@ def test_cli_no_private_options():
             args_for(flag)
 
 
+def test_beta_release_and_guided_video_instructions():
+    root = Path(__file__).resolve().parents[1]
+    project = (root/'pyproject.toml').read_text(encoding='ascii')
+    assert 'version = "0.2.0b2"' in project.split('[project]')[1].split('[project.optional-dependencies]')[0]
+    readme = (root/'README.md').read_text(encoding='ascii').split('## Make a tracking video (beta)')[1]
+    docs = (root/'docs/video.md').read_text(encoding='ascii')
+    steps = docs.split('## Guided overlay (beta)')[1].split('\n## ')[0]
+    assert '--style overlay --guided' in readme.split('\n## ')[0] and 'fixed camera' in steps
+    assert all(f'{i}. **{name}**' in steps for i, name in enumerate(('Sync', 'Landmarks', 'Check', 'Approve'), 1))
+    assert '.scratch-' in docs and '--keep-scratch' in docs and 'Keep the output folder private' in docs
+
+
+def test_cancel_video_returns_one_line(monkeypatch, capsys):
+    from walkthrough import cli, video
+
+    def cancel(args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(video, 'run', cancel)
+    assert cli.main(['video', 'take.mp4', '--recording', 'report.zip']) == 130
+    message = capsys.readouterr().err
+    assert len(message.splitlines()) == 1 and 'Cancelled' in message and 'Traceback' not in message
+
+
+@pytest.mark.parametrize('name', ['overlay-camera.json', 'overlay-marks.json', 'overlay-master-hevc.mp4'])
+def test_repeat_export_gives_new_folder_example_before_replay(tmp_path, name, monkeypatch, capsys):
+    pytest.importorskip('scipy')
+    pytest.importorskip('cv2')
+    from walkthrough import cli, video
+
+    for file in ('take.mp4', 'report.zip', name):
+        (tmp_path/file).write_bytes(b'original')
+    monkeypatch.setattr(video.replay, '_check_steamvr', lambda: None)
+    monkeypatch.setattr(video, 'tools', lambda _: (None, None))
+    monkeypatch.setattr(video, 'probe', lambda *a: (600, True))
+    monkeypatch.setattr(video.replay, 'find_lhtool', lambda _: None)
+    monkeypatch.setattr(video.replay, 'intake', lambda *a, **kw: pytest.fail('unexpected replay'))
+    assert cli.main(['video', str(tmp_path/'take.mp4'), '--recording', str(tmp_path/'report.zip'),
+                     '--style', 'overlay', '--guided', '--out', str(tmp_path),
+                     '--video-start', '2026-01-01 00:00:00']) == 1
+    message = capsys.readouterr().err
+    assert len(message.splitlines()) == 1 and 'already exists' in message and '--out "second-cut"' in message
+    assert (tmp_path/name).read_bytes() == b'original'
+
+
 @pytest.mark.parametrize('args, message', [
     (['--start', '5', '--end', '2'], '--end'),
     (['--sync-from', '9'], 'longer motion'),
@@ -295,8 +340,51 @@ def test_scratch_ignores_network_temp(tmp_path, monkeypatch, keep):
     monkeypatch.setattr(video.tempfile, 'gettempdir', lambda: pytest.fail('unexpected temp probe'))
     out = tmp_path / 'subfolder' / 'output'
     with video.scratch_folder(out, keep) as folder:
-        assert Path(folder).is_dir() and Path(folder).parent == out.parent
+        assert folder.is_dir() and folder.parent == out and folder.name.startswith('.scratch-')
+        (folder/'replay').mkdir()
+        for name in ('capture.lhraw', 'roommap.json', 'trace.jsonl'):
+            (folder/'replay'/name).write_bytes(b'private')
+        (out/'mine').write_bytes(b'existing')
     assert Path(folder).exists() == keep
+    assert (out/'mine').read_bytes() == b'existing'
+    assert list(out.parent.iterdir()) == [out]
+
+
+def test_failed_run_discards_only_its_scratch(tmp_path):
+    from walkthrough import video
+    out = tmp_path/'output'
+    with video.scratch_folder(out, True) as kept:
+        with pytest.raises(RuntimeError):
+            with video.scratch_folder(out, False) as scratch:
+                (scratch/'roommap.json').write_bytes(b'private')
+                raise RuntimeError
+    assert list(out.iterdir()) == [kept]
+
+
+@pytest.mark.parametrize('fail', [False, True])
+def test_local_temp_before_playwright_starts(tmp_path, monkeypatch, fail):
+    from contextlib import nullcontext
+    from walkthrough.video_render import _driver
+    api = pytest.importorskip('playwright.sync_api')
+    original = r'\\server\share\temp'
+    monkeypatch.setenv('TEMP', original)
+    monkeypatch.setenv('TMP', original)
+    monkeypatch.delenv('TMPDIR', raising=False)
+
+    def start():
+        assert all(os.environ[k] == str(tmp_path) for k in ('TEMP', 'TMP', 'TMPDIR'))
+        if fail:
+            raise RuntimeError('startup')
+        return nullcontext('driver')
+
+    monkeypatch.setattr(api, 'sync_playwright', start)
+    if fail:
+        with pytest.raises(RuntimeError, match='startup'), _driver(tmp_path):
+            pytest.fail('unexpected driver')
+    else:
+        with _driver(tmp_path) as driver:
+            assert driver == 'driver'
+    assert os.environ['TEMP'] == os.environ['TMP'] == original and 'TMPDIR' not in os.environ
 
 
 def test_clock_crosses_midnight():
@@ -340,7 +428,6 @@ def test_recent_capture_report_metadata(tmp_path):
 
 
 def test_cli_reports_tool_error_before_cleanup(tmp_path, monkeypatch, capsys):
-    from contextlib import contextmanager
     import sys
     from walkthrough import cli, replay, video
 
@@ -353,10 +440,14 @@ def test_cli_reports_tool_error_before_cleanup(tmp_path, monkeypatch, capsys):
         archive.write(capture.parent / 'roommap.json', 'config/roommap.json')
     errors = []
 
-    @contextmanager
-    def temporary(**kwargs):
-        yield tmp_path
+    clear = video._clear_scratch
+
+    def observe_cleanup(folder):
+        assert folder.parent == tmp_path/'out'
+        assert list(folder.glob('intake-*/roommap.json'))
         errors.append(capsys.readouterr().err)
+        clear(folder)
+        assert not folder.exists()
 
     def fail(*args, **kwargs):
         assert kwargs['duration'] == 30
@@ -366,7 +457,7 @@ def test_cli_reports_tool_error_before_cleanup(tmp_path, monkeypatch, capsys):
     for package in ('cv2', 'playwright', 'playwright.sync_api'):
         monkeypatch.setitem(sys.modules, package, argparse.Namespace())
     monkeypatch.setattr(replay, '_vrserver_running', lambda: False)
-    monkeypatch.setattr(video.tempfile, 'TemporaryDirectory', temporary)
+    monkeypatch.setattr(video, '_clear_scratch', observe_cleanup)
     monkeypatch.setattr(video, 'tools', lambda _: ('ffmpeg', 'ffprobe'))
     monkeypatch.setattr(video, 'probe', lambda *_: (600, False))
     monkeypatch.setattr(replay, 'run', fail)
@@ -627,7 +718,7 @@ def test_panel_assets_bundled():
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='The video beta uses Edge on Windows')
-def test_edge_offline_panel():
+def test_edge_offline_panel(tmp_path):
     pytest.importorskip('playwright.sync_api')
     from walkthrough.video_render import draw
 
@@ -635,7 +726,7 @@ def test_edge_offline_panel():
                    tracks=[dict(name='Tracker 1', part='tracker', side=0, p=[0, 1, 0] * 2, flags='01')],
                    stations=[dict(label='Station 1', position=[1, 2, 1], orientation=[1, 0, 0, 0])])
     buf = BytesIO()
-    draw(payload, buf, 0, 2, 432, 384)
+    draw(payload, buf, 0, 2, 432, 384, scratch=tmp_path)
     pixels = buf.getvalue()
     n = 432 * 384 * 3 // 2
     assert len(pixels) == 2 * n and len(set(pixels)) > 32 and pixels[:n] != pixels[n:]

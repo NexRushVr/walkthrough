@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Walkthrough | Overlay beta</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light;--ink:#182e37;--muted:#506770;--line:#cad7d6;--green:#006651;--paper:#fff;--tint:#deefe7}
+body{margin:0;background:#f2f5f2;color:var(--ink);font:16px/1.4 "Segoe UI",sans-serif}
+header{background:#112c35;color:white}
+nav,main{margin:auto;max-width:1160px;padding:0 26px}
+nav,.row,.bar,.timeline{display:flex;align-items:center;gap:10px}
+nav{min-height:74px;justify-content:space-between;flex-wrap:wrap}
+.brand{font-size:20px;letter-spacing:-.6px}
+.beta{background:#ffd68d;color:#482b06;font:bold 12px monospace;letter-spacing:1px;border-radius:5px;padding:4px 7px}
+nav ol{list-style:none;display:flex;gap:20px;padding:0;color:#b2c4c7;font-weight:600;font-size:14px}
+li span{display:inline-grid;place-items:center;width:25px;height:25px;border:1px solid #879d9f;border-radius:50%;margin-right:5px}
+[aria-current]{color:#89f4ce}
+[aria-current] span{background:#89f4ce;border-color:transparent;color:#16312e}
+main{padding-top:24px;padding-bottom:28px}
+h1,h2,p{margin:0 0 10px}
+h1{font-size:clamp(25px,3vw,34px);letter-spacing:-1px;line-height:1.16}
+h2{font-size:19px;letter-spacing:-.35px}
+p,small{color:var(--muted)}
+small{font-size:14px}
+.eyebrow{font-size:12px;letter-spacing:1.6px;text-transform:uppercase;color:var(--green);font-weight:750}
+.grid{display:grid;grid-template-columns:1.05fr 1fr;gap:24px;margin-top:18px;align-items:start}
+.card{background:white;border:1px solid var(--line);border-radius:16px;padding:20px;box-shadow:0 3px 5px #14362f05}
+.stage{border-radius:12px;background:#142933;position:relative;text-align:center;overflow:hidden}
+#film{width:auto;height:min(62vh,655px);max-width:100%;display:block;margin:auto;object-fit:contain}
+#film.click{cursor:crosshair;touch-action:manipulation}
+.stage small{position:absolute;left:10px;top:10px;color:white;pointer-events:none;background:#11232edf;padding:4px 9px;border-radius:6px;font:14px monospace}
+.row{flex-wrap:wrap}
+.bar{justify-content:space-between;flex-wrap:wrap}
+button,input,select{font:inherit;accent-color:var(--green)}
+button,select,input[type=number]{border:1px solid #aebfbd;border-radius:8px;padding:9px 13px;background:white;color:var(--ink);font-size:15px;font-weight:600}
+button,summary,input[type=range],label{cursor:pointer}
+button:hover:enabled,summary:hover{background:#edf6f1;border-color:var(--green)}
+button[aria-pressed=true]{border-color:var(--green);background:var(--tint);color:#004c3d;box-shadow:inset 0 0 0 1px var(--green)}
+button.primary{background:var(--green);border:1px solid var(--green);color:white;min-width:140px}
+button.primary:hover:enabled{background:#004e3c}
+button:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:3px solid #ee9426;outline-offset:3px}
+.timeline{margin:12px 0}
+input[type=range]{min-width:54px;flex:1;width:100%}
+input[type=number]{width:100px;font-variant-numeric:tabular-nums}
+#frame{width:88px}
+#peaks,#roles,.stats{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:12px 0}
+#peaks button{display:grid;gap:5px;padding:7px;text-align:left}
+#sync:has(#event[open]) #peaks canvas{display:none}
+#sync:has(#event[open]) #peaks button{gap:0;padding:5px 9px}
+@media(min-width:801px){.grid>section:first-child{position:sticky;top:14px}}
+canvas.pose{background:#193640;width:100%;height:125px;border-radius:6px;object-fit:contain}
+#manualPose,#rolePose{height:210px}
+#peaks small{font-size:13px;font-weight:400}
+.notice,#error{background:#fff0cd;color:#654300;padding:11px 14px;border-radius:9px;margin:10px 0;font-size:15px}
+#error{background:#ffe1d9;color:#7c2412;position:sticky;top:6px;z-index:3}
+details{border-top:1px solid var(--line);margin:13px 0;padding-top:10px}
+summary{font-weight:600;color:var(--green);padding:4px 0}
+details p{margin:8px 0}
+label.confirm{display:flex;align-items:flex-start;gap:8px;margin:16px 0}
+input[type=checkbox]{width:19px;height:19px;flex-shrink:0;margin:2px 0}
+#roles button{text-align:left;text-transform:capitalize}
+#roles button.done:after{content:" +";color:var(--green);float:right}
+#frames button,#marked button{padding:6px 10px;font-size:14px}
+#assign label{display:flex;align-items:center;justify-content:space-between;margin:5px 0}
+.stats div{padding:10px;border-radius:10px;background:#eaf3ef}
+.stats b{display:block;font-size:23px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:14px}
+td,th{text-align:right;padding:4px;border-bottom:1px solid #dfebe9}
+td:first-child,th:first-child{text-align:left;text-transform:capitalize}
+#busy{position:fixed;right:20px;bottom:20px;padding:12px 18px;background:#173b42;color:white;border-radius:10px;z-index:4}
+#finished{max-width:610px;margin:12vh auto;padding:36px}
+[hidden]{display:none!important}
+@media(max-width:800px){.grid{grid-template-columns:1fr}nav ol{gap:8px;font-size:12px}nav,main{padding:14px}nav ol{margin:0}#film{height:auto;max-height:56vh;width:auto}li span{width:20px;height:20px}.card{padding:14px}}
+</style>
+<script src="overlay.js" defer></script>
+</head>
+<body>
+<header><nav>
+<div class="row"><strong class="brand">Walkthrough / Overlay</strong><span class="beta">BETA</span></div>
+<ol><li><span>1</span>Sync</li><li><span>2</span>Landmarks</li><li><span>3</span>Check</li><li><span>4</span>Approve</li></ol>
+</nav></header>
+<main>
+<div id="error" role="alert" hidden></div>
+<div id="busy" role="status" hidden></div>
+<div id="workspace">
+<div class="bar"><h1 id="title">Match the movement</h1><small>Private session &middot; This computer only</small></div>
+<p id="intro">Compare a gesture in the video with the same moment in each replay. Move a few frames either way.</p>
+<div class="grid">
+<section>
+<div class="stage"><canvas width="720" height="1280" id="film" tabindex="0" aria-label="Video. Use arrow keys to step through frames."></canvas><small id="stamp"></small></div>
+<div class="timeline"><button id="prev" aria-label="Previous frame">&minus;</button><input id="scrub" aria-label="Video timeline" type="range" min="0"><button id="next" aria-label="Next frame">+</button><input id="frame" aria-label="Frame number" type="number" min="0"></div>
+<div class="bar"><small id="legend"></small><small>60 frames / second</small></div>
+<div id="jump" hidden><p class="eyebrow">Marked frames</p><div class="row" id="marked"></div></div>
+</section>
+<section class="card">
+<div id="sync">
+<div class="bar"><h2>Choose a replay</h2><small>Mint left &middot; Blue right</small></div>
+<div id="warning" class="notice" hidden>Several timings may look right. Check a unique move, like a jump or clap, before you choose.</div>
+<div id="peaks"></div>
+<details><summary>Try a clearer stretch of video</summary>
+<p>Enter start and end times in the original video. Pick a few seconds with a distinct change of speed.</p>
+<div class="row"><label>From <input type="number" id="from" step="0.1" min="0"></label><label>To <input type="number" id="to" step="0.1" min="0"></label><button id="measure">Compare again</button></div>
+</details>
+<details id="event"><summary>Match one event by hand</summary>
+<p>Pause the video on an event. Move the replay below to the very same instant, then choose this pair.</p>
+<canvas id="manualPose" class="pose" width="360" height="270"></canvas>
+<div class="timeline"><input type="range" min="0" id="track" aria-label="Tracking timeline"><label>Replay s <input id="sec" type="number" step="0.016667"></label></div>
+<button id="pair">Use this pair</button>
+</details>
+<label class="confirm"><input type="checkbox" id="reviewed">I compared the motion and chose the closest timing.</label>
+<div class="bar"><small id="selection">Choose a replay above.</small><button id="continue" class="primary" disabled>Mark landmarks</button></div>
+</div>
+<div id="marks" hidden>
+<div class="bar"><h2>Mark this pose</h2><button id="backSync">Change timing</button></div>
+<p>Choose a body part and click its center. Use the person's own left and right. To correct a point, choose its role again and click.</p>
+<div id="roles"></div>
+<div class="row"><button id="skip">Skip hidden</button><button id="undo">Undo</button><button id="remove">Clear point</button></div>
+<details><summary>Fix tracker roles</summary>
+<p>Match the numbered dots to the right body parts. Choosing an occupied role swaps the two trackers. Recheck marks after a change.</p>
+<canvas id="rolePose" class="pose" width="360" height="270"></canvas>
+<div id="assign"></div>
+</details>
+<h2>Suggested poses</h2>
+<div class="row" id="frames"></div>
+<p>Add other frames with the slider. Try high and low reaches on both sides.</p>
+<details><summary>Keyboard help</summary><p>Use the left and right arrows to step. Press 1 to 9 to choose a joint. Focus the video and hold Shift with the arrows to move a crosshair. Add Ctrl for one pixel at a time. Press Enter to mark and Ctrl+Z to undo.</p></details>
+<p id="progress" class="notice"></p>
+<p id="saved" role="status">Marks save in your private output folder. Reopen the terminal link to resume.</p>
+<div class="bar"><button id="nextPose">Next pose</button><button id="fit" class="primary">Check alignment</button></div>
+</div>
+<div id="check" hidden>
+<div class="bar"><h2>Alignment report</h2><button id="edit">Edit points</button></div>
+<div id="issues"></div>
+<div class="stats" id="stats"></div>
+<div id="timing"></div>
+<small id="holdout"></small>
+<label class="confirm"><input type="checkbox" checked id="showNames">Show joint names on this check</label>
+<table><thead><tr><th>Joint</th><th>In view</th><th>Clicks used</th><th>Median miss</th></tr></thead><tbody id="errors"></tbody></table>
+<small>All errors use the 720 x 1280 view. Unmarked joints have no measured error.</small>
+<label class="confirm"><input type="checkbox" id="checked">I inspected the whole body on marked and unmarked frames. The overlay follows the movement.</label>
+<div class="bar"><button id="unmarked">See unmarked frame</button><button id="approve" class="primary" disabled>Approve</button></div>
+</div>
+</section>
+</div>
+</div>
+<section class="card" id="finished" hidden>
+<p class="eyebrow">Alignment approved</p>
+<h1 id="done"></h1>
+<p>The local page has closed its connection. Keep the terminal open until it lists your files. You can close this tab.</p>
+</section>
+</main>
+</body>
+</html>

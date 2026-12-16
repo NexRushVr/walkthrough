@@ -117,7 +117,7 @@ class Match:
         return self.score < .30 or self.runner_up > .6 * self.score or abs(self.offset) >= SEARCH - 30
 
 
-def correlate(video, speed, nominal):
+def candidates(video, speed, nominal, limit=4):
     """Compare equal spans at each lag. Positive offsets mean later tracking."""
     start = max(0, SEARCH - nominal)
     stop = min(len(video), len(speed) - nominal - SEARCH)
@@ -145,25 +145,51 @@ def correlate(video, speed, nominal):
 
     energy = sums(span ** 2) - sums(span) ** 2 / len(ref)
     scores = np.correlate(span, ref, 'valid') / np.sqrt(np.maximum(energy, 1e-12))
-    best = int(np.argmax(scores))
-    lag = int(lags[best])
-    if scores[best] <= 0:
-        return Match(0, 0., 0.)
-    other = scores[abs(lags - lag) > .3 * FPS]
-    return Match(lag, float(scores[best]), float(other.max(initial=0)))
+    # Keep distinct local peaks, including rivals far outside the fine fit.
+    peaks = np.flatnonzero((scores >= np.r_[-np.inf, scores[:-1]]) &
+                           (scores >= np.r_[scores[1:], -np.inf]))
+    ranked = []
+    for k in peaks[np.argsort(-scores[peaks])]:
+        lag = int(lags[k])
+        if scores[k] <= 0 or any(abs(m.offset - lag) <= .3 * FPS for m in ranked):
+            continue
+        other = scores[abs(lags - lag) > .3 * FPS]
+        ranked.append(Match(lag, float(scores[k]), float(other.max(initial=0))))
+        if len(ranked) >= limit:
+            break
+    return ranked or [Match(0, 0., 0.)]
 
 
-def align(args, ffmpeg, first, last, nominal, positions, cut_start, cut_end):
+def correlate(video, speed, nominal):
+    return candidates(video, speed, nominal, 1)[0]
+
+
+def measure(args, ffmpeg, first, last, nominal, positions, cut_start, cut_end):
     speed = np.linalg.norm(np.diff(positions, axis=1), axis=2) * FPS
     signal = speed.clip(0, 6).sum(axis=0)
     if first >= last or cut_start + nominal + SEARCH < 0 or cut_end + nominal - SEARCH > positions.shape[1]:
         raise ValueError(COVERAGE)
     print(f'Measuring video motion from {first / FPS:g} to {last / FPS:g} s...', flush=True)
     measured = motion(ffmpeg, args.video, first, last - first)
-    match = correlate(measured, signal, nominal + first)
+    return candidates(measured, signal, nominal + first)
+
+
+def align(args, ffmpeg, first, last, nominal, positions, cut_start, cut_end):
+    matches = measure(args, ffmpeg, first, last, nominal, positions, cut_start, cut_end)
+    match = matches[0]
     print(f'Sync {match.offset / FPS:+.3f} s, correlation {match.score:.3f}, '
           f'next peak {match.runner_up:.3f}', flush=True)
     zero = nominal + match.offset
+    if getattr(args, 'style', None) == 'overlay':
+        if getattr(args, 'sync_offset', None) is not None:
+            zero = nominal + round(args.sync_offset * FPS)
+        elif match.weak:
+            choices = ', '.join(f'{m.offset / FPS:+.4f}' for m in matches)
+            raise ValueError('Unclear sync. Review with --guided or supply a reviewed --sync-offset '
+                             f'in seconds from the clock estimate. Candidates: {choices}.')
+        if cut_start + zero < 0 or cut_end + zero > positions.shape[1]:
+            raise ValueError(COVERAGE)
+        return zero
     if cut_start + zero < 0 or cut_end + zero > positions.shape[1]:
         raise ValueError(COVERAGE)
     if match.weak and not args.accept_sync:

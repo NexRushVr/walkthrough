@@ -1,10 +1,11 @@
 """Make a vertical 4K video from OBS footage and openhouse tracking (beta)."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager
 import json
 import math
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,15 @@ def add_command(commands):
     parser.add_argument('--lhtool', type=Path, help='lhtool.exe from the openhouse release zip')
     parser.add_argument('--ffmpeg', type=Path, help='ffmpeg.exe with ffprobe.exe beside it')
     parser.add_argument('--out', type=Path, help='new output directory (default: VIDEO-walkthrough-video)')
+    parser.add_argument('--style', choices=('split', 'overlay'), default='split',
+                        help='split panel (default) or fixed-camera overlay')
+    parser.add_argument('--guided', action='store_true', help='open the local overlay guide (beta)')
+    parser.add_argument('--no-browser', action='store_true', help='print the guide URL without opening it')
+    parser.add_argument('--tracker-labels', action='store_true', help='show tracker names on the overlay')
+    parser.add_argument('--sync-offset', type=float, help='reviewed overlay offset from the clock guess, seconds')
+    parser.add_argument('--points', type=Path, help='overlay JSON rows [frame, role, x, y] at 60 Hz, 720x1280')
+    parser.add_argument('--fit-only', action='store_true', help='save the overlay camera and alignment sheet only')
+    parser.add_argument('--fit-offsets', action='store_true', help='estimate local offsets for well-marked roles')
     parser.add_argument('--preview', action='store_true', help='make up to ten seconds starting at --start')
     parser.add_argument('--start', type=float, default=0., help='first video second (default: 0)')
     parser.add_argument('--end', type=float, help='stop before this video second (default: end of video)')
@@ -37,7 +47,7 @@ def add_command(commands):
                         help='end card text for clips of 12 seconds or longer')
     parser.add_argument('--no-end-card', action='store_true', help='omit the closing title')
     parser.add_argument('--keep-scratch', action='store_true',
-                        help='keep private replay and panel files beside the output folder')
+                        help='keep private replay and panel files inside the output folder')
 
 
 def tools(explicit):
@@ -108,35 +118,76 @@ def ranges(args, total):
     last = min(total, round(args.sync_to * FPS)) if args.sync_to is not None else total
     if start >= end:
         raise ValueError('--end must be after --start.')
-    if last - first < 2 * FPS:
+    if last - first < 2 * FPS and not args.guided:
         raise ValueError('Choose a longer motion interval with --sync-from and --sync-to.')
     return start, end, first, last
 
 
+def _clear_scratch(folder):
+    """Only remove physical entries in this run's private directory."""
+    for parent in reversed(folder.parents):
+        if not replay._physical_entry(parent, stat.S_ISDIR):
+            raise ValueError('Output path changed. Check the private scratch folder.')
+    entries = [folder]
+    for path in entries:
+        if replay._physical_entry(path, stat.S_ISDIR):
+            entries.extend(path.iterdir())
+        elif not replay._physical_entry(path, stat.S_ISREG):
+            raise ValueError('Unexpected link or file in private scratch. Check the output folder.')
+    if folder.resolve(strict=True) != folder:
+        raise ValueError('Scratch path changed. Check the output folder.')
+    for path in reversed(entries):
+        if path.is_dir():
+            path.rmdir()
+        else:
+            path.unlink()
+
+
+@contextmanager
 def scratch_folder(out, keep):
     # gettempdir() writes test files before it returns a candidate for validation.
-    parent = replay._scratch_location(replay.local_path(out.parent))
+    parent = replay._scratch_location(replay.local_path(out))
     parent.mkdir(parents=True, exist_ok=True)
-    options = dict(prefix='walkthrough-video-', dir=parent)
-    return nullcontext(tempfile.mkdtemp(**options)) if keep else tempfile.TemporaryDirectory(**options)
+    folder = Path(tempfile.mkdtemp(prefix='.scratch-', dir=parent))
+    try:
+        yield folder
+    finally:
+        if not keep:
+            _clear_scratch(folder)
 
 
 def run(args):
     replay._check_steamvr()
-    for name in ('video', 'recording', 'audio', 'logo', 'lhtool', 'out'):
+    for name in ('video', 'recording', 'audio', 'logo', 'lhtool', 'out', 'points'):
         path = getattr(args, name)
         if path is not None:
             setattr(args, name, replay.local_path(path))
     check_format(args.video, 'video')
     if args.audio:
         check_format(args.audio, 'audio')
+    overlay = args.style == 'overlay'
+    if overlay:
+        if bool(args.points) == args.guided:
+            raise ValueError('--style overlay requires --points points.json or --guided. Choose just one.')
+        if args.sync_offset is not None and (args.guided or not -15 <= args.sync_offset <= 15):
+            raise ValueError('Use --sync-offset with --points, within 15 seconds of the clock estimate.')
+        if args.no_browser and not args.guided:
+            raise ValueError('--no-browser requires --guided.')
+        if args.logo or args.top_zoom != 1:
+            raise ValueError('--logo and --top-zoom apply only to --style split.')
+    elif (args.points or args.fit_only or args.fit_offsets or args.guided or args.no_browser
+          or args.tracker_labels or args.sync_offset is not None):
+        raise ValueError('Camera options and tracker labels require --style overlay.')
     ffmpeg, ffprobe = tools(args.ffmpeg)
     try:
         import cv2  # noqa: F401
-        import playwright.sync_api  # noqa: F401
+        if overlay:
+            import scipy.optimize  # noqa: F401
+        else:
+            import playwright.sync_api  # noqa: F401
     except ImportError as error:
         raise ValueError('Missing video packages. In the Walkthrough folder run python -m pip install ".[video]".') from error
-    for name in ('video', 'recording', 'audio', 'logo'):
+    for name in ('video', 'recording', 'audio', 'logo', 'points'):
         path = getattr(args, name)
         if path is not None and not path.is_file():
             raise ValueError(f'Cannot find the {name} file. Check its path.')
@@ -147,13 +198,27 @@ def run(args):
     start, end, first, last = ranges(args, total)
     video_time = video_sync.clock(args.video, args.video_start, 'video')
     out = replay._scratch_location(args.out or replay.local_path(args.video.stem + '-walkthrough-video'))
-    tag = 'preview' if args.preview else 'split'
-    targets = video_encode.outputs(out, tag, end - start)
+    tag = 'preview' if args.preview else args.style
+    targets = {} if args.fit_only else video_encode.outputs(out, tag, end - start)
+    context = None
+    if overlay:
+        from . import video_overlay, overlay_fit, overlay_guide
+
+        context = {}
+        targets.update(video_overlay.fit_targets(out, tag))
+        if args.guided:
+            marks_path = out / f'{tag}-marks.json'
+            video_encode.check_output(out, [marks_path])
+        sources = overlay_guide.Sources(video=args.video, recording=args.recording, audio=args.audio,
+                                        ffmpeg=ffmpeg, lhtool=lhtool, points=args.points)
+        rows = None if args.guided else overlay_fit.read_points(args.points, end - start)
     with scratch_folder(out, args.keep_scratch) as folder:
         scratch = Path(folder)
         if args.keep_scratch:
             print(f'Keeping private scratch at {scratch}', flush=True)
         inputs = replay.intake(args.recording, scratch=scratch)
+        if overlay:
+            sources.add(room=inputs.room, capture=inputs.recording)
         if inputs.room_note:
             print(inputs.room_note)
         print('Reading recording timestamps...', flush=True)
@@ -178,22 +243,34 @@ def run(args):
             print(f'walkthrough: {error}', file=sys.stderr, flush=True)
             return 1
         try:
-            payload, positions, origin = video_tracking.panel(inputs.recording, result, left / FPS, right / FPS)
+            payload, positions, origin = video_tracking.panel(inputs.recording, result, left / FPS, right / FPS,
+                                                               overlay=context)
         except (KeyError, TypeError, IndexError, OverflowError, json.JSONDecodeError) as error:
             raise ValueError('Cannot read the replay poses or room map. Check the openhouse report.') from error
         nominal = guess - origin
         # Avoid decoding footage far outside a partially covering recording.
         first = max(first, -nominal)
         last = min(last, payload['frames'] - nominal)
-        payload['firstFrame'] = video_sync.align(args, ffmpeg, first, last, nominal, positions, start, end)
+        approved = None
+        if args.guided:
+            approved = overlay_guide.Guide(args, ffmpeg, sources, payload, context, positions,
+                                           origin, nominal, start, end, total, first, last, marks_path=marks_path)
+            approved.open()
+        else:
+            payload['firstFrame'] = video_sync.align(args, ffmpeg, first, last, nominal, positions, start, end)
         print(f'Video zero at recording second {(origin + payload["firstFrame"]) / FPS:.3f}', flush=True)
 
-        from . import video_render
-
         replay._check_steamvr()
-        video_encode.check_space(scratch, targets, end - start)
-        hardware = video_encode.has_nvenc(ffmpeg)
-        panel = video_render.render(ffmpeg, hardware, scratch, payload, start, end)
-        video_encode.compose(args, ffmpeg, hardware, scratch, panel, start, end, audio, targets)
+        if overlay:
+            video_overlay.run(args, ffmpeg, scratch, start, end, audio, targets, payload,
+                              origin, context, rows, inputs.recording, result.stdout,
+                              approved=approved, sources=sources)
+        else:
+            from . import video_render
+
+            video_encode.check_space(scratch, targets, end - start)
+            hardware = video_encode.has_nvenc(ffmpeg)
+            panel = video_render.render(ffmpeg, hardware, scratch, payload, start, end)
+            video_encode.compose(args, ffmpeg, hardware, scratch, panel, start, end, audio, targets)
     for path in targets.values():
         print(path)

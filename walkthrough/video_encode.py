@@ -116,6 +116,12 @@ def share_command(ffmpeg, hardware, name, frames):
             '-t', f'{frames / FPS:.9f}', '-movflags', '+faststart', name]
 
 
+def check_output(out, paths):
+    if (out.exists() and not out.is_dir()) or any(os.path.lexists(p) for p in paths):
+        raise ValueError('This output already exists. Keep the original and run again with '
+                         'a new folder, for example --out "second-cut".')
+
+
 def outputs(out, tag, frames):
     targets = {'master.mp4': out / f'{tag}-master-hevc.mp4',
                SHARE: out / f'{tag}-{SHARE}', 'check.jpg': out / f'{tag}-check.jpg'}
@@ -124,8 +130,7 @@ def outputs(out, tag, frames):
     else:
         print(f'Warning: this cut exceeds the {X_SECONDS}-second X web limit. Keeping the full share copy. '
               'Use --start and --end for a shorter X copy.', file=sys.stderr)
-    if (out.exists() and not out.is_dir()) or any(os.path.lexists(p) for p in targets.values()):
-        raise ValueError('Video output already exists. Choose another folder with --out.')
+    check_output(out, targets.values())
     return targets
 
 
@@ -160,9 +165,9 @@ def _publish(staged, target):
         os.link(staged, target)
 
 
-def deliver(scratch, targets):
+def deliver(scratch, targets, *, verify=None):
     """Complete all copies on the output volume before exposing any final name."""
-    out = targets[SHARE].parent
+    out = next(iter(targets.values())).parent
     out.mkdir(parents=True, exist_ok=True)
     _check_space(out, sum((scratch / name).stat().st_size for name in targets), 'Video output')
     pending = {}
@@ -174,6 +179,10 @@ def deliver(scratch, targets):
                 shutil.copyfileobj(reader, writer)
                 writer.flush()
                 os.fsync(writer.fileno())
+        # Decoding, encoding and even staging large copies can take minutes.
+        # Recheck once all bytes are ready, before exposing the first name.
+        if verify is not None:
+            verify()
         for target, staged in pending.items():
             _publish(staged, target)
     finally:
@@ -193,19 +202,24 @@ def compose(args, ffmpeg, hardware, scratch, panel, start, end, audio, targets):
     (scratch / 'label.txt').write_text(args.label, encoding='utf-8')
     (scratch / 'title.txt').write_text(args.end_title, encoding='utf-8')
     encode(master_command(args, ffmpeg, hardware, panel, start, end, audio), scratch)
+    finish(ffmpeg, hardware, scratch, end - start, targets)
+
+
+def finish(ffmpeg, hardware, scratch, frames, targets, *, verify=None):
+    """Share the same delivery encodes and staged publication between styles."""
     for name in (SHARE, X_WEB):
         if name in targets:
             print(f'Encoding {name} at 30 fps...', flush=True)
-            encode(share_command(ffmpeg, hardware, name, end - start), scratch)
+            encode(share_command(ffmpeg, hardware, name, frames), scratch)
             if name == X_WEB and (scratch / name).stat().st_size > 512_000_000:
                 raise ValueError('The X copy exceeds 512 MB. Choose a shorter cut.')
 
     # Seek directly to three frames, including the closing title when enabled.
     command = [ffmpeg, *COMMON]
     for fraction in (.05, .5, .95):
-        frame = min(end - start - 1, int((end - start) * fraction))
+        frame = min(frames - 1, int(frames * fraction))
         command += ['-ss', f'{frame / FPS:.9f}', *media_input('master.mp4')]
     filters = ''.join(f'[{i}:v:0]scale=540:960[s{i}];' for i in range(3))
     encode([*command, '-filter_complex', filters + '[s0][s1][s2]hstack=inputs=3',
             '-frames:v', '1', '-q:v', '3', 'check.jpg'], scratch)
-    deliver(scratch, targets)
+    deliver(scratch, targets, verify=verify)
