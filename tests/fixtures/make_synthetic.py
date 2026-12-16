@@ -114,7 +114,9 @@ import sys
 
 args = sys.argv[1:]
 assert args[0] == 'session'
-assert Path(args[1]).parent == Path.cwd()
+assert args[1] == 'capture.lhraw' and Path(args[1]).is_file()
+assert args[args.index('--room') + 1] == 'roommap.json'
+assert args[args.index('--trace') + 1] == 'trace.jsonl'
 assert Path(os.environ['APPDATA']).parent == Path.cwd()
 assert Path(os.environ['LOCALAPPDATA']).parent == Path.cwd()
 assert Path(os.environ['TEMP']).parent == Path.cwd()

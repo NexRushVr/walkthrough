@@ -28,6 +28,18 @@ python -m walkthrough demo --out demo-report
 
 Open `demo-report\index.html`. The five-minute session has eleven devices, four base stations, a cabinet that mostly blocks one station, and one part of the room with higher wireless loss.
 
+## Make a tracking video (beta)
+
+Put your VRChat footage above an animated view of your room, trackers and base stations. On Windows 11, start **Record Session** in openhouse before you start OBS. Keep the original filenames, save a report zip that includes the take, then exit SteamVR.
+
+Follow the [setup and filming guide](docs/video.md) for the video extra, FFmpeg and Edge. Try a ten-second preview first.
+
+```powershell
+python -m walkthrough video "2026-01-01 15-30-00.mp4" --recording "session.zip" --lhtool "openhouse\apps\lhtool.exe" --preview
+```
+
+Check the motion and listen for voices before sharing. Remove `--preview` for the full vertical 4K video, H.264 copy and check JPG. Keep the raw recording private.
+
 ## Use your own session
 
 1. **Save a recording.** In the openhouse overlay, choose **Save last 5 minutes** right after something goes wrong. openhouse puts a bug-report zip in `Documents\openhouse reports`.
@@ -40,7 +52,15 @@ python -m walkthrough run session.zip --lhtool "path\to\apps\lhtool.exe" --out r
 
 Open `report\index.html`. Walkthrough also writes JSON for body roles, wireless loss, and base-station coverage.
 
-You can also pass a `.lhraw` or `.lhraw.gz` recording with its matching `roommap.json` beside it. Replay needs about 2.2 GB of temporary disk space per recorded hour, plus space for input copies.
+You can open a session three ways:
+
+- Open a bug-report zip. It holds both the recording and its room map.
+- Open a single `.lhraw` or `.lhraw.gz` recording. If there is no room map beside it, Walkthrough uses your current saved room map and shows a warning. If you ran room setup again after recording, the positions in the report may not match the original room.
+- In the desktop app, drop a recording and its matching `roommap.json` together.
+
+The desktop file picker starts in `Documents\openhouse reports` when that folder exists. Walkthrough can find `lhtool.exe` in Downloads even when Windows **Extract All** puts the release in a folder inside another folder.
+
+By default, the command creates the report folder in the folder you run it from. Use `--out` to put it elsewhere. Replay needs about 2.2 GB of temporary disk space per recorded hour, plus space for input copies.
 
 ## What the pages show
 
@@ -59,7 +79,7 @@ Reports can include device serials and your room layout. Add `--anonymize` to re
 
 ## Options
 
-- `--lhtool PATH` picks the replay tool. If omitted, Walkthrough checks the openhouse install folders, `PATH`, and `Downloads\openhouse*\apps\lhtool.exe`.
+- `--lhtool PATH` picks the replay tool. If omitted, Walkthrough checks the openhouse install folders, `PATH`, and extracted openhouse releases in Downloads.
 - `--out DIR` sets the report folder. The default is `<capture-name>-walkthrough`. Use a new folder for each run.
 - `--keep-scratch` keeps the recording copy, replay trace, and cache in the temporary folder for debugging. Keep those files private.
 - `--reflections JSON` shows a precomputed reflections layer in the 3D room. Walkthrough does not include the analyzer that makes one.

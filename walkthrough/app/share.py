@@ -184,7 +184,7 @@ def export(result, parent, scratch, on_progress=lambda *_: None, cancel=None):
             shutil.copyfile(result.out / name, staging / name)
         if not result.synthetic:
             anonymize.apply(staging, result.share_labels or {}, shared_recording='Shared session')
-            cli._write_index(staging / 'index.html', 'Shared session')
+            cli._write_index(staging / 'index.html', 'Shared session', note=result.room_note)
 
         images, note = [], ''
         if edge := find_edge():

@@ -1,0 +1,641 @@
+"""Offline tests for the video beta. The Edge smoke test uses the video extra."""
+
+import argparse
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import subprocess
+import zipfile
+
+import numpy as np
+import pytest
+
+from fixtures.make_synthetic import DEVICES, STATION, replay_inputs
+
+
+@pytest.fixture(autouse=True)
+def local_package(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    monkeypatch.setenv('APPDATA', str(tmp_path / 'roaming'))
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path / 'local'))
+
+
+def args_for(*extras):
+    from walkthrough import video
+
+    parser = argparse.ArgumentParser()
+    video.add_command(parser.add_subparsers())
+    return parser.parse_args(['video', 'movie.mp4', '--recording', 'session.zip', *extras])
+
+
+def test_cli_video_options(monkeypatch, capsys):
+    from walkthrough import cli, video
+
+    with pytest.raises(SystemExit) as help_exit:
+        cli.main(['video', '--help'])
+    assert help_exit.value.code == 0 and '(beta)' in capsys.readouterr().out
+    received = []
+    monkeypatch.setattr(video, 'run', received.append)
+    assert cli.main(['video', 'obs.mp4', '--recording', 'report.zip', '--lhtool', 'apps/lhtool.exe',
+                     '--preview', '--start', '2.5', '--end', '19', '--rotate', 'cw', '--top-zoom', '1.2',
+                     '--sync-from', '1', '--sync-to', '21', '--audio', 'sound.wav', '--label', 'Test',
+                     '--end-title', 'Closing', '--no-end-card', '--accept-sync']) == 0
+    args, = received
+    assert args.lhtool == Path('apps/lhtool.exe') and args.recording == Path('report.zip')
+    assert args.accept_sync and args.no_end_card and args.logo is None
+    assert (args.audio, args.label, args.end_title) == (Path('sound.wav'), 'Test', 'Closing')
+    assert args.rotate == 'cw' and args.top_zoom == 1.2
+    assert video.ranges(args, 1800) == (150, 750, 60, 1260)
+
+
+def test_cli_no_private_options():
+    for flag in ('--allow-steamvr', '--roles'):
+        with pytest.raises(SystemExit):
+            args_for(flag)
+
+
+@pytest.mark.parametrize('args, message', [
+    (['--start', '5', '--end', '2'], '--end'),
+    (['--sync-from', '9'], 'longer motion'),
+    (['--start', 'nan'], 'within the video'),
+    (['--top-zoom', '.5'], '--top-zoom'),
+])
+def test_invalid_range(args, message):
+    from walkthrough.video import ranges
+
+    with pytest.raises(ValueError, match=message):
+        ranges(args_for(*args), 600)
+
+
+@pytest.mark.parametrize('running, message', [(True, 'Exit SteamVR'), (False, '--ffmpeg')])
+def test_preflight_reports_one_line(running, message, monkeypatch, capsys):
+    from walkthrough import cli, replay
+
+    monkeypatch.setattr(replay, '_vrserver_running', lambda: running)
+    assert cli.main(['video', 'video.mp4', '--recording', 'in.zip', '--ffmpeg', 'missing.exe']) == 1
+    lines = capsys.readouterr().err.splitlines()
+    assert len(lines) == 1 and message in lines[0]
+
+
+@pytest.mark.parametrize('name, value', [
+    ('video', 'https://example.invalid/take.mp4'),
+    ('recording', r'\\server\reports\take.zip'),
+    ('audio', 'ftp://example.invalid/audio.wav'),
+    ('logo', '//server/share/logo.png'),
+    ('lhtool', r'\\?\UNC\server\tool.exe'),
+    ('ffmpeg', 'file://server/ffmpeg.exe'),
+    ('out', r'\\server\share\output'),
+])
+def test_reject_remote_arguments(name, value, monkeypatch):
+    from walkthrough import replay, video
+
+    args = args_for()
+    setattr(args, name, Path(value))
+    monkeypatch.setattr(replay, '_vrserver_running', lambda: False)
+    monkeypatch.setattr(Path, 'is_file', lambda _: pytest.fail('unexpected file probe'))
+    with pytest.raises(ValueError, match='local disk'):
+        video.run(args)
+
+
+def test_reject_mapped_drive_before_resolution(tmp_path, monkeypatch):
+    from walkthrough import replay
+
+    monkeypatch.setattr(replay, '_remote_drive', lambda p: True)
+    monkeypatch.setattr(Path, 'resolve', lambda _: pytest.fail('unexpected lookup'))
+    with pytest.raises(ValueError, match='Network drives'):
+        replay.local_path(tmp_path / 'file.mp4')
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows path namespaces')
+def test_local_extended_paths(tmp_path, monkeypatch):
+    import ctypes
+    import stat
+    from walkthrough import replay
+
+    movie = tmp_path / 'take.mp4'
+    movie.touch()
+    assert replay.local_path('\\\\?\\' + str(movie)).samefile(movie)
+    long_path = Path('\\\\?\\' + str(tmp_path)) / ('a' * 130) / ('b' * 130) / movie.name
+    assert replay.local_path(long_path) == long_path
+    volume = ctypes.create_unicode_buffer(64)
+    assert ctypes.windll.kernel32.GetVolumeNameForVolumeMountPointW(tmp_path.anchor, volume, len(volume))
+    folder = volume.value + str(tmp_path.relative_to(tmp_path.anchor))
+    assert replay.local_path(Path(folder) / movie.name).samefile(movie)
+
+    # A junction can return the volume name directly, even for a drive with a letter.
+    link = tmp_path / 'mount'
+    lstat = Path.lstat
+    monkeypatch.setattr(Path, 'lstat', lambda p: argparse.Namespace(st_reparse_tag=stat.IO_REPARSE_TAG_MOUNT_POINT)
+                        if p == link else lstat(p))
+    monkeypatch.setattr(os, 'readlink', lambda _: folder)
+    assert replay.local_path(link / movie.name).samefile(movie)
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows path namespaces')
+def test_extended_paths_preserve_exclusions(tmp_path, monkeypatch):
+    from walkthrough import replay, video
+
+    live = tmp_path / 'local' / 'openhouse'
+    with pytest.raises(ValueError, match='outside the live'):
+        replay._scratch_location(replay.local_path('\\\\?\\' + str(live / 'out')))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('PATH', '\\\\?\\' + str(tmp_path))
+    for name in ('ffmpeg.exe', 'ffprobe.exe'):
+        (tmp_path / name).touch()
+    with pytest.raises(ValueError, match='--ffmpeg'):
+        video.tools(None)
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows path namespaces')
+def test_extended_drive_still_checks_mapping(monkeypatch):
+    from walkthrough import replay
+
+    roots = []
+    monkeypatch.setattr(replay.ctypes.windll.kernel32, 'GetDriveTypeW', lambda root: roots.append(root) or 4)
+    monkeypatch.setattr(Path, 'lstat', lambda _: pytest.fail('unexpected file probe'))
+    with pytest.raises(ValueError, match='Network drives'):
+        replay.local_path(r'\\?\Z:\take.mp4')
+    assert roots == ['Z:\\']
+
+
+@pytest.mark.parametrize('path', [r'\\server\share\take.mp4', r'\\?\UNC\server\share\take.mp4',
+                                  r'\\?\Volume{bad}\take.mp4', r'\\?\GLOBALROOT\Device\Mup\take.mp4'])
+def test_reject_network_and_device_paths_before_lookup(path, monkeypatch):
+    from walkthrough import replay
+
+    def unexpected(*args):
+        pytest.fail('unexpected network or device lookup')
+
+    if os.name == 'nt':
+        monkeypatch.setattr(replay.ctypes.windll.kernel32, 'GetDriveTypeW', unexpected)
+    monkeypatch.setattr(Path, 'lstat', unexpected)
+    monkeypatch.setattr(Path, 'resolve', unexpected)
+    with pytest.raises(ValueError, match='local disk'):
+        replay.local_path(path)
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows reparse point')
+def test_remote_link_rejected_before_following(tmp_path, monkeypatch):
+    import stat
+    from walkthrough import replay
+
+    link = tmp_path / 'link'
+    lstat = Path.lstat
+
+    def inspect(path):
+        if path == link:
+            return argparse.Namespace(st_reparse_tag=stat.IO_REPARSE_TAG_SYMLINK)
+        assert link not in path.parents
+        return lstat(path)
+
+    monkeypatch.setattr(Path, 'lstat', inspect)
+    monkeypatch.setattr(os, 'readlink', lambda _: r'\\?\UNC\server\media')
+    monkeypatch.setattr(Path, 'resolve', lambda _: pytest.fail('unexpected lookup'))
+    with pytest.raises(ValueError, match='local disk'):
+        replay.local_path(link / 'take.mp4')
+
+
+def test_ffmpeg_search(tmp_path, monkeypatch):
+    from walkthrough import video
+
+    monkeypatch.chdir(tmp_path)
+    ext = '.exe' if os.name == 'nt' else ''
+    names = ['ffmpeg' + ext, 'ffprobe' + ext]
+    relative, installed = tmp_path / 'bin', tmp_path / 'installed'
+    relative.mkdir()
+    installed.mkdir()
+    for folder in (tmp_path, relative):
+        for name in names:
+            (folder / name).touch()
+    path = os.pathsep.join(['', '.', 'bin', str(tmp_path), ''])
+    monkeypatch.setenv('PATH', path)
+    with pytest.raises(ValueError, match='--ffmpeg'):
+        video.tools(None)
+    assert video.tools(Path('bin') / names[0]) == tuple(relative / name for name in names)
+    monkeypatch.setenv('PATH', path + '"' + str(installed) + '"')
+    (installed / names[0]).touch()
+    with pytest.raises(ValueError, match='--ffmpeg'):
+        video.tools(None)
+    (installed / names[1]).touch()
+    assert video.tools(None) == tuple(installed / name for name in names)
+
+
+def test_ffprobe_local_only(tmp_path, monkeypatch):
+    from walkthrough import video
+
+    def run(cmd, **kwargs):
+        assert cmd[-3:] == ['-protocol_whitelist', 'file,pipe', tmp_path / 'take.mp4']
+        assert cmd[cmd.index('-format_whitelist') + 1] == 'mov'
+        assert cmd[cmd.index('-enable_drefs') + 1] == '0'
+        return argparse.Namespace(returncode=0, stdout=b'{"streams":[{"codec_type":"video","duration":2}]}')
+
+    monkeypatch.setattr(video.subprocess, 'run', run)
+    assert video.probe('ffprobe', tmp_path / 'take.mp4') == (120, False)
+
+
+@pytest.mark.parametrize('kind, suffix', [('video', '.m3u8'), ('video', '.wav'), ('video', '.avi'),
+                                          ('audio', '.mp4'), ('audio', '.pls'), ('audio', '.m3u')])
+def test_only_self_contained_inputs(kind, suffix, monkeypatch):
+    from walkthrough import replay, video
+
+    args = args_for()
+    setattr(args, kind, Path('take' + suffix))
+    monkeypatch.setattr(replay, '_vrserver_running', lambda: False)
+    monkeypatch.setattr(video, 'tools', lambda _: pytest.fail('unexpected media tool lookup'))
+    with pytest.raises(ValueError, match=f'self-contained {kind} file'):
+        video.run(args)
+
+
+@pytest.mark.parametrize('suffix, demuxer', [
+    ('.MP4', 'mov'), ('.m4v', 'mov'), ('.mov', 'mov'), ('.mkv', 'matroska'), ('.webm', 'matroska'),
+    ('.wav', 'wav'), ('.m4a', 'mov'), ('.mp3', 'mp3'), ('.FLAC', 'flac'),
+])
+def test_matching_demuxers(suffix, demuxer):
+    from walkthrough.video_sync import media_input
+
+    source = Path('take' + suffix)
+    cmd = media_input(source)
+    assert cmd[cmd.index('-format_whitelist') + 1] == demuxer
+    assert cmd[-4:] == ['-protocol_whitelist', 'file,pipe', '-i', source]
+
+
+def test_mp4_and_renamed_playlist(tmp_path):
+    from walkthrough import video, video_sync
+
+    try:
+        ffmpeg, ffprobe = video.tools(None)
+    except ValueError:
+        pytest.skip('FFmpeg and FFprobe are required for the media smoke test')
+    movie = tmp_path / 'take.mp4'
+    subprocess.run([ffmpeg, '-nostdin', '-v', 'error', '-n', '-f', 'lavfi',
+                    *video_sync.media_input('color=s=16x16:r=1'), '-frames:v', '2', '-c:v', 'mpeg4', movie],
+                   check=True)
+    assert video.probe(ffprobe, movie) == (120, False)
+    playlist = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2,\ntake.mp4\n#EXT-X-ENDLIST\n'
+    # Some FFmpeg versions also reject HLS by extension. Concat would open take.mp4
+    # regardless of the extension if the demuxer allowlist were missing.
+    for name, kind, content in [('renamed.mp4', 'video', playlist), ('renamed.m4a', 'audio', playlist),
+                                ('concat.mp4', 'video', 'ffconcat version 1.0\nfile take.mp4\n')]:
+        path = tmp_path / name
+        path.write_text(content, encoding='ascii')
+        with pytest.raises(ValueError, match='Playlists'):
+            video.probe(ffprobe, path, kind)
+        result = subprocess.run([ffmpeg, '-nostdin', '-v', 'error', *video_sync.media_input(path), '-f', 'null', '-'],
+                                capture_output=True)
+        assert result.returncode != 0
+
+
+@pytest.mark.parametrize('keep', [False, True])
+def test_scratch_ignores_network_temp(tmp_path, monkeypatch, keep):
+    from walkthrough import video
+
+    for key in ('TEMP', 'TMP', 'TMPDIR'):
+        monkeypatch.setenv(key, r'\\server\share\temp')
+    monkeypatch.setattr(video.tempfile, 'gettempdir', lambda: pytest.fail('unexpected temp probe'))
+    out = tmp_path / 'subfolder' / 'output'
+    with video.scratch_folder(out, keep) as folder:
+        assert Path(folder).is_dir() and Path(folder).parent == out.parent
+    assert Path(folder).exists() == keep
+
+
+def test_clock_crosses_midnight():
+    from walkthrough.video_sync import clock
+
+    start = clock(Path('recording-20260101-235958.lhraw.gz'), None, 'recording')
+    video = clock(Path('2026-01-02 00-00-05.mp4'), None, 'video')
+    assert (video - start).total_seconds() == 7
+    assert clock(Path('sample.lhraw'), '2026-01-01 23:59:58', 'recording') == start
+    with pytest.raises(ValueError, match='--video-start'):
+        clock(Path('renamed.mp4'), None, 'video')
+
+
+@pytest.mark.parametrize('suffix', ['-last.lhraw', '-LAST.lhraw.gz'])
+def test_recent_capture_clock_uses_actual_span(suffix):
+    from walkthrough.video_sync import clock
+
+    path = Path('recording-20260102-000010' + suffix)
+    video = clock(Path('2026-01-01 23-59-59.mp4'), None, 'video')
+    start = clock(path, None, 'recording', duration=30.25)
+    assert (video - start).total_seconds() == 19.25
+    assert clock(path, '2026-01-01 23:59:59', 'recording', duration=30.25) == video
+    with pytest.raises(ValueError, match='--recording-start'):
+        clock(path, None, 'recording', duration=0)
+
+
+def test_recent_capture_report_metadata(tmp_path):
+    from walkthrough import replay, video_sync
+
+    source, _ = replay_inputs(tmp_path / 'source')
+    report = tmp_path / 'renamed.zip'
+    with zipfile.ZipFile(report, 'x') as archive:
+        archive.write(source, 'recording/renamed.lhraw')
+        archive.write(source.parent / 'roommap.json', 'config/roommap.json')
+        archive.writestr('info.txt', 'saved 2026-01-02 00:02:00\r\nrecording: recording-20260102-000010-last.lhraw\r\n')
+    inputs = replay.intake(report, scratch=tmp_path)
+    assert inputs.recording.name == 'renamed.lhraw'
+    start = video_sync.clock(Path(inputs.original_name), None, 'recording',
+                             duration=replay.capture_duration(inputs.recording))
+    assert str(start) == '2026-01-01 23:59:40'
+
+
+def test_cli_reports_tool_error_before_cleanup(tmp_path, monkeypatch, capsys):
+    from contextlib import contextmanager
+    import sys
+    from walkthrough import cli, replay, video
+
+    capture, tool = replay_inputs(tmp_path / 'source')
+    movie = tmp_path / '2026-01-01 23-59-50.mp4'
+    movie.touch()
+    report = tmp_path / 'session.zip'
+    with zipfile.ZipFile(report, 'x') as archive:
+        archive.write(capture, 'recording/recording-20260102-000010-last.lhraw')
+        archive.write(capture.parent / 'roommap.json', 'config/roommap.json')
+    errors = []
+
+    @contextmanager
+    def temporary(**kwargs):
+        yield tmp_path
+        errors.append(capsys.readouterr().err)
+
+    def fail(*args, **kwargs):
+        assert kwargs['duration'] == 30
+        assert kwargs['video_window'] == (0, 35.7)
+        raise replay.LHToolError('lhtool exited with 1: Cannot read capture')
+
+    for package in ('cv2', 'playwright', 'playwright.sync_api'):
+        monkeypatch.setitem(sys.modules, package, argparse.Namespace())
+    monkeypatch.setattr(replay, '_vrserver_running', lambda: False)
+    monkeypatch.setattr(video.tempfile, 'TemporaryDirectory', temporary)
+    monkeypatch.setattr(video, 'tools', lambda _: ('ffmpeg', 'ffprobe'))
+    monkeypatch.setattr(video, 'probe', lambda *_: (600, False))
+    monkeypatch.setattr(replay, 'run', fail)
+    assert cli.main(['video', str(movie), '--recording', str(report), '--lhtool', str(tool),
+                     '--out', str(tmp_path / 'out')]) == 1
+    assert errors == ['walkthrough: lhtool exited with 1: Cannot read capture\n']
+    assert not capsys.readouterr().err
+
+
+@pytest.mark.parametrize('lag', [-127, 0, 65])
+def test_synthetic_sync(lag):
+    from walkthrough.video_sync import correlate
+
+    rng = np.random.default_rng(7)
+    speed = rng.uniform(size=3500)
+    motion = speed[800 + lag:2600 + lag] + rng.normal(0, .02, 1800)
+    match = correlate(motion, speed, 800)
+    # The two signals include independent noise and different filter edges.
+    assert match.offset == lag and match.score > .95 and not match.weak
+
+
+def test_ambiguous_and_edge_sync():
+    from walkthrough.video_sync import correlate
+
+    signal = np.tile(np.arange(30.), 100)
+    assert correlate(signal[600:2400], signal, 600).weak
+    signal = np.random.default_rng(8).uniform(size=3000)
+    assert correlate(signal[950:2750], signal, 600).weak
+
+
+def test_accept_sync_cannot_override_coverage(monkeypatch):
+    from walkthrough import video_sync
+
+    args = args_for()
+    monkeypatch.setattr(video_sync, 'motion', lambda *a: np.zeros(800))
+    positions = np.zeros((2, 1600, 3))
+
+    def align(end):
+        return video_sync.align(args, 'ffmpeg', 0, 800, 400, positions, 0, end)
+
+    with pytest.raises(ValueError, match='--accept-sync'):
+        align(800)
+    args.accept_sync = True
+    assert align(800) == 400
+    with pytest.raises(ValueError, match='does not cover'):
+        align(1201)
+
+
+def test_role_fallback_and_partial_links(capsys):
+    from walkthrough.video_tracking import labels, links
+
+    roles = {'a': dict(guess='waist', confidence=.9), 'b': dict(guess='waist', confidence=.1),
+             'c': dict(guess='unknown', confidence=.05), 'd': dict(guess='left foot', confidence=.6)}
+    result = labels(roles)
+    assert result == {'a': 'waist', 'b': 'Tracker 1', 'c': 'Tracker 2', 'd': 'left foot'}
+    assert links(list(result.values())) == [(0, 1)]
+    errors = capsys.readouterr().err.splitlines()
+    assert len(errors) == 2 and 'without a unique body role' in errors[0] and 'Tracker 1' in errors[0]
+
+
+def test_competing_joint_guesses():
+    from walkthrough.video_tracking import _resolve_pairs
+
+    def row(name, down, right):
+        return dict(guess=name, evidence=dict(below_head_m=down, right_m=right))
+
+    roles = {0: row('foot', 1.45, .2), 1: row('left foot', 1.4, -.1),
+             2: row('foot', 1., .1), 3: row('left foot', 1.06, -.2),
+             4: row('elbow', .26, 0), 5: row('left elbow', .36, -.2),
+             6: row('right elbow', .35, .25), 7: row('left elbow', .6, -.1)}
+    _resolve_pairs(roles)
+    assert [r['guess'] for r in roles.values()] == [
+        'right foot', 'left foot', 'right knee', 'left knee', 'chest', 'left elbow', 'right elbow', 'waist']
+
+
+@pytest.mark.parametrize('bluetooth', [[], [dict(serial=1), dict(serial=2)]])
+def test_channel_or_number(bluetooth):
+    from walkthrough.video_tracking import stations
+
+    pose = dict(position=[1, 2, 1], orientation=[1, 0, 0, 0])
+    room = dict(rooms=[dict(bases=[dict(serial=1, pose=pose), dict(serial=2, pose=pose)])],
+                bluetooth=bluetooth)
+    bases, _ = stations(room, [b'{"base":1,"channel":7}'])
+    assert [b['label'] for b in bases] == ['Ch 7', 'Station 2']
+    assert 'serial' not in json.dumps(bases)
+    repeated, _ = stations(room, [b'{"base":1,"channel":7}', b'{"base":2,"channel":7}'])
+    assert [b['label'] for b in repeated] == ['Station 1', 'Station 2']
+
+
+def test_mixed_letter_numeric_and_unknown_channels():
+    from walkthrough.video_tracking import stations
+
+    pose = dict(position=[1, 2, 1], orientation=[1, 0, 0, 0])
+    values = ['c', 'A', 'b', '12', 3, 'unknown', {}, 17]
+    room = dict(rooms=[dict(bases=[dict(serial=i, pose=pose) for i in range(len(values))])])
+    events = [json.dumps(dict(base=i, channel=ch)).encode() for i, ch in enumerate(values)]
+    bases, _ = stations(room, events)
+    assert [b['label'] for b in bases] == [
+        'Ch 3', 'Ch 12', 'Ch A', 'Ch b', 'Ch c', 'Station 6', 'Station 7', 'Station 8']
+
+
+def test_loss_uses_pose_clock_and_keeps_missing_light_orange():
+    from walkthrough.video_tracking import _sample
+
+    poses = np.array([[t, t != .05, t, 1, 1, 1, 0, 0, 0] for t in [0., .05, .15]])
+    positions, _, lit = _sample(poses, np.arange(10) / 60)
+    assert lit[0] and not lit[3] and not lit[6] and lit[-1]
+    assert positions[6, 0] == pytest.approx(.1)
+
+
+def test_zip_replay_to_anonymous_panel(tmp_path, monkeypatch):
+    from walkthrough import replay, video_tracking
+
+    monkeypatch.setattr(replay, '_vrserver_running', lambda: False)
+    capture, tool = replay_inputs(tmp_path / 'source')
+    report = tmp_path / 'report.zip'
+    with zipfile.ZipFile(report, 'x') as archive:
+        archive.write(capture, 'recording/recording-20260101-010000.lhraw')
+        archive.write(capture.parent / 'roommap.json', 'config/roommap.json')
+    inputs = replay.intake(report, scratch=tmp_path)
+    result = replay.run(inputs, tmp_path, lhtool=tool, video_window=(1., 25.))
+    data, positions, origin = video_tracking.panel(inputs.recording, result, 1., 25.)
+    assert origin == 60 and positions.shape == (2, 1440, 3)
+    assert data['stations'][0]['label'] == 'Ch 1'
+    assert not any(name in json.dumps(data) for name in (*DEVICES, STATION, 'serial'))
+    with pytest.raises(ValueError, match='does not cover'):
+        replay.run(inputs, tmp_path, lhtool=tool, video_window=(45., 60.))
+
+
+def test_master_command():
+    from walkthrough.video_encode import master_command
+
+    args = args_for('--logo', 'logo.png', '--audio', 'track.wav', '--rotate', 'ccw',
+                    '--top-zoom', '1.25', '--label', "100%: it's a test")
+    cmd = master_command(args, 'ffmpeg', False, 'panel.mp4', 120, 1020, True)
+    assert cmd.count('-i') == 4
+    formats = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == '-format_whitelist']
+    assert formats[:3] == ['mov', 'mov', 'wav'] and 'png_pipe' in formats[3].split(',')
+    for index, arg in enumerate(cmd):
+        if arg == '-i':
+            assert cmd[index - 2:index] == ['-protocol_whitelist', 'file,pipe']
+    graph = cmd[cmd.index('-filter_complex') + 1]
+    assert 'vstack' in graph and 'transpose=2' in graph and 'scale=-2:2400' in graph
+    assert 'title.txt' in graph and '[3:v:0]' in graph and 'badge' in graph
+    assert 'expansion=none' in graph and args.label not in graph
+    assert '2:a:0' in cmd and cmd.count('-ss') == 2 and 'libx265' in cmd and '-n' in cmd
+    assert cmd[cmd.index('-r') + 1] == '60' and '2160:1920' in graph
+    cmd = master_command(args_for(), 'ffmpeg', True, 'panel.mp4', 0, 600, False)
+    assert '-an' in cmd and 'hevc_nvenc' in cmd
+    graph = cmd[cmd.index('-filter_complex') + 1]
+    assert 'overlay' not in graph and 'title.txt' not in graph
+
+
+@pytest.mark.parametrize('hardware, codec', [(True, 'h264_nvenc'), (False, 'libx264')])
+@pytest.mark.parametrize('name, size', [('share-1080.mp4', '1080:1920'), ('x-web.mp4', '1062:1888')])
+def test_share_command(hardware, codec, name, size):
+    from walkthrough.video_encode import share_command
+
+    cmd = share_command('ffmpeg', hardware, name, 140 * 60)
+    assert float(cmd[cmd.index('-t') + 1]) == 140.
+    assert cmd[-1] == name and '-n' in cmd
+    assert cmd[cmd.index('-i') - 2:cmd.index('-i') + 2] == ['-protocol_whitelist', 'file,pipe', '-i', 'master.mp4']
+    assert f'fps=30,scale={size}:' in cmd[cmd.index('-vf') + 1]
+    for key, expected in [('-c:v', codec), ('-maxrate', '16M'), ('-b:v', '12M'), ('-bufsize', '16M'),
+                          ('-pix_fmt', 'yuv420p'), ('-c:a', 'aac'), ('-b:a', '192k'), ('-ac', '2')]:
+        assert cmd[cmd.index(key) + 1] == expected
+
+
+def test_x_duration_boundary(tmp_path, capsys):
+    from walkthrough.video_encode import outputs
+
+    short = outputs(tmp_path, 'preview', 140 * 60)
+    assert short['x-web.mp4'].name == 'preview-x-web.mp4'
+    assert not capsys.readouterr().err
+    long = outputs(tmp_path, 'split', 140 * 60 + 1)
+    assert 'x-web.mp4' not in long and long['share-1080.mp4'].name == 'split-share-1080.mp4'
+    assert '140-second' in capsys.readouterr().err
+
+
+@pytest.fixture
+def delivery(tmp_path):
+    from walkthrough import video_encode
+
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    targets = video_encode.outputs(tmp_path / 'out', 'split', 600)
+    for name in targets:
+        (scratch / name).write_bytes(name.encode())
+    return scratch, targets
+
+
+def test_delivery_low_space(delivery, monkeypatch):
+    from walkthrough import replay, video_encode
+
+    scratch, targets = delivery
+    monkeypatch.setattr(video_encode.shutil, 'disk_usage', lambda _: argparse.Namespace(free=1))
+    with pytest.raises(replay.InsufficientSpace, match='scratch'):
+        video_encode.check_space(scratch, targets, 600)
+    with pytest.raises(replay.InsufficientSpace, match='Video output'):
+        video_encode.deliver(scratch, targets)
+    assert not list(targets['master.mp4'].parent.iterdir())
+
+
+def test_copy_interrupted_then_retry(delivery, monkeypatch):
+    from walkthrough import video_encode
+
+    scratch, targets = delivery
+    out = targets['master.mp4'].parent
+
+    def fail_late(reader, writer):
+        assert Path(writer.name).parent == out
+        writer.write(reader.read(3))
+        if Path(reader.name).name == 'check.jpg':
+            raise OSError('disk full')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(video_encode.shutil, 'copyfileobj', fail_late)
+        with pytest.raises(OSError, match='disk full'):
+            video_encode.deliver(scratch, targets)
+    assert not list(out.iterdir())
+    video_encode.deliver(scratch, targets)
+    assert set(out.iterdir()) == set(targets.values())
+    for name, path in targets.items():
+        assert path.read_bytes() == (scratch / name).read_bytes()
+
+
+def test_delivery_race_never_replaces_file(delivery, monkeypatch):
+    from walkthrough import video_encode
+
+    scratch, targets = delivery
+    winner = targets['master.mp4']
+    publish = video_encode._publish
+
+    def race(staged, target):
+        assert staged.parent == target.parent and staged.read_bytes() == b'master.mp4'
+        with target.open('xb') as other:
+            other.write(b'already here')
+        publish(staged, target)
+
+    monkeypatch.setattr(video_encode, '_publish', race)
+    with pytest.raises(FileExistsError):
+        video_encode.deliver(scratch, targets)
+    assert winner.read_bytes() == b'already here'
+    assert list(winner.parent.iterdir()) == [winner]
+    with pytest.raises(ValueError, match='already exists'):
+        video_encode.outputs(winner.parent, 'split', 600)
+
+
+def test_panel_assets_bundled():
+    from walkthrough import video_render
+
+    root = Path(video_render.__file__).parent
+    for file, _ in video_render.ASSETS.values():
+        assert (root / file).is_file()
+    assert (root / 'vendor/LICENSE-three.txt').is_file()
+    js = (root / 'panel.js').read_text(encoding='ascii')
+    assert "from './vendor/three.module.min.js'" in js and 'https://' not in js
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='The video beta uses Edge on Windows')
+def test_edge_offline_panel():
+    pytest.importorskip('playwright.sync_api')
+    from walkthrough.video_render import draw
+
+    payload = dict(rate=60, frames=2, floor=0, links=[], firstFrame=0,
+                   tracks=[dict(name='Tracker 1', part='tracker', side=0, p=[0, 1, 0] * 2, flags='01')],
+                   stations=[dict(label='Station 1', position=[1, 2, 1], orientation=[1, 0, 0, 0])])
+    buf = BytesIO()
+    draw(payload, buf, 0, 2, 432, 384)
+    pixels = buf.getvalue()
+    n = 432 * 384 * 3 // 2
+    assert len(pixels) == 2 * n and len(set(pixels)) > 32 and pixels[:n] != pixels[n:]

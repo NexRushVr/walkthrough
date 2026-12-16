@@ -1,0 +1,173 @@
+"""Match OBS optical flow to replay speed, in 60 Hz video frames."""
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+import re
+import subprocess
+
+import numpy as np
+
+
+FPS = 60
+LOCAL_PROTOCOLS = ('-protocol_whitelist', 'file,pipe')
+VIDEO_FORMATS = {'.mp4': 'mov', '.m4v': 'mov', '.mov': 'mov', '.mkv': 'matroska', '.webm': 'matroska'}
+AUDIO_FORMATS = {'.wav': 'wav', '.m4a': 'mov', '.mp3': 'mp3', '.flac': 'flac'}
+SEARCH = 6 * FPS
+COVERAGE = ('The recording does not cover the video at those times. Check the capture start, '
+            'choose a shorter cut with --start and --end or film again using Record Session.')
+WEAK = ('The video and tracking do not line up clearly. Pick visible movement with '
+        '--sync-from and --sync-to or use --accept-sync to preview the estimate.')
+
+
+def clock(path, override, kind, *, duration=None):
+    """Read local start times, including the date for takes across midnight."""
+    try:
+        if override:
+            value = datetime.fromisoformat(override)
+            if value.tzinfo is None:
+                return value
+        else:
+            match = re.search(r'(\d{4})-?(\d\d)-?(\d\d)[ _-](\d\d)-?(\d\d)-?(\d\d)', path.name)
+            if match:
+                stamp = datetime(*map(int, match.groups()))
+                if kind == 'recording' and re.search(r'-last\.lhraw(?:\.gz)?$', path.name, re.I):
+                    # Save last N minutes stamps the save, not the first report.
+                    # The steady-clock span may be shorter than the buffer.
+                    if duration is None or duration <= 0:
+                        raise ValueError
+                    stamp -= timedelta(seconds=duration)
+                return stamp
+    except (ValueError, OverflowError):
+        pass
+    raise ValueError(f'Cannot read the {kind} start time. Pass --{kind}-start "YYYY-MM-DD HH:MM:SS".')
+
+
+def media_options(source):
+    # Only the generated panel and encoder test use non-file inputs.
+    if source == 'pipe:0':
+        demuxer = 'rawvideo'
+    elif isinstance(source, str) and source.startswith('color='):
+        demuxer = 'lavfi'
+    else:
+        suffix = Path(source).suffix.lower()
+        demuxer = VIDEO_FORMATS.get(suffix) or AUDIO_FORMATS.get(suffix)
+        if demuxer is None:
+            # The remaining file input is the optional logo. No playlists or image sequences.
+            demuxer = 'png_pipe,jpeg_pipe,webp_pipe,bmp_pipe,tiff_pipe,gif,apng'
+    options = ['-format_whitelist', demuxer]
+    if demuxer == 'mov':
+        # QuickTime tracks can refer to media stored outside the container.
+        options += ['-enable_drefs', '0', '-use_absolute_path', '0']
+    return [*options, *LOCAL_PROTOCOLS]
+
+
+def media_input(source):
+    # FFmpeg resets input options after each -i.
+    return [*media_options(source), '-i', source]
+
+
+def motion(ffmpeg, video, first, count):
+    """95th percentile flow after removing camera pan, one sample per frame."""
+    import cv2
+
+    width, height = 480, 270
+    command = [ffmpeg, '-nostdin', '-v', 'error', '-ss', f'{first / FPS:.9f}', *media_input(video),
+               '-vf', f'fps={FPS},scale={width}:{height},format=gray', '-frames:v', str(count),
+               '-an', '-f', 'rawvideo', 'pipe:1']
+    signal = []
+    previous = None
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as proc:
+        with proc.stdout:
+            while raw := proc.stdout.read(width * height):
+                if len(raw) != width * height:
+                    raise ValueError('Incomplete OBS frame. Check that FFmpeg can decode the video.')
+                frame = np.frombuffer(raw, np.uint8).reshape(height, width)
+                if previous is None:
+                    signal.append(0.)
+                else:
+                    flow = cv2.calcOpticalFlowFarneback(previous, frame, None, .5, 3, 15, 3, 5, 1.2, 0)
+                    flow = flow.reshape(-1, 2)
+                    residual = flow - np.median(flow, axis=0)
+                    signal.append(np.percentile(np.linalg.norm(residual, axis=1), 95))
+                previous = frame
+    if proc.returncode or len(signal) < count - 1:
+        raise ValueError('FFmpeg could not read the sync interval. Check the OBS video.')
+    return np.asarray(signal)
+
+
+def _filtered(values):
+    # Smooth frame noise and subtract a two-second moving average.
+    def average(x, n):
+        return np.convolve(np.pad(x, (n // 2, (n - 1) // 2), mode='edge'),
+                           np.full(n, 1 / n), mode='valid')
+
+    smooth = average(np.asarray(values, float), 6)
+    return smooth - average(smooth, 2 * FPS)
+
+
+@dataclass(frozen=True)
+class Match:
+    offset: int
+    score: float
+    runner_up: float
+
+    @property
+    def weak(self):
+        return self.score < .30 or self.runner_up > .6 * self.score or abs(self.offset) >= SEARCH - 30
+
+
+def correlate(video, speed, nominal):
+    """Compare equal spans at each lag. Positive offsets mean later tracking."""
+    start = max(0, SEARCH - nominal)
+    stop = min(len(video), len(speed) - nominal - SEARCH)
+    if stop - start < FPS * 3:
+        # Short sessions may have very little lead-in or tail.
+        start = max(0, -nominal)
+        stop = min(len(video), len(speed) - nominal)
+        margin = min(SEARCH, max(0, (stop - start - 3 * FPS) // 2))
+        start += margin
+        stop -= margin
+    if stop - start < 2 * FPS:
+        raise ValueError(COVERAGE)
+    ref = _filtered(video)[start:stop]
+    ref -= ref.mean()
+    ref /= np.linalg.norm(ref) + 1e-9
+    track = _filtered(speed)
+    low = max(-SEARCH, -nominal - start)
+    high = min(SEARCH, len(track) - nominal - stop)
+    lags = np.arange(low, high + 1)
+    span = track[nominal + start + low:nominal + stop + high]
+    # Energy of each overlapping slice, without materializing a windows matrix.
+    def sums(values):
+        total = np.cumsum(np.r_[0., values])
+        return total[len(ref):] - total[:-len(ref)]
+
+    energy = sums(span ** 2) - sums(span) ** 2 / len(ref)
+    scores = np.correlate(span, ref, 'valid') / np.sqrt(np.maximum(energy, 1e-12))
+    best = int(np.argmax(scores))
+    lag = int(lags[best])
+    if scores[best] <= 0:
+        return Match(0, 0., 0.)
+    other = scores[abs(lags - lag) > .3 * FPS]
+    return Match(lag, float(scores[best]), float(other.max(initial=0)))
+
+
+def align(args, ffmpeg, first, last, nominal, positions, cut_start, cut_end):
+    speed = np.linalg.norm(np.diff(positions, axis=1), axis=2) * FPS
+    signal = speed.clip(0, 6).sum(axis=0)
+    if first >= last or cut_start + nominal + SEARCH < 0 or cut_end + nominal - SEARCH > positions.shape[1]:
+        raise ValueError(COVERAGE)
+    print(f'Measuring video motion from {first / FPS:g} to {last / FPS:g} s...', flush=True)
+    measured = motion(ffmpeg, args.video, first, last - first)
+    match = correlate(measured, signal, nominal + first)
+    print(f'Sync {match.offset / FPS:+.3f} s, correlation {match.score:.3f}, '
+          f'next peak {match.runner_up:.3f}', flush=True)
+    zero = nominal + match.offset
+    if cut_start + zero < 0 or cut_end + zero > positions.shape[1]:
+        raise ValueError(COVERAGE)
+    if match.weak and not args.accept_sync:
+        raise ValueError(WEAK)
+    if match.weak:
+        print('Warning: using a weak match. Check the claps in the preview.')
+    return zero

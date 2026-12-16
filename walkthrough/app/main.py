@@ -51,6 +51,7 @@ class App:
         self.reports = reports
         self.scratch = scratch
         self.recordings = replay._local_appdata() / 'openhouse' / 'recordings'
+        self.bug_reports = Path.home() / 'Documents' / 'openhouse reports'
         self.lhtool = None
         self.reflections = None
         self.tab = 'Overview'
@@ -101,21 +102,25 @@ class App:
         self.worker = Thread(target=work, name='walkthrough-worker')
         self.worker.start()
 
-    def start_recording(self, source):
+    def _report_output(self, prefix):
+        reports = replay._scratch_location(self.reports)
+        reports.mkdir(parents=True, exist_ok=True)
+        return Path(mkdtemp(prefix=prefix, dir=reports)) / 'report'
+
+    def start_recording(self, source: Path | replay.Inputs | list[str]):
         if self.busy:
-            return
-        if replay._capture_stem(source.name) is None and source.suffix.lower() != '.zip':
-            self.status = 'Select an .lhraw, .lhraw.gz or bug-report .zip.'
-            self.error = True
             return
         lhtool, reflections = self.lhtool, self.reflections
 
         def analyze(progress, cancel):
             from .panels import PanelData
 
-            self.reports.mkdir(parents=True, exist_ok=True)
-            out = Path(mkdtemp(prefix='session-', dir=self.reports)) / 'report'
-            result = cli.run_all(source, out, False, progress, cancel, lhtool=lhtool,
+            recording = replay.pair_dropped([Path(path) for path in source]) if isinstance(source, list) else source
+            if (isinstance(recording, Path) and replay._capture_stem(recording.name) is None
+                    and recording.suffix.lower() != '.zip'):
+                raise ValueError('Select an .lhraw, .lhraw.gz or bug-report .zip.')
+            out = self._report_output('session-')
+            result = cli.run_all(recording, out, False, progress, cancel, lhtool=lhtool,
                                  reflections=reflections, scratch_dir=self.scratch)
             return 'loaded', (result, PanelData.load(result))
 
@@ -129,8 +134,7 @@ class App:
             from walkthrough.demo import run
             from .panels import PanelData
 
-            self.reports.mkdir(parents=True, exist_ok=True)
-            out = Path(mkdtemp(prefix='demo-', dir=self.reports)) / 'report'
+            out = self._report_output('demo-')
             result = run(out, progress, cancel, scratch_dir=self.scratch)
             return 'loaded', (result, PanelData.load(result))
 
@@ -144,6 +148,7 @@ class App:
         def write_share(progress, cancel):
             from .share import export
 
+            replay._scratch_location(self.reports)
             return 'shared', export(result, parent, self.scratch, progress, cancel)
 
         self._start(write_share)
@@ -155,7 +160,9 @@ class App:
         self.dialog_action = action
 
     def pick_recording(self):
-        folder = self.recordings if self.recordings.is_dir() else Path.home()
+        folder = self.bug_reports
+        if not folder.is_dir():
+            folder = self.recordings if self.recordings.is_dir() else Path.home()
         self._pick_file('Open an openhouse recording', folder,
                         ['Recordings and bug reports', '*.lhraw *.lhraw.gz *.zip'], self.start_recording)
 
@@ -209,6 +216,8 @@ class App:
             self.worker = None
             if event == 'loaded':
                 self.load(*value)
+                if self.result.room_note:
+                    self.status, self.error = self.result.room_note, False
             elif event == 'shared':
                 self.shared_path = value.out
                 self.status = value.note or f'Share bundle ready ({value.png_count} PNGs)'
@@ -272,8 +281,10 @@ class App:
                 self.status = 'Cancelling...'
             imgui.end_disabled()
         else:
-            imgui.text_colored(theme.BAD if self.error else theme.GOOD, self.status.split('\n')[0])
-            if self.error or self.status.startswith('PNG'):
+            warning = self.result is not None and self.status == self.result.room_note
+            color = theme.WARN if warning else theme.GOOD
+            imgui.text_colored(theme.BAD if self.error else color, self.status.split('\n')[0])
+            if self.error or warning or self.status.startswith('PNG'):
                 if imgui.is_item_hovered():
                     imgui.set_tooltip(self.status)
         if about:
@@ -337,10 +348,8 @@ def _run_window(app, screenshots=None, *, smoke=False, capture_scale=1, capture_
         renderer = GlfwRenderer(window)
 
         def drop(_window, paths):
-            if len(paths) == 1 and app.dialog is None:
-                app.start_recording(Path(paths[0]))
-            elif len(paths) != 1 and not app.busy:
-                app.status, app.error = 'Drop one recording at a time.', True
+            if not app.busy and app.dialog is None:
+                app.start_recording(paths)
 
         glfw.set_drop_callback(window, drop)
 

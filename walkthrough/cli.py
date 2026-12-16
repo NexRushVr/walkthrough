@@ -11,7 +11,7 @@ import sys
 from tempfile import TemporaryDirectory, gettempdir, mkdtemp
 
 from . import anonymize as privacy
-from . import body_roles, extract, loss_map, occlusion_map, replay, room3d
+from . import body_roles, extract, loss_map, occlusion_map, replay, room3d, video
 from .report import STYLE, load, lower_priority
 
 
@@ -27,15 +27,17 @@ class RunResult:
     scratch: Path | None
     share_labels: dict[str, str] | None = None
     synthetic: bool = False
+    room_note: str | None = None
 
 
-def _write_index(path, recording):
+def _write_index(path, recording, note=None):
     links = ''.join(f'<li><a href="{name}">{title}</a></li>' for name, title in PAGES)
+    warning = f'<p class="warn">{escape(note)}</p>\n' if note else ''
     path.write_text(f'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Walkthrough</title><style>{STYLE}</style></head>
 <body><main><h1>Walkthrough</h1><p class="sub">{escape(recording)}</p>
-<nav aria-label="Analysis pages"><ul>{links}</ul></nav></main></body></html>
+{warning}<nav aria-label="Analysis pages"><ul>{links}</ul></nav></main></body></html>
 ''', encoding='utf-8')
 
 
@@ -62,7 +64,7 @@ def _check_output(out):
         raise FileExistsError(f'Walkthrough outputs already exist in {out}. Choose a different --out directory.')
 
 
-def _render_reports(cache, staged, log, reflections, stage):
+def _render_reports(cache, staged, log, reflections, stage, *, room_note=None):
     stage('Analyzing body roles', 0.70)
     body_roles.run(cache, staged)
     stage('Analyzing wireless loss', 0.76)
@@ -75,7 +77,7 @@ def _render_reports(cache, staged, log, reflections, stage):
     stage('Building 3D room', 0.90)
     room3d.run(cache, staged / 'room3d.html', reflections=reflections, analysis_dir=staged)
     info, _ = load(cache)
-    _write_index(staged / 'index.html', info['recording'])
+    _write_index(staged / 'index.html', info['recording'], note=room_note)
     return privacy.build_mapping(info, json.loads(loss_path.read_bytes()))
 
 
@@ -109,23 +111,24 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
         stage('Extracting tracking data', 0.55)
         cache = extract.build(inputs.recording, result)
         staged = scratch / 'pages'
-        mapping = _render_reports(cache, staged, inputs.driver_log, reflections, stage)
+        mapping = _render_reports(cache, staged, inputs.driver_log, reflections, stage, room_note=inputs.room_note)
         if anonymize:
             stage('Replacing identifiers', 0.95)
             shared_recording = 'Shared session'
             privacy.apply(staged, mapping, shared_recording=shared_recording)
-            _write_index(staged / 'index.html', shared_recording)
+            _write_index(staged / 'index.html', shared_recording, note=inputs.room_note)
         stage('Writing reports', 0.98)
         _publish(staged, out)
     if on_progress is not None:
         on_progress('Reports ready', 1.0)
     return RunResult(out, out / 'index.html', scratch if keep_scratch else None,
-                     mapping if not anonymize else None)
+                     mapping if not anonymize else None, room_note=inputs.room_note)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='walkthrough', description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
+    video.add_command(commands)
     demo = commands.add_parser('demo', help='build reports for a synthetic session without a recording or replay')
     demo.add_argument('--out', required=True, type=Path, metavar='DIR', help='report directory')
     run = commands.add_parser('run', help='build offline room and tracking reports')
@@ -138,6 +141,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         lower_priority()
+        if args.command == 'video':
+            return video.run(args) or 0
         if args.command == 'demo':
             from .demo import run as run_demo
 

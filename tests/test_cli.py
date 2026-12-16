@@ -1,3 +1,4 @@
+from html import escape
 from html.parser import HTMLParser
 import json
 from pathlib import Path
@@ -61,6 +62,41 @@ def test_run_synthetic_end_to_end(run_cli, tmp_path):
     assert len(payload['bases']) == 1
     assert payload['paths'][0]['samples'] > 0
     assert not list(scratch.iterdir())
+
+
+def use_saved_room(recording, tmp_path, monkeypatch):
+    roaming = tmp_path / 'saved-roaming'
+    monkeypatch.setenv('APPDATA', str(roaming))
+    saved = roaming / 'lh' / 'roommap.json'
+    saved.parent.mkdir(parents=True)
+    recording.with_name('roommap.json').rename(saved)
+    return saved
+
+
+def test_run_with_saved_room_fallback(run_cli, tmp_path, monkeypatch):
+    from walkthrough import replay
+
+    run, recording, _ = run_cli
+    saved = use_saved_room(recording, tmp_path, monkeypatch)
+    original_room = saved.read_bytes()
+    out = tmp_path / 'report'
+
+    assert run(out) == 0
+    assert f'<p class="warn">{escape(replay.SAVED_ROOM_NOTE)}</p>' in (out / 'index.html').read_text(encoding='utf-8')
+    assert saved.read_bytes() == original_room
+    assert not recording.with_name('roommap.json').exists()
+
+
+def test_run_result_carries_room_note(run_cli, tmp_path, monkeypatch):
+    from walkthrough import cli, replay
+
+    _, recording, _ = run_cli
+    use_saved_room(recording, tmp_path, monkeypatch)
+    result = cli.run_all(recording, tmp_path / 'report', anonymize=True,
+                         lhtool=recording.with_name('fake_lhtool.py'))
+
+    assert result.room_note == replay.SAVED_ROOM_NOTE
+    assert f'<p class="warn">{escape(replay.SAVED_ROOM_NOTE)}</p>' in result.index.read_text(encoding='utf-8')
 
 
 def test_deterministic(run_cli, tmp_path):

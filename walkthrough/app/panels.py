@@ -63,8 +63,8 @@ def overview(app):
     if imgui.button('Open recording or bug report'):
         app.pick_recording()
     imgui.same_line()
-    if imgui.button('Open recordings folder'):
-        app.open_folder(app.recordings)
+    if imgui.button('Open bug reports folder'):
+        app.open_folder(app.bug_reports if app.bug_reports.is_dir() else app.recordings)
     if imgui.button('Choose lhtool.exe'):
         app.pick_lhtool()
     imgui.same_line()
@@ -76,11 +76,17 @@ def overview(app):
     if app.reflections:
         imgui.text_wrapped(f'Reflections for next run: {app.reflections.name}')
     if app.data is None:
-        imgui.text_disabled('Drop an .lhraw, .lhraw.gz or bug-report .zip here, or try the demo.')
+        imgui.text_wrapped('Open a bug-report zip with its recording and room map, open a single .lhraw recording '
+                           '(Walkthrough uses your saved room map and shows a warning if there is no map beside it), '
+                           'or drop a recording together with its roommap.json.')
         return
     data = app.data
     imgui.spacing()
     imgui.separator_text('Session')
+    if app.result.room_note:
+        imgui.push_style_color(imgui.Col_.text, theme.WARN)
+        imgui.text_wrapped(app.result.room_note)
+        imgui.pop_style_color()
     duration = float(data.room['duration'])
     _table('session', ('Field', 'Value'), (
         ('Recording', data.body['recording']), ('Duration', f'{duration / 60:.1f} min ({duration:g} s)'),
