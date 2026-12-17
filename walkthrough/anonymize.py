@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import re
 
-from . import body_roles, loss_map, occlusion_map, room3d
+from . import body_roles, driver_log, findings, light_planes, loss_map, occlusion_map, room3d
 from .report import html_page
 
 SERIAL = re.compile(r'LH[RB]-[0-9A-Z_-]+|OHDG-[0-9A-Z_-]*', re.IGNORECASE)
@@ -26,9 +26,12 @@ def _letters(index):
     return ''.join(reversed(chars))
 
 
+def device_labels(devices):
+    return {serial: f'Tracker {i}' for i, serial in enumerate(dict.fromkeys(devices), 1)}
+
+
 def build_mapping(info, loss):
-    devices = list(dict.fromkeys([*info.get('device_order', ()), *info['devices']]))
-    label = {serial: f'Tracker {i}' for i, serial in enumerate(devices, 1)}
+    label = device_labels([*info.get('device_order', ()), *info['devices']])
     label.update({station: f'Base ch {channel}' if channel else f'Base {i}'
                   for i, (station, channel) in enumerate(zip(info['stations'], info['channels']), 1)})
     receivers = set(loss['doorman_receivers'])
@@ -135,6 +138,8 @@ def apply(out_dir, mapping, *, shared_recording=None):
 
     renderers = {
         'body_roles': (body_roles.TITLE, body_roles.render),
+        'driver_log': (driver_log.TITLE, driver_log.render),
+        'light_planes': (light_planes.TITLE, light_planes.render),
         'loss_map': (loss_map.TITLE, lambda data: loss_map.render(data, short_stations=False)),
         'occlusion_map': (occlusion_map.TITLE, lambda data: occlusion_map.render(data, short_stations=False)),
     }
@@ -151,6 +156,8 @@ def apply(out_dir, mapping, *, shared_recording=None):
         room['reflections'] = layer
         path.write_bytes(room3d.render(room))
 
+    if (out / 'index.html').exists() and 'driver_log' in documents:
+        findings.write_index(out / 'index.html', documents['driver_log']['recording'])
     known = re.compile('|'.join(map(re.escape, names)) or r'(?!)', re.IGNORECASE)
     for path in sorted((*out.glob('*.json'), *out.glob('*.html'))):
         text = DATA_URI.sub('', path.read_text(encoding='utf-8'))

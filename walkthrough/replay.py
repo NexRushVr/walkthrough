@@ -63,6 +63,9 @@ class Inputs:
     driver_log: Path | None = None
     room_note: str | None = None
     original_name: str | None = None
+    openhouse_log: Path | None = None
+    previous_log: Path | None = None
+    info: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -70,6 +73,13 @@ class ReplayResult:
     trace: Path
     roommap: Path
     stdout: Path
+
+
+def open_text(path):
+    """Open driver output, including PowerShell's BOM-prefixed UTF-16 redirects."""
+    with path.open('rb') as f:
+        utf16 = f.read(2) in (b'\xff\xfe', b'\xfe\xff')
+    return path.open(encoding='utf-16' if utf16 else 'utf-8-sig', errors='replace')
 
 
 def _local_appdata():
@@ -313,6 +323,10 @@ def _intake_zip(archive, scratch, cancel):
     selected = [(capture, filename), (room, 'roommap.json')]
     if log is not None:
         selected.append(log)
+    diagnostics = {'openhouse_log': 'logs/openhouse.txt', 'previous_log': 'steamvr/vrserver.previous.txt',
+                   'info': 'info.txt'}
+    extra = {field: source.split('/')[-1] for field, source in diagnostics.items() if source in members}
+    selected.extend((diagnostics[field], name) for field, name in extra.items() if (diagnostics[field], name) != log)
     parent = _scratch_location(scratch)
     _require_space(parent, sum(members[name].file_size for name, _ in selected))
     target = _new_scratch(parent, 'intake-')
@@ -329,7 +343,7 @@ def _intake_zip(archive, scratch, cancel):
             if match:
                 original_name = match[1].decode('ascii')
     return Inputs(target / filename, target / 'roommap.json', target / log[1] if log else None,
-                  original_name=original_name)
+                  original_name=original_name, **{field: target / name for field, name in extra.items()})
 
 
 def estimate_scratch_bytes(seconds: float) -> int:
@@ -559,6 +573,12 @@ def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None,
             stream.seek(max(0, stderr.stat().st_size - 4096))
             lines = stream.read().decode('utf-8', 'replace').strip().splitlines()
         detail = lines[-1][:240] if lines else 'Check the recording, room map and openhouse version.'
+        # Some releases put the only failure diagnostic on stdout. Avoid
+        # echoing raw JSON, which can include private paths and identifiers.
+        if not lines and result.stdout.is_file():
+            with open_text(result.stdout) as events:
+                if any('cannot open capture' in line.lower() and 'ERR' in line for line in events):
+                    detail = 'Cannot open capture. Check for damage or use lhtool at least as new as the recording.'
         raise LHToolError(f'{message}: {detail}')
     return result
 

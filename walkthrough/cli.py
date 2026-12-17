@@ -3,7 +3,6 @@
 import argparse
 from contextlib import ExitStack
 from dataclasses import dataclass
-from html import escape
 import json
 from pathlib import Path
 import shutil
@@ -11,13 +10,13 @@ import sys
 from tempfile import TemporaryDirectory, gettempdir, mkdtemp
 
 from . import anonymize as privacy
-from . import body_roles, extract, loss_map, occlusion_map, replay, room3d, video
-from .report import STYLE, load, lower_priority
+from . import ab, body_roles, driver_log, extract, light_planes, loss_map, occlusion_map, replay, room3d, video
+from .findings import PAGES, write_index as _write_index
+from .report import load, lower_priority
 
 
-PAGES = (('body_roles.html', 'Body roles'), ('loss_map.html', 'Wireless loss'),
-         ('occlusion_map.html', 'Base-station coverage'), ('room3d.html', '3D room viewer'))
-OUTPUT_FILES = ('body_roles.json', 'loss_map.json', 'occlusion_map.json', *(name for name, _ in PAGES), 'index.html')
+OUTPUT_FILES = ('body_roles.json', 'loss_map.json', 'occlusion_map.json', 'light_planes.json', 'driver_log.json',
+                *(name for name, _ in PAGES), 'index.html')
 
 
 @dataclass(frozen=True)
@@ -28,17 +27,6 @@ class RunResult:
     share_labels: dict[str, str] | None = None
     synthetic: bool = False
     room_note: str | None = None
-
-
-def _write_index(path, recording, note=None):
-    links = ''.join(f'<li><a href="{name}">{title}</a></li>' for name, title in PAGES)
-    warning = f'<p class="warn">{escape(note)}</p>\n' if note else ''
-    path.write_text(f'''<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Walkthrough</title><style>{STYLE}</style></head>
-<body><main><h1>Walkthrough</h1><p class="sub">{escape(recording)}</p>
-{warning}<nav aria-label="Analysis pages"><ul>{links}</ul></nav></main></body></html>
-''', encoding='utf-8')
 
 
 def _publish(staged, out):
@@ -64,7 +52,7 @@ def _check_output(out):
         raise FileExistsError(f'Walkthrough outputs already exist in {out}. Choose a different --out directory.')
 
 
-def _render_reports(cache, staged, log, reflections, stage, *, room_note=None):
+def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, result=None):
     stage('Analyzing body roles', 0.70)
     body_roles.run(cache, staged)
     stage('Analyzing wireless loss', 0.76)
@@ -77,7 +65,9 @@ def _render_reports(cache, staged, log, reflections, stage, *, room_note=None):
     stage('Building 3D room', 0.90)
     room3d.run(cache, staged / 'room3d.html', reflections=reflections, analysis_dir=staged)
     info, _ = load(cache)
-    _write_index(staged / 'index.html', info['recording'], note=room_note)
+    light_planes.run(cache, staged, info['recording'], inputs.info if inputs else None)
+    driver_log.run(cache, staged, info['recording'], inputs, result)
+    _write_index(staged / 'index.html', info['recording'], note=inputs.room_note if inputs else None)
     return privacy.build_mapping(info, json.loads(loss_path.read_bytes()))
 
 
@@ -111,7 +101,7 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
         stage('Extracting tracking data', 0.55)
         cache = extract.build(inputs.recording, result)
         staged = scratch / 'pages'
-        mapping = _render_reports(cache, staged, inputs.driver_log, reflections, stage, room_note=inputs.room_note)
+        mapping = _render_reports(cache, staged, inputs.driver_log, reflections, stage, inputs=inputs, result=result)
         if anonymize:
             stage('Replacing identifiers', 0.95)
             shared_recording = 'Shared session'
@@ -129,6 +119,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog='walkthrough', description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     video.add_command(commands)
+    ab.add_command(commands)
     demo = commands.add_parser('demo', help='build reports for a synthetic session without a recording or replay')
     demo.add_argument('--out', required=True, type=Path, metavar='DIR', help='report directory')
     run = commands.add_parser('run', help='build offline room and tracking reports')
@@ -140,6 +131,8 @@ def main(argv=None):
     run.add_argument('--reflections', type=Path, metavar='JSON', help='optional reflections layer for the 3D viewer')
     args = parser.parse_args(argv)
     try:
+        if args.command == 'ab':
+            return args.action(args) or 0
         lower_priority()
         if args.command == 'video':
             return video.run(args) or 0

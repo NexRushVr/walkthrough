@@ -12,9 +12,9 @@ from pathlib import Path
 
 import numpy as np
 
-from . import gaps, recording as lhraw
+from . import gaps, light_planes, recording as lhraw
 from .report import lower_priority, quat_to_matrix
-from .replay import ReplayResult
+from .replay import ReplayResult, open_text
 
 BIN = 0.1
 SOB_PERIOD_TICKS = [959000, 957000, 953000, 949000, 947000, 943000, 941000, 939000, 937000, 929000, 919000,
@@ -113,8 +113,9 @@ class ChannelLight:
     (disambiguator_sob.cpp). One (revolution, plane) with at least one hit is one sweep:
     the same unit as one optical frame in the driver."""
 
-    def __init__(self, channel):
+    def __init__(self, channel, phases=None):
         self.channel = channel
+        self.phases = phases
         self.nominal = SOB_PERIOD_TICKS[channel] / 48e6
         self.period = self.nominal
         self.last_beam = None
@@ -170,6 +171,8 @@ class ChannelLight:
         ph = (t - self.last_beam) / self.period
         r = math.floor(ph)
         key = (self.rev + r, 1 if ph - r >= 0.5 else 0)
+        if self.phases is not None:
+            self.phases.hit(key, sensor, t, ph - r, self.rev)
         e = self.open.get(key)
         bit = 1 << sensor
         if e is None:
@@ -303,6 +306,9 @@ class AnalysisSink(lhraw.Sink):
         self.cfg = {}
         self.streams = defaultdict(Stream)
         self.optical = {}
+        # Raw plane diagnostics need every hit, even without a sensor model.
+        # Keep the placement mask and radio-reset policy local to Sweeps.
+        self.planes = {}
         self.links = {}
         self.endpoints = {}
         self.sensor_masks = {}
@@ -378,6 +384,12 @@ class AnalysisSink(lhraw.Sink):
             row[2] += gyro2
 
     def on_lh2_beam(self, serial, ep, host, ticks, channel, bit26, bit27):
+        if not 0 <= channel < len(SOB_PERIOD_TICKS):
+            return
+        key = serial, channel
+        if key not in self.planes:
+            self.planes[key] = ChannelLight(channel, light_planes.Phases())
+        self.planes[key].beam(ticks * lhraw.TICK, 0)
         mask = self.sensor_masks.get(serial)
         if not mask or self.t0 is None or host < self.t0:
             return
@@ -390,22 +402,31 @@ class AnalysisSink(lhraw.Sink):
         sw.beam(ticks * lhraw.TICK, self.report_bin)
 
     def on_lh2_sensor(self, serial, ep, host, t, channel, sensor):
+        raw = self.planes.get((serial, channel))
+        if raw is not None:
+            raw.hit(t, sensor, 0)
         sw = self.optical.get(serial, {}).get(channel)
         if sw is not None and host >= self.t0:
             sw.hit(t, sensor, self.report_bin)
 
 
-def read_poses(trace, t0, devices, n):
-    """Placement pose sampler, retaining at most one light-fresh row per 25 ms per device."""
+def read_poses(trace, t0, devices, n, *, changes=None):
+    """Sample light-fresh poses every 25 ms, optionally collecting all trace state transitions."""
     rows = {d: (array.array('d'), array.array('f'), array.array('f')) for d in devices}
     last = {}
-    with trace.open('rb') as f:
+    states = {}
+    with open_text(trace) as f:
         for line in f:
-            if b'"position"' not in line or b'"tracking"' not in line:
+            if '"state"' not in line:
                 continue
             j = json.loads(line)
             d = j['serial']
-            if d not in rows or not j['valid'] or j['state'] != 'tracking' or j['ft'] <= 0:
+            if changes is not None and states.get(d) != j['state']:
+                states[d] = j['state']
+                changes.append([j['t'], d, j['state']])
+            if 'position' not in j:
+                continue
+            if d not in rows or j['state'] != 'tracking' or not j['valid'] or j['ft'] <= 0:
                 continue
             if not -0.005 <= j['pt'] - j['ft'] < FRESH_LIGHT_S:
                 continue
@@ -439,9 +460,9 @@ def room_data(room_path, stdout):
                         'R': quat_to_matrix(base['pose']['orientation'])}
                        for base in room.get('bases', [])), key=lambda station: station['name'])
     channels = {}
-    with stdout.open('rb') as f:
+    with open_text(stdout) as f:
         for line in f:
-            if b'"channel"' in line and b'"base"' in line:
+            if '"channel"' in line and '"base"' in line:
                 j = json.loads(line)
                 channels[j['base']] = int(j['channel'])
     floor = next((room[k] for k in ('floorY', 'floor_y') if isinstance(room.get(k), (float, int))), None)
@@ -532,7 +553,8 @@ def build_cache(recording, replay_result, out, wait=None):
     missing, unplaced = received.copy(), received.copy()
     seen = np.zeros((*shape, len(bases)), np.uint16)
     beams = seen.copy()
-    pos, quat, kind = read_poses(trace, sink.t0, devices, n)
+    changes = []
+    pos, quat, kind = read_poses(trace, sink.t0, devices, n, changes=changes)
     metadata = []
     points, normals = [], []
     for i, d in enumerate(devices):
@@ -572,9 +594,11 @@ def build_cache(recording, replay_result, out, wait=None):
     info = {'recording': recording.name.removesuffix('.lhraw'), 'capture_start': sink.t0,
             'bin_s': BIN, 'devices': devices, 'device_order': device_order, 'metadata': metadata, 'stations': bases,
             'channels': channels, 'documented_floor_y_m': floor, 'inputs': inputs}
+    planes = light_planes.summarize(sink.planes, dict(zip(channels, bases)))
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open('xb') as f:
-        np.savez_compressed(f, info=json.dumps(info), pos=pos, quat=quat, kind=kind, received=received,
+        np.savez_compressed(f, info=json.dumps(info), light_planes=json.dumps(planes), states=json.dumps(changes),
+                            pos=pos, quat=quat, kind=kind, received=received,
                             missing=missing, unplaced=unplaced, motion=motion, points=pm, normals=nm,
                             seen=seen, beams=beams, base_pos=[s['pos'] for s in stations],
                             base_rot=[s['R'] for s in stations])

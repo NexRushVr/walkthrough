@@ -52,7 +52,7 @@ Check the motion and listen for voices before sharing. Remove `--preview` for th
 python -m walkthrough run session.zip --lhtool "path\to\apps\lhtool.exe" --out report
 ```
 
-Open `report\index.html`. Walkthrough also writes JSON for body roles, wireless loss, and base-station coverage.
+Open `report\index.html`. Walkthrough also writes JSON for body roles (`body_roles.json`), wireless loss (`loss_map.json`), base-station coverage (`occlusion_map.json`), laser planes (`light_planes.json`) and tracking diagnostics (`driver_log.json`).
 
 You can open a session three ways:
 
@@ -64,6 +64,14 @@ The desktop file picker starts in `Documents\openhouse reports` when that folder
 
 By default, the command creates the report folder in the folder you run it from. Use `--out` to put it elsewhere. Replay needs about 2.2 GB of temporary disk space per recorded hour, plus space for input copies.
 
+## Diagnose a session
+
+Open `report\index.html` after a run. Each finding names its evidence and what you can conclude from it.
+
+- [Read the diagnostics](docs/diagnostics.md) to check laser timing, rejected light and tracking losses.
+- [Compare stock and openhouse](docs/ab-test.md) with the same pose measurements under both drivers.
+- [Analyze a session with a coding agent](docs/ai-analysis.md) to test explanations and plan a follow-up.
+
 ## What the pages show
 
 | Page | Question it helps with | Evidence |
@@ -71,7 +79,9 @@ By default, the command creates the report folder in the folder you run it from.
 | Body roles | Which tracker was on which body part? | Measured motion and replayed positions. The role and its score are estimates. |
 | Wireless loss | Which device lost motion samples, when, and where in the room? | Gaps in each device's own clock, plus receiver link logs when available. The map covers only gaps of 0.2 seconds or less with a known position. Receiver direction and high-loss areas are estimates and do not identify a cause. |
 | Base-station coverage | Which station reached each device, and what might be in the way? | Recorded light hits. Shadows and blockers are modeled for Lighthouse 2.0 stations. |
-| 3D room | Where do paths, coverage, and loss line up? | All of the above in one view. Needs WebGL 2. |
+| Laser planes | Do both laser planes appear in the same half turn? | Recorded Lighthouse 2.0 hits grouped by sensor and sweep. |
+| Driver log and tracking losses | Which base had rejected light, and how long was tracking lost? | Replay states and events, plus the current and previous logs when supplied in a zip. |
+| 3D room | Where do paths, coverage, and loss line up? | Replayed paths, base-station coverage and wireless loss in one view. Needs WebGL 2. |
 
 openhouse reconstructs the device positions during replay. Short sessions and parts of the room you did not visit leave gaps.
 

@@ -10,7 +10,8 @@ import pytest
 from fixtures.make_synthetic import replay_inputs
 
 
-PAGES = ('body_roles.html', 'loss_map.html', 'occlusion_map.html', 'room3d.html')
+PAGES = ('body_roles.html', 'loss_map.html', 'occlusion_map.html', 'room3d.html',
+         'light_planes.html', 'driver_log.html')
 
 
 class Page(HTMLParser):
