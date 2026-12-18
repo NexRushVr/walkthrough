@@ -56,6 +56,7 @@ def test_app_smoke(tmp_path, capsys, analysis, monkeypatch):
         text_wrapped(text)
 
     monkeypatch.setattr(imgui, 'text_wrapped', record_wrapped)
+    assert 'Live overlay' in TABS
     _run_window(app, smoke=True)
     assert [line for line in capsys.readouterr().out.splitlines() if 'rendered 3 frames' in line] == [
         f'{name}: rendered 3 frames' for name in TABS

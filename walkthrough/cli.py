@@ -38,11 +38,17 @@ class RunResult:
 
 def argument_parser(argv, **kwargs):
     # argparse can echo unrecognized arguments before it returns a namespace.
-    if '--anonymize' not in (sys.argv[1:] if argv is None else argv):
+    tokens = sys.argv[1:] if argv is None else argv
+    live = kwargs.get('prog') == 'walkthrough' and next(
+        (token for token in tokens if not token.startswith('-')), None) == 'live'
+    if not live and '--anonymize' not in tokens:
         return argparse.ArgumentParser(**kwargs)
 
     class AnonymousParser(argparse.ArgumentParser):
         def error(self, message):
+            if live:
+                super().error('Use live [calibrate] with --layout corner|vertical, --rotate 0|90|180|270, '
+                              '--turn 0 to 359, --knees balanced|smooth|fast, --show-all-stations or --demo.')
             super().error('Invalid arguments. See --help for usage.')
 
     return AnonymousParser(**kwargs)
@@ -224,6 +230,8 @@ def main(argv=None):
     mcp.add_argument('--output-root', type=Path, help='writable reports folder (also readable)')
     mcp.add_argument('--lhtool', type=Path, help='trusted replay executable for offline recordings')
     mcp.add_argument('--show-identifiers', action='store_true', help='allow private identifiers in results')
+    from .live import server as live
+    live.add_command(commands)
     trim.add_command(commands)
     video.add_command(commands)
     ab.add_command(commands)
@@ -254,6 +262,8 @@ def main(argv=None):
         if args.command == 'ab':
             return args.action(args) or 0
         lower_priority()
+        if args.command == 'live':
+            return live.run(args)
         if args.command == 'mcp':
             try:
                 from .mcp_server import serve
@@ -285,6 +295,9 @@ def main(argv=None):
         print('walkthrough: Cancelled.', file=sys.stderr)
         return 130
     except Exception as error:
+        if args.command == 'live':
+            print('Walkthrough could not run the live overlay. Check the port and local settings.', file=sys.stderr)
+            return 1
         if not anonymous and not isinstance(error, (OSError, ValueError, RuntimeError)):
             raise
         print(f'walkthrough: {error_message(error, anonymous)}', file=sys.stderr)

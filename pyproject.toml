@@ -23,7 +23,7 @@ walkthrough = "walkthrough.cli:main"
 walkthrough-app = "walkthrough.app.main:main"
 
 [tool.setuptools]
-packages = ["walkthrough", "walkthrough.app", "walkthrough.prompts"]
+packages = ["walkthrough", "walkthrough.app", "walkthrough.live", "walkthrough.prompts"]
 
 [tool.setuptools.package-dir]
 "walkthrough.prompts" = "docs"
@@ -32,3 +32,4 @@ packages = ["walkthrough", "walkthrough.app", "walkthrough.prompts"]
 "walkthrough.prompts" = ["ai-prompts.md"]
 walkthrough = ["room3d.js", "room3d_template.html", "panel.html", "panel.js", "overlay.html", "overlay.js", "vendor/*.js", "vendor/*.txt"]
 "walkthrough.app" = ["walkthrough.ico"]
+"walkthrough.live" = ["index.html", "view.js"]

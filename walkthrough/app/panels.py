@@ -13,7 +13,7 @@ from walkthrough.light_planes import LH2_REQUIRED
 from walkthrough.loss_map import UNMEASURED
 from walkthrough.report import check_report, load_optional, load_report_set, pct
 
-from . import sessions, theme, view3d
+from . import live, sessions, theme, view3d
 
 
 @dataclass
@@ -363,6 +363,7 @@ def share(app):
 
 TABS = {
     'Overview': overview,
+    'Live overlay': live.draw,
     'Timeline': activity,
     'Body': body,
     'Body map': body_map,

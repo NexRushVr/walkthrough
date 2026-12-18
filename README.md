@@ -4,7 +4,7 @@
 
 ## I have an openhouse report zip
 
-Use Walkthrough on Windows 10 or 11 to see which device lost tracking, when it happened and what to try next. It runs locally without telemetry and is independent of [openhouse](https://github.com/YusufOzmen01/openhouse).
+Use Walkthrough on Windows 10 or 11 to see which device lost tracking, when it happened and what to try next. Report analysis runs locally without telemetry and is independent of [openhouse](https://github.com/YusufOzmen01/openhouse).
 
 If something just went wrong, choose **Save last 5 minutes** in the openhouse overlay now. Note the time, body part and movement. For a planned test, start **Record Session** beforehand. Find the finished report in `Documents\openhouse reports`.
 
@@ -84,6 +84,10 @@ For a fixed camera, add `--style overlay --guided` to [draw tracking over the fo
 Do not edit or re-record input files during an export. Walkthrough checks for changes at the end but cannot catch every edit.
 
 Check the motion and listen for voices before sharing. Remove `--preview` for the full vertical 4K video, H.264 copy and check JPG. Keep the raw recording private.
+
+## Live overlay for OBS (beta)
+
+Show your trackers and base stations over your stream or recording. In the [desktop app](#desktop-app-optional), choose **Live overlay**. Try **Start demo** without trackers, or start SteamVR with openhouse and choose **Start (live)**. [Add the Browser source to OBS step by step](docs/live-overlay.md).
 
 ## Real examples
 
@@ -210,6 +214,10 @@ Choose **Try the demo**, or open a recording or bug-report zip. The app needs Op
 | ![Body roles for the synthetic session](docs/images/body-roles.png) | ![Wireless loss for the synthetic session](docs/images/wireless-loss.png) |
 | **[Base-station coverage](docs/images/base-station-coverage.png)** | **[3D room](docs/images/room-3d.png)** |
 | ![Base-station coverage for the synthetic session](docs/images/base-station-coverage.png) | ![3D paths, optical shadows and radio loss in the synthetic room](docs/images/room-3d.png) |
+
+## Beta 4
+
+- Add a [live tracking panel to OBS](docs/live-overlay.md), turn it for sideways cameras and hide base stations you have not seen this session.
 
 ## Beta 3 (0.2.0b3)
 

@@ -14,6 +14,8 @@ from walkthrough import safe_tree
 from walkthrough.safe_tree import TemporaryFolder
 from walkthrough.report import OldReport, check_report, lower_priority
 
+from .live import Overlay
+
 
 def main(argv=None):
     parser = cli.argument_parser(argv, prog='walkthrough-app', description=__doc__)
@@ -170,6 +172,7 @@ class App:
         self.checks = []
         self.clip_roll = (15., 10.)
         self.sessions = None
+        self.overlay = Overlay()
 
     @property
     def busy(self):
@@ -423,6 +426,7 @@ class App:
             self.status, self.error = cli.error_message(error, self.anonymize), True
 
     def poll(self):
+        self.overlay.poll()
         if self.dialog is not None and self.dialog.ready(0):
             path = self.dialog.result()
             action = self.dialog_action
@@ -506,7 +510,7 @@ class App:
         imgui.pop_style_color()
         theme.heading(self.tab, title_font)
         imgui.spacing()
-        if self.result is not None and self.result.synthetic:
+        if self.tab != 'Live overlay' and self.result is not None and self.result.synthetic:
             from walkthrough.demo import LABEL
 
             imgui.text_colored(theme.ACCENT, LABEL)
@@ -630,6 +634,7 @@ def _run_window(app, screenshots=None, *, smoke=False, capture_scale=1, capture_
                 if not glfw.get_window_attrib(window, glfw.ICONIFIED):
                     frame()
     finally:
+        app.overlay.stop()
         if app.worker is not None:
             app.cancel.set()
             app.worker.join()
