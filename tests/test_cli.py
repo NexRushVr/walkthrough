@@ -1,6 +1,7 @@
 from html import escape
 from html.parser import HTMLParser
 import json
+import os
 from pathlib import Path
 import re
 import zipfile
@@ -114,6 +115,34 @@ def test_run_with_saved_room_fallback(run_cli, tmp_path, monkeypatch):
     assert not recording.with_name('roommap.json').exists()
 
 
+@pytest.mark.parametrize(('room_source', 'delta', 'warn'), [
+    ('saved', 2, True), ('saved', 0, False), ('saved', -2, False),
+    ('adjacent', 2, False), ('zip', 2, False),
+])
+def test_run_warns_once_only_for_newer_saved_room(run_cli, tmp_path, monkeypatch, capsys, room_source, delta, warn):
+    run, recording, _ = run_cli
+    room = recording.with_name('roommap.json')
+    if room_source == 'saved':
+        room = use_saved_room(recording, tmp_path, monkeypatch)
+    timestamp = 1_700_000_000
+    os.utime(recording, (timestamp, timestamp))
+    os.utime(room, (timestamp, timestamp + delta))
+    source = recording
+    if room_source == 'zip':
+        source = tmp_path / 'report.zip'
+        with zipfile.ZipFile(source, 'x') as bundle:
+            bundle.write(recording, 'recording/' + recording.name)
+            bundle.write(room, 'config/roommap.json')
+    out = tmp_path / 'report'
+    assert run(out, source=source) == 0 and (out / 'index.html').is_file()
+    warning = ('Your saved room file is newer than this recording. '
+               'If you moved a base station since then, its position in this report may be wrong.')
+    lines = capsys.readouterr().err.splitlines()
+    assert 'Replaying recording' in lines
+    assert lines.count(warning) == int(warn)
+    assert warning in (Path(__file__).resolve().parents[1] / 'README.md').read_text(encoding='ascii')
+
+
 def test_run_result_carries_room_note(run_cli, tmp_path, monkeypatch):
     from walkthrough import cli, replay
 
@@ -135,6 +164,25 @@ def test_deterministic(run_cli, tmp_path):
     }
 
 
+@pytest.mark.parametrize('keep', [False, True])
+def test_run_failure_only_points_to_kept_logs(run_cli, tmp_path, capsys, keep):
+    run, recording, scratch = run_cli
+    recording.with_name('fake_lhtool.py').write_text("import sys\nsys.exit('cannot read capture my take.lhraw')")
+    flags = ['--keep-scratch'] if keep else []
+    assert run(tmp_path / 'report', *flags) == 1
+    expected = ('walkthrough: lhtool could not open the recording. This lhtool may be older than the recording. '
+                'Update openhouse, or pass --lhtool with a newer lhtool.exe.')
+    if keep:
+        log, = scratch.glob('walkthrough-*/replay-*/stderr.txt')
+        assert log.read_text().strip() == 'cannot read capture my take.lhraw'
+        expected += f' Its log is in {log} and stdout.jsonl if you used --keep-scratch.'
+    else:
+        assert not list(scratch.iterdir())
+    errors = capsys.readouterr().err
+    assert 'my take.lhraw' not in errors
+    assert errors.split('Replaying recording\n', 1)[1] == expected + '\n'
+
+
 def test_zip_run_keeps_scratch(run_cli, tmp_path):
     run, recording, scratch = run_cli
     archive = tmp_path / 'bug-report.zip'
@@ -154,7 +202,7 @@ def test_room_guard_leaves_no_pages(run_cli, tmp_path, monkeypatch, capsys):
     from walkthrough import replay
 
     snapshots = iter(({}, {'roommap.json': 'changed'}))
-    monkeypatch.setattr(replay, '_room_snapshot', lambda _: next(snapshots))
+    monkeypatch.setattr(replay, '_room_snapshot', lambda _, **kwargs: next(snapshots))
     out = tmp_path / 'report'
     assert run(out) == 1
     assert 'changed during the replay: stop and check' in capsys.readouterr().err
@@ -277,7 +325,9 @@ def test_anonymous_errors_hide_external_diagnostics(run_cli, tmp_path, capsys):
         assert 'walkthrough:' in console.err
         assert secret not in console.out + console.err and str(tmp_path) not in console.out + console.err
     assert run(out, '--lhtool', str(tool)) == 1
-    assert secret in capsys.readouterr().err
+    console = capsys.readouterr()
+    assert secret not in console.out + console.err
+    assert 'walkthrough: lhtool stopped with an error (exit 1).' in console.err
 
 
 def test_anonymous_argument_errors_hide_unexpected_paths(run_cli, tmp_path, capsys):

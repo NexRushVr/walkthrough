@@ -1,3 +1,5 @@
+import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -141,7 +143,47 @@ def test_intake_zip_extracts_only_known_members(replay, tmp_path):
     assert not list(tmp_path.rglob('outside.txt'))
 
 
-def test_find_lhtool_reports_searched_paths(replay, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize('failure', ['create', 'write', 'read'])
+def test_intake_zip_distinguishes_scratch_errors(replay, tmp_path, monkeypatch, failure):
+    report = tmp_path / 'private.zip'
+    with zipfile.ZipFile(report, 'w') as archive:
+        archive.writestr('recording/session.lhraw', capture())
+        archive.writestr('config/roommap.json', '{}')
+
+    def full(*args, **kwargs):
+        raise OSError(errno.ENOSPC, 'No space left', str(tmp_path))
+
+    if failure == 'create':
+        monkeypatch.setattr(replay, '_new_scratch', full)
+    elif failure == 'write':
+        original = Path.open
+
+        def open_file(path, mode='r', *args, **kwargs):
+            stream = original(path, mode, *args, **kwargs)
+            if mode == 'xb':
+                stream.write = full
+            return stream
+
+        monkeypatch.setattr(Path, 'open', open_file)
+    else:
+        def fail_read(*args):
+            raise OSError(errno.EIO, 'Read error', str(report))
+
+        monkeypatch.setattr(zipfile.ZipExtFile, 'read', fail_read)
+    with pytest.raises(ValueError) as error:
+        replay.intake(report, scratch=tmp_path)
+    if failure == 'read':
+        assert str(error.value) == 'Could not read the bug-report zip. Export it again and retry.'
+    else:
+        assert str(error.value) == 'Could not write the extracted files to the scratch folder (is the disk full?).'
+
+
+MISSING_LHTOOL = ('lhtool.exe was not found. The openhouse installer may not include it. '
+                  r'Extract a matching or newer Windows release ZIP and select apps\lhtool.exe '
+                  'with --lhtool or Browse. https://github.com/YusufOzmen01/openhouse/releases')
+
+
+def test_find_lhtool_hides_searched_paths(replay, tmp_path, monkeypatch, capsys):
     local = tmp_path / 'real-local'
     monkeypatch.setenv('PATH', str(tmp_path / 'path-bin'))
     monkeypatch.setenv('ProgramFiles', str(tmp_path / 'programs'))
@@ -155,11 +197,8 @@ def test_find_lhtool_reports_searched_paths(replay, tmp_path, monkeypatch, capsy
     installed = local / 'openhouse' / 'package' / 'apps' / 'lhtool.exe'
     on_path = tmp_path / 'path-bin' / 'lhtool.exe'
     downloads = tmp_path / 'Downloads'
-    for item in (installed, on_path.parent, downloads / 'openhouse*' / 'apps' / 'lhtool.exe',
-                 downloads / 'openhouse*' / '*' / 'apps' / 'lhtool.exe'):
-        assert str(item) in str(failure.value)
-    assert ("openhouse's installer does not keep lhtool.exe; it is in the release zip (apps\\lhtool.exe). "
-            "Unzip it and pass --lhtool PATH.") in str(failure.value)
+    assert str(failure.value) == MISSING_LHTOOL
+    assert str(tmp_path) not in capsys.readouterr().err
     for stamp, name in ((1000, 'openhouse-older'), (2000, 'openhouse-newer'), (3000, 'unrelated')):
         release = downloads / name
         candidate = release / 'apps' / 'lhtool.exe'
@@ -232,7 +271,7 @@ def test_find_lhtool_requires_explicit_file(replay, tmp_path, monkeypatch):
     explicit = tmp_path / 'missing.exe'
     with pytest.raises(FileNotFoundError) as failure:
         replay.find_lhtool(explicit)
-    assert str(explicit) in str(failure.value)
+    assert str(failure.value) == MISSING_LHTOOL
     explicit.touch()
     assert replay.find_lhtool(explicit) == explicit
 
@@ -292,6 +331,98 @@ def test_guard_aborts_on_room_change(replay, session, tmp_path):
     assert not list(scratch.rglob('*.html'))
 
 
+@pytest.mark.parametrize('linked', [False, True])
+def test_video_saved_room_still_guards_live_changes(replay, session, tmp_path, linked):
+    from walkthrough import video
+
+    inputs, real_room = session
+    source = tmp_path / 'standalone.lhraw'
+    source.write_bytes(inputs.recording.read_bytes())
+    if linked:
+        source.with_name('roommap.json').hardlink_to(real_room)
+    with video.scratch_folder(tmp_path / 'out', False) as scratch:
+        saved = replay.intake(source, scratch=scratch)
+        assert saved.room.samefile(real_room) and bool(saved.room_note) != linked
+        with pytest.raises(replay.RoomChanged, match='changed during the replay'):
+            replay.run(saved, scratch, lhtool=fake_lhtool(tmp_path, real_room), video_window=(1., 20.))
+
+
+@pytest.mark.parametrize('mode', ['run', 'split', 'overlay'])
+@pytest.mark.parametrize(('before', 'at_copy', 'warn'), [(10, 30, True), (30, 10, False)])
+def test_saved_room_time_is_sampled_after_copy(replay, session, tmp_path, monkeypatch, capsys,
+                                              mode, before, at_copy, warn):
+    inputs, saved = session
+    recording = tmp_path / 'standalone.lhraw'
+    recording.write_bytes(inputs.recording.read_bytes())
+    os.utime(recording, (20, 20))
+    os.utime(saved, (before, before))
+    selected = replay.intake(recording)
+    assert selected.room == saved and selected.room_note
+    window = None if mode == 'run' else (1., 20.)
+    digest = hashlib.sha256() if mode == 'overlay' else None
+    owner, method = (replay, '_copy') if mode == 'overlay' else (replay.shutil, 'copyfile')
+    copy = getattr(owner, method)
+
+    def update_on_room_copy(source, target, *args):
+        if mode == 'overlay' or source == saved:
+            os.utime(saved, (at_copy, at_copy))
+        return copy(source, target, *args)
+
+    monkeypatch.setattr(owner, method, update_on_room_copy)
+    replay.run(selected, tmp_path / 'scratch', lhtool=fake_lhtool(tmp_path), video_window=window,
+               room_digest=digest)
+    assert saved.stat().st_mtime == at_copy
+    output = capsys.readouterr()
+    assert output.err.splitlines() == ([replay.NEWER_ROOM_WARNING] if warn else [])
+    assert (replay.SAVED_ROOM_NOTE in output.out) == (not warn and mode != 'run')
+
+
+@pytest.mark.parametrize('window', [None, (1., 20.)])
+def test_saved_room_removed_after_copy(replay, session, tmp_path, monkeypatch, capsys, window):
+    inputs, saved = session
+    recording = tmp_path / 'standalone.lhraw'
+    recording.write_bytes(inputs.recording.read_bytes())
+    os.utime(recording, (20, 20))
+    copy = replay.shutil.copyfile
+
+    def remove_after_copy(source, target):
+        copy(source, target)
+        if source == saved:
+            saved.unlink()
+
+    monkeypatch.setattr(replay.shutil, 'copyfile', remove_after_copy)
+    result = replay.run(replay.intake(recording), tmp_path / 'scratch', lhtool=fake_lhtool(tmp_path),
+                        video_window=window)
+    assert not saved.exists() and result.stdout.read_text() == 'synthetic replay\n'
+    output = capsys.readouterr()
+    assert output.err == output.out == ''
+
+
+def test_room_guard_starts_after_copy(replay, session, tmp_path, monkeypatch):
+    inputs, real_room = session
+    source = tmp_path / 'standalone.lhraw'
+    source.write_bytes(inputs.recording.read_bytes())
+    try:
+        source.with_name('roommap.json').symlink_to(real_room)
+    except OSError as error:
+        if getattr(error, 'winerror', None) in (5, 1314):
+            pytest.skip(f'File symlinks are unavailable: {error.strerror}')
+        raise
+    saved = replay.intake(source)
+    assert saved.room_note is None and replay.is_saved_room(saved.room)
+    prepare = replay._offline_env
+
+    def edit_before_launch(directory):
+        assert (directory / 'roommap.json').read_bytes() == b'{}'
+        real_room.write_bytes(b'changed before replay')
+        return prepare(directory)
+
+    monkeypatch.setattr(replay, '_offline_env', edit_before_launch)
+    result = replay.run(saved, tmp_path / 'scratch', lhtool=fake_lhtool(tmp_path), video_window=(1., 20.))
+    assert json.loads(result.roommap.read_bytes()) == {'updated': True}
+    assert real_room.read_bytes() == b'changed before replay'
+
+
 def test_replay_outputs_and_capabilities(replay, session, tmp_path, monkeypatch):
     inputs, real_room = session
     monkeypatch.setenv('LH_HITLOG', 'ignored')
@@ -317,13 +448,86 @@ def test_unicode_replay_paths(replay, tmp_path, monkeypatch):
     assert source.read_bytes() == capture()
 
 
-def test_failure_reports_short_diagnostic(replay, session, tmp_path):
+CAPTURE_MESSAGE = ('lhtool could not open the recording. This lhtool may be older than the recording. '
+                   'Update openhouse, or pass --lhtool with a newer lhtool.exe.')
+OTHER_MESSAGE = ('lhtool stopped with an error (exit {}). '
+                 'Check the recording, room map and openhouse version.')
+
+
+def test_failure_reports_fixed_diagnostic(replay, session, tmp_path):
     tool = tmp_path / 'failure.py'
     tool.write_text("import sys\nprint('starting', file=sys.stderr)\nsys.exit('Cannot read room')\n")
-    with pytest.raises(RuntimeError) as failure:
+    with pytest.raises(replay.LHToolError) as failure:
         replay.run(session[0], tmp_path, lhtool=tool)
-    assert str(failure.value) == 'lhtool exited with 1: Cannot read room'
+    assert str(failure.value) == OTHER_MESSAGE.format(1)
 
+
+@pytest.mark.parametrize('channel', ['stderr', 'event'])
+@pytest.mark.parametrize('keep', [False, True])
+@pytest.mark.parametrize(('line', 'code', 'trace', 'expected'), [
+    ('cannot OPEN file for CAPTURE', 7, b'partial', CAPTURE_MESSAGE),
+    ('Cannot read the capture', 0, None, CAPTURE_MESSAGE),
+    ('cannot read room', 0, b'', OTHER_MESSAGE.format(0)),
+    ('failed to read capture', 2, None, OTHER_MESSAGE.format(2)),
+])
+def test_replay_failure_never_echoes_tool_text(replay, session, tmp_path, monkeypatch,
+                                               channel, keep, line, code, trace, expected):
+    private = r'D:\Captures\Smith, Alice\take.lhraw tracker_LHR-12345678 my take.lhraw'
+    earlier = 'starting' if expected == CAPTURE_MESSAGE else 'cannot open capture'
+    diagnostic = 'progress ' + 'x' * 300 + '\r' + line + ' ' + private + '\r \n'
+
+    def fake(command, directory, env, stdout, stderr, cancel, progress=None):
+        stderr.write_bytes((diagnostic if channel == 'stderr' else ' \r\n').encode())
+        event = diagnostic if channel == 'event' else 'cannot read room'
+        stdout.write_bytes(json.dumps(dict(level='ERR', event=earlier)).encode() + b'\rprogress\r'
+                           + json.dumps(dict(level='ERR', event=event)).encode()
+                           + b'\n{"level":"INFO","event":"done"}\nnull\n{')
+        if trace is not None:
+            (directory / 'trace.jsonl').write_bytes(trace)
+        return code
+
+    monkeypatch.setattr(replay, '_run_session', fake)
+    with pytest.raises(replay.LHToolError) as error:
+        replay.run(session[0], tmp_path, lhtool=fake_lhtool(tmp_path), keep_scratch=keep)
+    assert ('Cannot open capture' in error.value.recovery) == (expected == CAPTURE_MESSAGE)
+    assert replay.TOOL_HELP in error.value.recovery
+    assert str(tmp_path) not in error.value.recovery and private not in error.value.recovery
+    if keep:
+        log, = tmp_path.glob('replay-*/stderr.txt')
+        expected += f' Its log is in {log} and stdout.jsonl if you used --keep-scratch.'
+    assert str(error.value) == expected
+
+
+@pytest.mark.parametrize(('stderr', 'event'), [
+    ('cannot open capture\rlast stderr\n', None),
+    ('cannot open\rcapture', None),
+    ('', 'cannot read capture\rroom error'),
+    ('', None),
+])
+def test_replay_uses_only_last_nonblank_line_or_last_error(replay, tmp_path, stderr, event):
+    err, log = tmp_path / 'stderr.txt', tmp_path / 'stdout.jsonl'
+    err.write_bytes(stderr.encode())
+    log.write_bytes(b'not JSON\n\xff\n{"level":"WARN","event":"cannot read capture"}\n')
+    if event is not None:
+        with log.open('ab') as stream:
+            stream.write(json.dumps(dict(level='ERR', event=event)).encode())
+    assert replay._failure_message(err, log, 3, False) == OTHER_MESSAGE.format(3)
+
+
+
+@pytest.mark.parametrize(('event', 'expected'), [
+    ('cannot open capture', CAPTURE_MESSAGE),
+    ('cannot open room map, capture replay aborted', OTHER_MESSAGE.format(3)),
+    (r'cannot open D:\Captures\take.lhraw', OTHER_MESSAGE.format(3)),
+    (r'cannot open capture\roommap.json', OTHER_MESSAGE.format(3)),
+    (r'cannot open D:\Replay\cannot read capture\roommap.json', OTHER_MESSAGE.format(3)),
+    ('Cannot read the capture.', CAPTURE_MESSAGE),
+])
+def test_replay_reads_stdout_error_when_stderr_has_routine_line(replay, tmp_path, event, expected):
+    err, log = tmp_path / 'stderr.txt', tmp_path / 'stdout.jsonl'
+    err.write_bytes(b'starting replay\n')
+    log.write_bytes(json.dumps(dict(level='ERR', event=event)).encode() + b'\n')
+    assert replay._failure_message(err, log, 3, False) == expected
 
 def test_steamvr_blocks_replay(replay, session, tmp_path, monkeypatch):
     inputs, _ = session

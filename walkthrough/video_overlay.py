@@ -2,14 +2,13 @@
 
 import json
 import subprocess
-import tempfile
 
 import cv2
 import numpy as np
 
 from . import overlay_fit, replay, video_encode
 from .overlay_fit import WIDTH, HEIGHT
-from .video_sync import FPS, media_input
+from .video_sync import FPS, ffmpeg_pipe, media_error, media_input, short_video
 
 
 def fit_targets(out, tag):
@@ -78,7 +77,11 @@ def preview_command(args, ffmpeg, start, count, frame=None):
 
 def upright_frame(args, ffmpeg, start, f):
     result = subprocess.run(preview_command(args, ffmpeg, start, 1, f), capture_output=True)
-    if result.returncode or len(result.stdout) != WIDTH * HEIGHT * 3:
+    if result.returncode:
+        raise RuntimeError(media_error('FFmpeg', result.returncode, result.stderr, args.out, 'alignment'))
+    if len(result.stdout) < WIDTH * HEIGHT * 3:
+        raise RuntimeError(short_video(0, 1, result.stderr, args.out, 'alignment'))
+    if len(result.stdout) > WIDTH * HEIGHT * 3:
         raise ValueError(f'Could not decode upright frame {f}. Check the video and rotation.')
     return np.frombuffer(result.stdout, np.uint8).reshape(HEIGHT, WIDTH, 3).copy()
 
@@ -113,22 +116,12 @@ def alignment(args, ffmpeg, start, rows, tracks, xy):
 
 
 def encode(command, scratch, layers):
-    # Keep the child's diagnostic stream off the frame pipe. A full stderr
-    # pipe could otherwise deadlock a long encode.
-    with tempfile.TemporaryFile(dir=scratch) as errors:
-        with subprocess.Popen(command, stdin=subprocess.PIPE, stderr=errors, cwd=scratch) as proc:
-            try:
-                with proc.stdin:
-                    for i, image in enumerate(layers, 1):
-                        proc.stdin.write(memoryview(image).cast('B'))
-                        if i % 120 == 0:
-                            print(f'Overlay: {i} frames', flush=True)
-            except BrokenPipeError:
-                pass
-            if proc.wait():
-                errors.seek(0)
-                detail = errors.read(400).decode('utf8', 'replace').strip()
-                raise RuntimeError('FFmpeg could not encode the overlay. ' + detail)
+    with ffmpeg_pipe(command, scratch.parent, 'master', stdin=subprocess.PIPE, cwd=scratch) as proc:
+        with proc.stdin:
+            for i, image in enumerate(layers, 1):
+                proc.stdin.write(memoryview(image).cast('B'))
+                if i % 120 == 0:
+                    print(f'Overlay: {i} frames', flush=True)
 
 
 def run(args, ffmpeg, scratch, start, end, audio, targets, payload, origin, context, rows, recording, events,

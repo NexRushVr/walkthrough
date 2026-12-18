@@ -1,6 +1,7 @@
 """Offline tests for the video beta. The Edge smoke test uses the video extra."""
 
 import argparse
+import hashlib
 from io import BytesIO
 import json
 import os
@@ -58,7 +59,7 @@ def test_cli_no_private_options():
 def test_beta_release_and_guided_video_instructions():
     root = Path(__file__).resolve().parents[1]
     project = (root/'pyproject.toml').read_text(encoding='ascii')
-    assert 'version = "0.2.0b2"' in project.split('[project]')[1].split('[project.optional-dependencies]')[0]
+    assert 'version = "0.2.0b3"' in project.split('[project]')[1].split('[project.optional-dependencies]')[0]
     readme = (root/'README.md').read_text(encoding='ascii').split('## Make a tracking video (beta)')[1]
     docs = (root/'docs/video.md').read_text(encoding='ascii')
     steps = docs.split('## Guided overlay (beta)')[1].split('\n## ')[0]
@@ -89,7 +90,7 @@ def test_repeat_export_gives_new_folder_example_before_replay(tmp_path, name, mo
         (tmp_path/file).write_bytes(b'original')
     monkeypatch.setattr(video.replay, '_check_steamvr', lambda: None)
     monkeypatch.setattr(video, 'tools', lambda _: (None, None))
-    monkeypatch.setattr(video, 'probe', lambda *a: (600, True))
+    monkeypatch.setattr(video, 'probe', lambda *a, **kw: (600, True))
     monkeypatch.setattr(video.replay, 'find_lhtool', lambda _: None)
     monkeypatch.setattr(video.replay, 'intake', lambda *a, **kw: pytest.fail('unexpected replay'))
     assert cli.main(['video', str(tmp_path/'take.mp4'), '--recording', str(tmp_path/'report.zip'),
@@ -276,7 +277,7 @@ def test_ffprobe_local_only(tmp_path, monkeypatch):
         return argparse.Namespace(returncode=0, stdout=b'{"streams":[{"codec_type":"video","duration":2}]}')
 
     monkeypatch.setattr(video.subprocess, 'run', run)
-    assert video.probe('ffprobe', tmp_path / 'take.mp4') == (120, False)
+    assert video.probe('ffprobe', tmp_path / 'take.mp4', out=tmp_path / 'out') == (120, False)
 
 
 @pytest.mark.parametrize('kind, suffix', [('video', '.m3u8'), ('video', '.wav'), ('video', '.avi'),
@@ -316,7 +317,8 @@ def test_mp4_and_renamed_playlist(tmp_path):
     subprocess.run([ffmpeg, '-nostdin', '-v', 'error', '-n', '-f', 'lavfi',
                     *video_sync.media_input('color=s=16x16:r=1'), '-frames:v', '2', '-c:v', 'mpeg4', movie],
                    check=True)
-    assert video.probe(ffprobe, movie) == (120, False)
+    out = tmp_path / 'out'
+    assert video.probe(ffprobe, movie, out=out) == (120, False)
     playlist = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2,\ntake.mp4\n#EXT-X-ENDLIST\n'
     # Some FFmpeg versions also reject HLS by extension. Concat would open take.mp4
     # regardless of the extension if the demuxer allowlist were missing.
@@ -324,11 +326,216 @@ def test_mp4_and_renamed_playlist(tmp_path):
                                 ('concat.mp4', 'video', 'ffconcat version 1.0\nfile take.mp4\n')]:
         path = tmp_path / name
         path.write_text(content, encoding='ascii')
-        with pytest.raises(ValueError, match='Playlists'):
-            video.probe(ffprobe, path, kind)
+        with pytest.raises(ValueError, match='Playlists') as failure:
+            video.probe(ffprobe, path, kind, out=out)
+        assert str(tmp_path) not in str(failure.value)
+        assert 'FFprobe failed (exit ' in str(failure.value)
         result = subprocess.run([ffmpeg, '-nostdin', '-v', 'error', *video_sync.media_input(path), '-f', 'null', '-'],
                                 capture_output=True)
         assert result.returncode != 0
+    assert len(list(out.glob('*.ffmpeg-log.txt'))) == 3
+
+
+@pytest.mark.parametrize('failure', ['zip', 'probe', 'file', 'tool'])
+def test_video_cli_errors_keep_input_directory_private(tmp_path, monkeypatch, capsys, failure):
+    import sys
+    from walkthrough import cli, replay, video
+
+    folder, out = tmp_path / 'private input', tmp_path / 'export'
+    folder.mkdir()
+    movie, report = folder / 'take.mp4', folder / 'damaged.zip'
+    movie.touch()
+    report.write_bytes(b'not a zip')
+    tool = folder / 'lhtool.exe'
+    if failure != 'tool':
+        tool.touch()
+    raw = str(movie).encode() + b'\r\nbad header\xff\n'
+
+    def probe(*args, **kwargs):
+        if failure == 'file':
+            raise PermissionError(13, 'Access denied', str(movie))
+        return argparse.Namespace(returncode=5 if failure == 'probe' else 0, stderr=raw,
+                                  stdout=b'{"streams":[{"codec_type":"video","duration":10}]}')
+
+    for package in ('cv2', 'playwright', 'playwright.sync_api'):
+        monkeypatch.setitem(sys.modules, package, argparse.Namespace())
+    monkeypatch.setattr(replay, '_vrserver_running', lambda: False)
+    monkeypatch.setattr(video, 'tools', lambda _: (None, None))
+    monkeypatch.setattr(video.subprocess, 'run', probe)
+    assert cli.main(['video', str(movie), '--recording', str(report), '--lhtool', str(tool),
+                     '--out', str(out), '--video-start', '2026-01-01 00:00:00']) == 1
+    output = capsys.readouterr()
+    assert str(tmp_path) not in output.out + output.err
+    if failure == 'probe':
+        assert output.err == ('walkthrough: FFprobe failed (exit 5). See video.ffmpeg-log.txt. '
+                              'Playlists are not supported.\n')
+        assert (out / 'video.ffmpeg-log.txt').read_bytes() == raw
+    elif failure == 'zip':
+        assert output.err == 'walkthrough: Could not read the bug-report zip. Export it again and retry.\n'
+        assert not list(out.iterdir())
+    elif failure == 'tool':
+        assert output.err == f'walkthrough: {replay.MISSING_LHTOOL}\n'
+    else:
+        assert 'Could not access a file' in output.err
+
+
+@pytest.mark.parametrize(('stage', 'name'), [
+    ('split', 'master'), ('overlay', 'master'), ('alignment', 'alignment'),
+    ('motion', 'motion'), ('panel', 'panel'),
+])
+def test_ffmpeg_failures_keep_raw_stderr_only_in_output(tmp_path, monkeypatch, capsys, stage, name):
+    from contextlib import contextmanager
+    from walkthrough import video, video_encode, video_render, video_sync
+
+    if stage in ('overlay', 'alignment', 'motion'):
+        pytest.importorskip('cv2')
+        from walkthrough import video_overlay
+    out = tmp_path / 'output'
+    out.mkdir()
+    existing = out / f'{name}.ffmpeg-log.txt'
+    existing.write_bytes(b'first error')
+    args = args_for('--out', str(out))
+    args.video = tmp_path / 'private' / 'obs.mp4'
+    args.audio = tmp_path / 'private' / 'my mix.wav'
+    raw = f'{args.video}\r\n{args.audio}'.encode() + b'\xff' * 500
+
+    @contextmanager
+    def pipe(command, *, stderr, **kwargs):
+        stderr.write(raw)
+        yield argparse.Namespace(stdin=BytesIO(), stdout=BytesIO(), wait=lambda: 9)
+
+    monkeypatch.setattr(subprocess, 'Popen', pipe)
+    monkeypatch.setattr(subprocess, 'run', lambda *a, **kw: argparse.Namespace(returncode=9, stderr=raw))
+
+    def panel_error(*args, **kwargs):
+        raise BrokenPipeError('The panel could not send frames.')
+
+    monkeypatch.setattr(video_render, 'draw', panel_error)
+    with video.scratch_folder(out, False) as scratch, pytest.raises(RuntimeError) as failure:
+        if stage == 'split':
+            video_encode.encode(['ffmpeg', args.video, args.audio, 'master.mp4'], scratch)
+        elif stage == 'overlay':
+            video_overlay.encode(['ffmpeg', args.video, args.audio, 'master.mp4'], scratch, [])
+        elif stage == 'alignment':
+            video_overlay.upright_frame(args, 'ffmpeg', 0, 1)
+        elif stage == 'motion':
+            video_sync.motion('ffmpeg', args, 0, 60)
+        else:
+            video_render.render('ffmpeg', False, scratch, {}, 0, 60)
+    log = out / f'{name}-2.ffmpeg-log.txt'
+    assert str(failure.value) == f'FFmpeg failed (exit 9). See {log.name}.'
+    assert log.read_bytes() == raw
+    assert existing.read_bytes() == b'first error'
+    assert set(out.iterdir()) == {log, existing}
+    output = capsys.readouterr()
+    assert str(tmp_path) not in output.out + output.err
+
+
+def test_panel_render_failure_precedes_ffmpeg_error(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from walkthrough import video, video_render
+
+    raw = b'Invalid buffer size for frame'
+
+    @contextmanager
+    def pipe(command, *, stderr, **kwargs):
+        stderr.write(raw)
+        yield argparse.Namespace(stdin=BytesIO(), wait=lambda: 69)
+
+    def disconnect(payload, stream, *args, **kwargs):
+        stream.write(b'partial frame')
+        raise RuntimeError(f'Edge disconnected: {tmp_path}')
+
+    monkeypatch.setattr(subprocess, 'Popen', pipe)
+    monkeypatch.setattr(video_render, 'draw', disconnect)
+    with video.scratch_folder(tmp_path, False) as scratch, pytest.raises(RuntimeError) as failure:
+        video_render.render('ffmpeg', False, scratch, {}, 0, 60)
+    assert str(failure.value) == ('The panel renderer (Edge) stopped while rendering. '
+                                  'FFmpeg failed (exit 69). See panel.ffmpeg-log.txt.')
+    assert (tmp_path / 'panel.ffmpeg-log.txt').read_bytes() == raw
+
+
+@pytest.mark.parametrize(('stage', 'size', 'got', 'requested'), [
+    ('motion', 480 * 270, 1, 2),
+    ('motion', 480 * 270 + 5, 1, 100),
+    ('alignment', 5, 0, 1),
+    ('check', 0, 0, 1),
+])
+def test_ffmpeg_exit_zero_short_saves_stderr(tmp_path, monkeypatch, stage, size, got, requested):
+    import sys
+    from walkthrough import video, video_encode, video_sync
+
+    if stage != 'check':
+        pytest.importorskip('cv2')
+        from walkthrough import video_overlay
+    args = args_for('--out', str(tmp_path))
+    raw = str(tmp_path / 'private.mp4').encode() + b': File ended prematurely\xff'
+    popen = subprocess.Popen
+
+    def short_decode(command, **options):
+        assert command[command.index('-frames:v') + 1] == str(requested)
+        script = f'import sys\nsys.stderr.buffer.write({raw!r})\nsys.stdout.buffer.write(bytes({size}))'
+        return popen([sys.executable, '-B', '-c', script], **options)
+
+    monkeypatch.setattr(subprocess, 'Popen', short_decode)
+    with video.scratch_folder(tmp_path, False) as scratch, pytest.raises(RuntimeError) as failure:
+        if stage == 'motion':
+            video_sync.motion('ffmpeg', args, 0, requested)
+        elif stage == 'alignment':
+            video_overlay.upright_frame(args, 'ffmpeg', 0, 1)
+        else:
+            video_encode.finish('ffmpeg', False, scratch, 60, {'check.jpg': tmp_path / 'preview-check.jpg'})
+    log = tmp_path / f'{stage}.ffmpeg-log.txt'
+    assert str(failure.value) == (f'FFmpeg stopped early (got {got} of {requested} frames); '
+                                  f'the video file may be incomplete. Details: {log.name}.')
+    assert log.read_bytes() == raw
+
+
+@pytest.mark.parametrize(('got', 'diagnostic', 'stopped'), [
+    (181, b'', False),
+    (180, b'', False),
+    (181, b'Warning: using default frame rate\n', False),
+    (179, b'', True),
+    (150, b'', True),
+    (181, b'File ended prematurely', True),
+    (180, b'frame 180\n[error] Invalid data found\xff', True),
+    (182, b'File ended prematurely', False),
+])
+def test_motion_exit_zero_duration_rounding(tmp_path, monkeypatch, got, diagnostic, stopped):
+    from contextlib import contextmanager
+    from walkthrough import video_sync
+
+    cv2 = pytest.importorskip('cv2')
+    monkeypatch.setattr(cv2, 'calcOpticalFlowFarneback', lambda *args: np.zeros((1, 1, 2)))
+
+    @contextmanager
+    def decode(command, *, stderr, **kwargs):
+        assert command[command.index('-frames:v') + 1] == '182'
+        stderr.write(diagnostic)
+        yield argparse.Namespace(stdout=BytesIO(bytes(got * 480 * 270)), wait=lambda: 0)
+
+    monkeypatch.setattr(subprocess, 'Popen', decode)
+    args = args_for('--out', str(tmp_path))
+    if stopped:
+        with pytest.raises(RuntimeError) as failure:
+            video_sync.motion('ffmpeg', args, 0, 182)
+        log = tmp_path / 'motion.ffmpeg-log.txt'
+        assert str(failure.value) == (f'FFmpeg stopped early (got {got} of 182 frames); '
+                                      f'the video file may be incomplete. Details: {log.name}.')
+        assert log.read_bytes() == diagnostic
+    else:
+        assert len(video_sync.motion('ffmpeg', args, 0, 182)) == got
+        assert not list(tmp_path.glob('*.ffmpeg-log.txt'))
+
+
+def test_unwritable_log_still_hides_paths_and_reports_exit(tmp_path):
+    from walkthrough import video_sync
+
+    blocked = tmp_path / 'file'
+    blocked.write_bytes(b'existing')
+    message = video_sync.media_error('FFmpeg', 3, str(tmp_path).encode(), blocked, 'master')
+    assert message == 'FFmpeg failed (exit 3). Could not save the log in the output folder.'
+    assert blocked.read_bytes() == b'existing'
 
 
 @pytest.mark.parametrize('keep', [False, True])
@@ -427,6 +634,312 @@ def test_recent_capture_report_metadata(tmp_path):
     assert str(start) == '2026-01-01 23:59:40'
 
 
+@pytest.mark.parametrize('change', ['size', 'mtime', 'identity', 'missing'])
+def test_verify_input_metadata(tmp_path, change):
+    from walkthrough import video
+
+    movie = tmp_path / 'take.mp4'
+    movie.write_bytes(b'original')
+    before = movie.stat().st_mtime_ns
+    sources = video.Sources(video=movie)
+    if change == 'size':
+        movie.write_bytes(b'longer than before')
+        os.utime(movie, ns=(before, before))
+    elif change == 'mtime':
+        os.utime(movie, ns=(before, before + 2_000_000_000))
+    elif change == 'identity':
+        replacement = tmp_path / 'replacement.mp4'
+        replacement.write_bytes(b'replaced')
+        os.utime(replacement, ns=(before, before))
+        replacement.replace(movie)
+    else:
+        movie.unlink()
+    with pytest.raises(ValueError, match='An input file changed during the export'):
+        sources.verify()
+
+
+def test_approval_checks_never_reopen_inputs(tmp_path, monkeypatch):
+    from walkthrough import video
+
+    recording = tmp_path / 'take.lhraw'
+    recording.write_bytes(b'capture')
+    sources = video.Sources(recording=recording, capture=recording)
+    reads = []
+    original = Path.open
+
+    def count_reads(path, *args, **kwargs):
+        reads.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', count_reads)
+    sources.hash_inputs()
+    sources.verify()
+    sources.hash_inputs()
+    sources.verify()
+    assert reads == [recording]
+    assert sources.hashes['recording'] == sources.hashes['capture'] == hashlib.sha256(b'capture').hexdigest()
+
+
+@pytest.mark.parametrize(('failure', 'message'), [
+    ('coverage', 'does not cover'), ('zero duration', 'does not cover'),
+    ('long cut', 'does not cover'),
+    ('cut', '--end must be after'), ('output', 'already exists'),
+])
+def test_invalid_overlay_stops_before_hashing(tmp_path, monkeypatch, failure, message):
+    pytest.importorskip('cv2')
+    pytest.importorskip('scipy')
+    from walkthrough import replay, video
+
+    capture, tool = replay_inputs(tmp_path / 'source')
+    out = tmp_path / 'output'
+    args = args_for('--style', 'overlay', '--preview', '--guided', '--out', str(out), '--lhtool', str(tool),
+                    '--video-start', '2026-01-01 00:00:00', '--recording-start', '2026-01-01 00:00:00')
+    args.recording = capture
+    args.video = tmp_path / 'movie.mp4'
+    args.video.touch()
+    total = 600
+    if failure == 'coverage':
+        args.video_start = '2026-01-01 01:00:00'
+    elif failure == 'long cut':
+        args.preview = False
+        total = 70 * video.FPS
+        args.recording_start = '2026-01-01 00:00:05.700'  # -5 s after the OBS adjustment
+        monkeypatch.setattr(replay, 'capture_duration', lambda _: 60)
+    elif failure == 'zero duration':
+        args.end = 3
+        monkeypatch.setattr(replay, 'capture_duration', lambda _: 0)
+    elif failure == 'cut':
+        args.start, args.end = 5, 2
+    else:
+        out.mkdir()
+        (out / 'preview-marks.json').touch()
+    monkeypatch.setattr(replay, '_vrserver_running', lambda: False)
+    monkeypatch.setattr(video, 'tools', lambda _: (None, None))
+    monkeypatch.setattr(video, 'probe', lambda *a, **kw: (total, False))
+    monkeypatch.setattr(video, 'digest', lambda path: pytest.fail('unexpected input hash'))
+    monkeypatch.setattr(replay, 'run', lambda *a, **kw: pytest.fail('unexpected replay'))
+    with pytest.raises(ValueError, match=message):
+        video.run(args)
+
+
+@pytest.mark.parametrize(('end', 'fits'), [(64, False), (60 + 1 / 60, False), (60, True), (59, True)])
+def test_overlay_cut_length_before_hashing(tmp_path, monkeypatch, end, fits):
+    from unittest.mock import Mock
+    pytest.importorskip('cv2')
+    pytest.importorskip('scipy')
+    from walkthrough import replay, video, video_sync
+
+    capture, tool = replay_inputs(tmp_path / 'source')
+    # The clock guess is -2 s after the OBS adjustment, within the endpoint tolerance.
+    args = args_for('--style', 'overlay', '--guided', '--end', str(end),
+                    '--out', str(tmp_path / 'output'), '--lhtool', str(tool),
+                    '--video-start', '2026-01-01 00:00:00', '--recording-start', '2026-01-01 00:00:02.700')
+    args.recording = capture
+    args.video = tmp_path / 'movie.mp4'
+    args.video.touch()
+    digest = Mock(wraps=video.digest)
+    run = Mock(side_effect=RuntimeError('reached replay'))
+    monkeypatch.setattr(replay, '_vrserver_running', lambda: False)
+    monkeypatch.setattr(video, 'tools', lambda _: (None, None))
+    monkeypatch.setattr(video, 'probe', lambda *a, **kw: (64 * video.FPS, False))
+    monkeypatch.setattr(replay, 'capture_duration', lambda _: 60)
+    monkeypatch.setattr(video, 'digest', digest)
+    monkeypatch.setattr(replay, 'run', run)
+    if fits:
+        with pytest.raises(RuntimeError, match='reached replay'):
+            video.run(args)
+        digest.assert_any_call(args.video)
+    else:
+        with pytest.raises(ValueError) as failure:
+            video.run(args)
+        assert str(failure.value) == video_sync.COVERAGE
+        digest.assert_not_called()
+        run.assert_not_called()
+
+
+@pytest.mark.parametrize(('size', 'expected'), [
+    (1_000_000_000, ''),
+    (1_000_000_001, 'Hashing the video (1.0 GB) for the camera file...\n'),
+    (12_500_000_000, 'Hashing the video (12.5 GB) for the camera file...\n'),
+])
+def test_large_video_progress_precedes_single_hash(tmp_path, monkeypatch, capsys, size, expected):
+    from walkthrough import replay, video
+
+    movie = tmp_path / 'private.mp4'
+    movie.touch()
+    monkeypatch.setattr(replay, 'file_signature', lambda info: (info.st_dev, info.st_ino, size, info.st_mtime_ns))
+    reads = []
+
+    def digest(path):
+        assert capsys.readouterr().out == expected
+        reads.append(path)
+        return 'hash'
+
+    monkeypatch.setattr(video, 'digest', digest)
+    sources = video.Sources(video=movie)
+    sources.hash_inputs()
+    sources.hash_inputs()
+    assert reads == [movie]
+    assert capsys.readouterr().out == ''
+
+
+@pytest.mark.parametrize('kind', ['adjacent', 'saved', 'linked', 'zip'])
+def test_overlay_hashes_each_source_once_and_runs_original_tools(tmp_path, monkeypatch, kind):
+    pytest.importorskip('cv2')
+    pytest.importorskip('scipy')
+    from walkthrough import replay, video, video_overlay, video_sync
+
+    capture, tool = replay_inputs(tmp_path / 'source')
+    room = capture.with_name('roommap.json')
+    source = capture
+    live = kind in ('saved', 'linked')
+    if live:
+        source = tmp_path / 'session.lhraw'
+        source.write_bytes(capture.read_bytes())
+        capture = source
+        saved = replay._real_room() / 'roommap.json'
+        saved.parent.mkdir(parents=True)
+        saved.write_bytes(room.read_bytes())
+        if kind == 'linked':
+            source.with_name('roommap.json').hardlink_to(saved)
+            assert replay.intake(source).room_note is None
+        room = saved
+    elif kind == 'zip':
+        source = tmp_path / 'take.zip'
+        with zipfile.ZipFile(source, 'x') as archive:
+            archive.write(capture, 'recording/' + capture.name)
+            archive.write(room, 'config/roommap.json')
+    movie, sound = tmp_path / 'take.mp4', tmp_path / 'sound.wav'
+    movie.write_bytes(b'original video')
+    sound.write_bytes(b'original audio')
+    points = tmp_path / 'points.json'
+    points.write_text(json.dumps([[i, 'head', 1, 2] for i in range(12)]))
+    ffmpeg = tmp_path / 'ffmpeg.exe'
+    ffmpeg.write_bytes(b'fake')
+    ffprobe = tmp_path / 'ffprobe.exe'
+    ffprobe.write_bytes(b'probe')
+    files = dict(video=movie, audio=sound, recording=source, capture=capture, room=room,
+                 points=points, ffmpeg=ffmpeg, ffprobe=ffprobe, lhtool=tool)
+    expected = {k: hashlib.sha256(p.read_bytes()).hexdigest() for k, p in files.items()}
+    hashes, probes, commands = [], [], []
+    digest, run_session = video.digest, replay._run_session
+    room_reads = []
+    original_open = Path.open
+
+    def count_room_reads(path, mode='r', *args, **kwargs):
+        if live and 'r' in mode and path.name == room.name and path.samefile(room):
+            room_reads.append(path)
+        return original_open(path, mode, *args, **kwargs)
+
+    def count_hash(path):
+        hashes.append(path)
+        return digest(path)
+
+    def check_command(command, *args):
+        commands.append(command)
+        return run_session(command, *args)
+
+    def probe(executable, path, kind='video', *, out):
+        probes.append((executable, path))
+        return 600, False
+
+    def alignment(args, executable, *unused):
+        assert (executable, args.video, args.audio) == (ffmpeg, movie, sound)
+        if live:
+            # An unrelated edit after replay must not invalidate the copied map.
+            room.write_bytes(b'changed after replay')
+        return b'picture'
+
+    monkeypatch.setattr(Path, 'open', count_room_reads)
+    monkeypatch.setattr(video, 'digest', count_hash)
+    monkeypatch.setattr(replay, '_run_session', check_command)
+    monkeypatch.setattr(replay, '_vrserver_running', lambda: False)
+    monkeypatch.setattr(video, 'probe', probe)
+    monkeypatch.setattr(video.video_tracking, 'panel', lambda *a, **kw: (dict(frames=1000, tracks=[]), None, 0))
+    monkeypatch.setattr(video_sync, 'align', lambda *args: 0)
+    fit = dict(excluded=[], held_out_px=1., per_role_px={}, median_px=1., p90_px=2., correction_seconds=0.)
+    monkeypatch.setattr(video_overlay, 'projected', lambda *a: (fit, None, None))
+    monkeypatch.setattr(video_overlay, 'alignment', alignment)
+    out = tmp_path / 'out'
+    args = args_for('--style', 'overlay', '--points', str(points), '--fit-only', '--audio', str(sound),
+                    '--ffmpeg', str(ffmpeg), '--lhtool', str(tool), '--out', str(out),
+                    '--video-start', '2026-01-01 00:00:00', '--recording-start', '2026-01-01 00:00:00')
+    args.video, args.recording = movie, source
+    video.run(args)
+    assert len(room_reads) == int(live)
+    assert len(hashes) == len(set(hashes)) == len(set(files.values())) - len(room_reads)
+    assert probes == [(ffprobe, movie), (ffprobe, sound)]
+    assert len(commands) == 1 and commands[0][1] == str(tool)
+    assert (out / 'overlay-alignment.jpg').read_bytes() == b'picture'
+    assert json.loads((out / 'overlay-camera.json').read_bytes())['inputs_sha256'] == expected
+
+
+@pytest.mark.parametrize('change', ['probe', 'encode'])
+def test_split_checks_inputs_before_delivery(tmp_path, monkeypatch, change):
+    import sys
+    from walkthrough import replay, video, video_encode, video_render
+
+    # All media work is stubbed. Keep this test usable without the video extra.
+    for package in ('cv2', 'playwright', 'playwright.sync_api'):
+        monkeypatch.setitem(sys.modules, package, argparse.Namespace())
+    capture, tool = replay_inputs(tmp_path / 'source')
+    movie, out = tmp_path / 'take.mp4', tmp_path / 'out'
+    movie.write_bytes(b'video')
+    ffmpeg, ffprobe = tmp_path / 'ffmpeg.exe', tmp_path / 'ffprobe.exe'
+    ffmpeg.touch()
+    ffprobe.touch()
+    args = args_for('--ffmpeg', str(ffmpeg), '--lhtool', str(tool), '--out', str(out),
+                    '--video-start', '2026-01-01 00:00:00', '--recording-start', '2026-01-01 00:00:00')
+    args.video, args.recording = movie, capture
+    monkeypatch.setattr(replay, '_vrserver_running', lambda: False)
+
+    def probe(executable, path, *, out):
+        assert executable == ffprobe and path == movie
+        if change == 'probe':
+            executable.write_bytes(b'updated')
+        return 600, False
+
+    monkeypatch.setattr(video, 'probe', probe)
+    monkeypatch.setattr(video.video_tracking, 'panel', lambda *a, **kw: (dict(frames=1000), None, 0))
+    monkeypatch.setattr(video.video_sync, 'align', lambda *a: 0)
+    monkeypatch.setattr(video_render, 'render', lambda *a: 'panel.mp4')
+    monkeypatch.setattr(video_encode, 'has_nvenc', lambda *a: False)
+
+    def encode(command, scratch):
+        assert command[0] == ffmpeg
+        (scratch / command[-1]).write_bytes(b'encoded')
+        if change == 'encode' and command[-1] == 'check.jpg':
+            movie.write_bytes(b'changed')
+
+    monkeypatch.setattr(video_encode, 'encode', encode)
+    with pytest.raises(ValueError, match='An input file changed during the export'):
+        video.run(args)
+    assert not list(out.iterdir())
+
+
+@pytest.mark.parametrize('delta', [-2, 0, 2])
+def test_video_replay_compares_original_saved_room_time(tmp_path, monkeypatch, capsys, delta):
+    from walkthrough import replay, video
+
+    monkeypatch.setattr(replay, '_vrserver_running', lambda: False)
+    original, tool = replay_inputs(tmp_path / 'source')
+    capture = tmp_path / 'session.lhraw'
+    capture.write_bytes(original.read_bytes())
+    room = replay._real_room() / 'roommap.json'
+    room.parent.mkdir(parents=True)
+    room.write_bytes(original.with_name('roommap.json').read_bytes())
+    timestamp = 1_700_000_000
+    os.utime(capture, (timestamp, timestamp))
+    os.utime(room, (timestamp, timestamp + delta))
+    with video.scratch_folder(tmp_path / 'out', False) as scratch:
+        inputs = replay.intake(capture, scratch=scratch)
+        result = replay.run(inputs, scratch, lhtool=tool, video_window=(1., 25.))
+        assert result.trace.is_file()
+    output = capsys.readouterr()
+    assert output.err.splitlines() == ([replay.NEWER_ROOM_WARNING] if delta > 0 else [])
+    assert (replay.SAVED_ROOM_NOTE in output.out) == (delta <= 0)
+
+
 def test_cli_reports_tool_error_before_cleanup(tmp_path, monkeypatch, capsys):
     import sys
     from walkthrough import cli, replay, video
@@ -452,18 +965,21 @@ def test_cli_reports_tool_error_before_cleanup(tmp_path, monkeypatch, capsys):
     def fail(*args, **kwargs):
         assert kwargs['duration'] == 30
         assert kwargs['video_window'] == (0, 35.7)
-        raise replay.LHToolError('lhtool exited with 1: Cannot read capture')
+        assert not kwargs['keep_scratch']
+        raise replay.LHToolError('lhtool stopped with an error (exit 1). '
+                                 'Check the recording, room map and openhouse version.')
 
     for package in ('cv2', 'playwright', 'playwright.sync_api'):
         monkeypatch.setitem(sys.modules, package, argparse.Namespace())
     monkeypatch.setattr(replay, '_vrserver_running', lambda: False)
     monkeypatch.setattr(video, '_clear_scratch', observe_cleanup)
-    monkeypatch.setattr(video, 'tools', lambda _: ('ffmpeg', 'ffprobe'))
-    monkeypatch.setattr(video, 'probe', lambda *_: (600, False))
+    monkeypatch.setattr(video, 'tools', lambda _: (None, None))
+    monkeypatch.setattr(video, 'probe', lambda *a, **kw: (600, False))
     monkeypatch.setattr(replay, 'run', fail)
     assert cli.main(['video', str(movie), '--recording', str(report), '--lhtool', str(tool),
                      '--out', str(tmp_path / 'out')]) == 1
-    assert errors == ['walkthrough: lhtool exited with 1: Cannot read capture\n']
+    assert errors == ['walkthrough: lhtool stopped with an error (exit 1). '
+                      'Check the recording, room map and openhouse version.\n']
     assert not capsys.readouterr().err
 
 

@@ -1,11 +1,11 @@
 """Single-use, loopback-only calibration review for one offline replay."""
 
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import lru_cache
-import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import secrets
 import subprocess
@@ -22,32 +22,6 @@ from .video_sync import FPS
 
 ROLES = ['head', 'waist', 'left hand', 'right hand', 'left foot', 'right foot',
          'chest', 'left elbow', 'right elbow', 'left knee', 'right knee']
-
-
-def digest(path):
-    h = hashlib.sha256()
-    with path.open('rb') as f:
-        while chunk := f.read(4 * 1024 * 1024):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-class Sources:
-    def __init__(self, **files):
-        self.paths = {}
-        self.hashes = {}
-        self.add(**files)
-
-    def add(self, **files):
-        for key, path in files.items():
-            if path is not None:
-                self.paths[key] = path
-                self.hashes[key] = digest(path)
-
-    def verify(self):
-        for key, path in self.paths.items():
-            if not path.is_file() or self.hashes[key] != digest(path):
-                raise ValueError(f'The {key} changed. Approval expired. Restart the guide.')
 
 
 def suggestions(tracks, first, count):
@@ -94,10 +68,18 @@ def number(value, low, high):
     return value
 
 
-def set_roles(payload, roles, allowed):
+class MarksConflict(ValueError):
+    """The tab is editing an older draft."""
+
+
+def validate_roles(payload, roles, allowed):
     if (not isinstance(roles, list) or len(roles) != len(payload['tracks'])
             or any(r not in allowed for r in roles) or len(set(roles)) != len(roles)):
         raise ValueError('Give each tracker a different role.')
+
+
+def set_roles(payload, roles, allowed):
+    validate_roles(payload, roles, allowed)
     for t, name in zip(payload['tracks'], roles):
         t.update(name=name, part=name.split()[-1], side=-1 if name.startswith('left ') else
                  int(name.startswith('right ')))
@@ -117,6 +99,7 @@ class Guide:
         self.done = Event()
         self.marks_path = marks_path
         self.draft = None
+        self.revision = 0
         self.selection = self.review = self.approved = None
         self.cache = {}
         self.picture = lru_cache(maxsize=96)(self._picture)
@@ -132,7 +115,8 @@ class Guide:
                                          self.positions, self.start, self.end)
         except (ValueError, OSError, RuntimeError, cv2.error) as exc:
             # A failed motion interval still permits an explicit event pair.
-            error = str(exc).splitlines()[0] if str(exc) else 'Could not compare motion.'
+            error = (str(exc).splitlines()[0] if isinstance(exc, (ValueError, RuntimeError)) and str(exc)
+                     else 'Could not compare motion. Check the video and FFmpeg.')
             matches = []
             first, last = self.start, self.end
         self.selection = self.session = self.review = None
@@ -207,15 +191,21 @@ class Guide:
         self.session = dict(frames=frames, id=self.selection['id'])
         return self.session
 
+    def check_revision(self, data):
+        base = data.get('baseRevision')
+        if type(base) is not int or base != self.revision:
+            raise MarksConflict('Another tab saved newer marks. Reload to see them. '
+                                'Reloading discards unsaved changes in this tab.')
+
     def save(self, data):
-        """Keep partial landmarks, never an approval, across tab reloads."""
+        """The site lock covers the revision check, replacement and revision advance."""
+        self.check_revision(data)
         if not self.selection or data.get('id') != self.selection['id']:
             raise ValueError('Timing changed. Reopen the link to resume.')
-        self.review = None
         frame = number(data['frame'], 0, self.count-1)
         roles = data['roles']
         rows = overlay_fit.validate(data['rows'], self.count, draft=True)
-        set_roles(self.payload, roles, self.allowed)
+        validate_roles(self.payload, roles, self.allowed)
         labels = {name.lower(): name for name in roles}
         for row in rows:
             if row[1] not in labels:
@@ -230,14 +220,20 @@ class Guide:
         try:
             with stream:
                 stream.write((json.dumps(draft, allow_nan=False) + '\n').encode('ascii'))
+                stream.flush()
+                os.fsync(stream.fileno())
             if self.draft is None:
                 video_encode._publish(staged, path)
             else:
-                staged.replace(path)
+                os.replace(staged, path)
         finally:
-            staged.unlink(missing_ok=True)
+            with suppress(OSError):
+                staged.unlink(missing_ok=True)
         self.draft = draft
-        return dict(ok=True)
+        self.revision += 1
+        self.review = None
+        set_roles(self.payload, roles, self.allowed)
+        return dict(ok=True, revision=self.revision)
 
     def fit(self, data):
         self.review = None
@@ -303,7 +299,9 @@ class Guide:
         if self.approved:
             raise ValueError('This review has finished.')
         if route == 'init':
-            return dict(self.info, draft=self.draft, session=self.session)
+            return dict(self.info, draft=self.draft, session=self.session, revision=self.revision)
+        if route in ('measure', 'choose', 'edit', 'fit'):
+            self.check_revision(data)
         if route == 'measure':
             return self.measure(number(data['first'], 0, self.total), number(data['last'], 0, self.total))
         if route == 'sync':
@@ -317,7 +315,13 @@ class Guide:
         if route == 'edit':
             self.review = None
             return {}
-        actions = dict(choose=self.choose, save=self.save, fit=self.fit, inspect=self.inspect, approve=self.approve)
+        if route == 'save':
+            try:
+                return self.save(data)
+            except OSError as error:
+                raise RuntimeError('Could not save the marks file (it may be open in another program). '
+                                   'Your marks are still here; close that program and press Save again.') from error
+        actions = dict(choose=self.choose, fit=self.fit, inspect=self.inspect, approve=self.approve)
         return actions[route](data)
 
     def open(self):
@@ -389,6 +393,8 @@ def local_site(guide):
                     finally:
                         if guide.approved:
                             guide.done.set()
+            except MarksConflict as error:
+                self.reply(409, json.dumps(dict(error=str(error))).encode())
             except (ValueError, RuntimeError) as error:
                 self.reply(400, json.dumps(dict(error=str(error))).encode())
             except (TypeError, KeyError, OverflowError, OSError):

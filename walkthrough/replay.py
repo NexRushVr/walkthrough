@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+import zlib
 
 from .recording import open_lhraw
 
@@ -25,10 +26,17 @@ SCRATCH_BYTES_PER_HOUR = 2.2 * GB
 BELOW_NORMAL = 0x00004000 if os.name == 'nt' else 0
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 RELEASES = 'https://github.com/YusufOzmen01/openhouse/releases'
-TOOL_HELP = f'Extract a matching or newer Windows release and select apps/lhtool.exe with --lhtool or Browse. {RELEASES}'
+TOOL_HELP = (r'Extract a matching or newer Windows release ZIP and select apps\lhtool.exe '
+             f'with --lhtool or Browse. {RELEASES}')
 STEAMVR_MESSAGE = 'SteamVR is running (vrserver.exe). Exit SteamVR before replaying.'
+ZIP_READ_ERROR = 'Could not read the bug-report zip. Export it again and retry.'
+MISSING_LHTOOL = f'lhtool.exe was not found. The openhouse installer may not include it. {TOOL_HELP}'
+CAPTURE_MESSAGE = ('lhtool could not open the recording. This lhtool may be older than the recording. '
+                   'Update openhouse, or pass --lhtool with a newer lhtool.exe.')
 SAVED_ROOM_NOTE = ('Room map: your current saved room, not one stored with this recording. '
                    'If you ran room setup again since, positions may not match.')
+NEWER_ROOM_WARNING = ('Your saved room file is newer than this recording. '
+                      'If you moved a base station since then, its position in this report may be wrong.')
 EXTENDED_DRIVE = re.compile(r'^\\\\\?\\[a-z]:\\', re.I | re.ASCII)
 VOLUME_ROOT = re.compile(r'^\\\\\?\\Volume\{[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}(?=\\|$)', re.I)
 
@@ -42,7 +50,7 @@ class SteamVRRunning(RuntimeError):
 
 
 class LHToolError(RuntimeError):
-    """A failed replay with a short diagnostic from the tool."""
+    """A replay failure with fixed recovery advice safe for anonymous reports."""
 
     def __init__(self, message, *, recovery=None):
         super().__init__(message)
@@ -204,7 +212,7 @@ def find_lhtool(explicit: Path | None = None, *, anonymize=False) -> Path:
         candidate = local_path(explicit)
         if candidate.is_file():
             return candidate
-        raise FileNotFoundError(f'The specified lhtool executable was not found: {candidate}. {TOOL_HELP}')
+        raise FileNotFoundError(MISSING_LHTOOL)
 
     local = _local_appdata()
     installs = [local / 'openhouse' / 'package', local / 'openhouse', local / 'Programs' / 'openhouse']
@@ -230,13 +238,7 @@ def find_lhtool(explicit: Path | None = None, *, anonymize=False) -> Path:
             print(f'Using lhtool.exe from the unpacked openhouse release at {candidate}', file=sys.stderr)
         return candidate
 
-    searched = ', '.join(str(candidate) for candidate in candidates)
-    pattern = downloads / 'openhouse*' / 'apps' / 'lhtool.exe'
-    nested_pattern = downloads / 'openhouse*' / '*' / 'apps' / 'lhtool.exe'
-    raise FileNotFoundError(
-        f'lhtool.exe was not found. Searched {searched}, PATH ({path or "empty"}), {pattern}, and {nested_pattern}. '
-        "openhouse's installer does not keep lhtool.exe; it is in the release zip (apps\\lhtool.exe). "
-        f'Unzip it and pass --lhtool PATH. {RELEASES}')
+    raise FileNotFoundError(MISSING_LHTOOL)
 
 
 def _capture_stem(name):
@@ -285,8 +287,10 @@ def intake(path, *, scratch: Path | None = None, cancel=None, room_override=None
         try:
             with zipfile.ZipFile(path) as archive:
                 return _intake_zip(archive, scratch, cancel)
-        except zipfile.BadZipFile as error:
-            raise InputError('Invalid bug-report zip. Export a new report with a recording.') from error
+        except (InsufficientSpace, RunCancelled):
+            raise
+        except (zipfile.BadZipFile, OSError, EOFError, RuntimeError, zlib.error) as error:
+            raise InputError(ZIP_READ_ERROR) from error
 
     stem = _capture_stem(path.name)
     if stem is None:
@@ -313,13 +317,25 @@ def intake(path, *, scratch: Path | None = None, cancel=None, room_override=None
     return Inputs(path, room, _first_file(logs), room_note=room_note)
 
 
-def _copy(reader, writer, cancel):
-    if cancel is None:
+def _copy(reader, writer, cancel, digest=None):
+    if cancel is None and digest is None:
         shutil.copyfileobj(reader, writer)
         return
     for chunk in iter(lambda: reader.read(1 << 20), b''):
         check_cancel(cancel)
         writer.write(chunk)
+        if digest is not None:
+            digest.update(chunk)
+
+
+def _zip_chunks(archive, member):
+    # Separate archive I/O from destination errors, including buffered writes on close.
+    try:
+        with archive.open(member) as reader:
+            while chunk := reader.read(1 << 20):
+                yield chunk
+    except OSError as error:
+        raise InputError(ZIP_READ_ERROR) from error
 
 
 def _intake_zip(archive, scratch, cancel):
@@ -353,12 +369,19 @@ def _intake_zip(archive, scratch, cancel):
                    'info': 'info.txt'}
     extra = {field: source.split('/')[-1] for field, source in diagnostics.items() if source in members}
     selected.extend((diagnostics[field], name) for field, name in extra.items() if (diagnostics[field], name) != log)
-    parent = _scratch_location(scratch)
-    _require_space(parent, sum(members[name].file_size for name, _ in selected))
-    target = _new_scratch(parent, 'intake-')
-    for source, name in selected:
-        with archive.open(members[source]) as reader, (target / name).open('xb') as writer:
-            _copy(reader, writer, cancel)
+    try:
+        parent = _scratch_location(scratch)
+        _require_space(parent, sum(members[name].file_size for name, _ in selected))
+        target = _new_scratch(parent, 'intake-')
+        for source, name in selected:
+            with (target / name).open('xb') as writer:
+                for chunk in _zip_chunks(archive, members[source]):
+                    check_cancel(cancel)
+                    writer.write(chunk)
+    except InsufficientSpace:
+        raise
+    except OSError as error:
+        raise InputError('Could not write the extracted files to the scratch folder (is the disk full?).') from error
     # A repacked report can retain the original recent-capture name only
     # in info.txt. Treat it as clock metadata, never an extraction path.
     original_name = None
@@ -417,7 +440,7 @@ def _require_space(location, needed):
     existing = next(path for path in (location, *location.parents) if path.exists())
     free = shutil.disk_usage(existing).free
     if free < needed:
-        raise InsufficientSpace(f'Scratch at {location} needs {needed / GB:.2f} GB but has {free / GB:.2f} GB free. '
+        raise InsufficientSpace(f'Scratch needs {needed / GB:.2f} GB but has {free / GB:.2f} GB free. '
                                 'Select a drive with more space using --scratch-dir or Advanced > Choose scratch folder.')
     return free
 
@@ -440,8 +463,21 @@ def _offline_env(directory):
     return env
 
 
-def _room_snapshot(root):
-    """Hash each file and record its mtime, leaving reparse points untraversed."""
+def file_signature(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def is_saved_room(path):
+    # Intake can also find this file through a linked sidecar without a room note.
+    root = _real_room()
+    if not _physical_entry(root, stat.S_ISDIR):
+        return False
+    saved = _physical_entry(root / 'roommap.json', stat.S_ISREG)
+    return saved is not None and os.path.samestat(path.stat(), saved)
+
+
+def _room_snapshot(root, *, copied_room=None):
+    """Guard the live files without following links or rehashing a video input."""
     snapshot = {}
     pending = [root]
     while pending:
@@ -461,6 +497,9 @@ def _room_snapshot(root):
             snapshot[rel] = ('directory',)
             pending.extend(path.iterdir())
         elif stat.S_ISREG(info.st_mode):
+            if copied_room is not None and os.path.samestat(info, copied_room):
+                snapshot[rel] = file_signature(info)
+                continue
             digest = hashlib.sha256()
             with path.open('rb') as stream:
                 for chunk in iter(lambda: stream.read(1 << 20), b''):
@@ -587,7 +626,7 @@ def preflight(source, scratch, tool, stage, cancel=None, room_override=None, *, 
     try:
         tool = find_lhtool(tool, anonymize=anonymize)
     except FileNotFoundError as error:
-        raise InputError(f'lhtool.exe was not found. {TOOL_HELP}') from error
+        raise InputError(MISSING_LHTOOL) from error
     stage('Replay tool found' if anonymize else f'Replay tool {tool}', .03)
     stage(_compare_versions(tool, inputs.info, anonymize=anonymize), .04)
     stage('Measuring recording duration', .05)
@@ -636,8 +675,55 @@ def _run_session(command, directory, env, stdout, stderr, cancel, progress=None)
                 raise
 
 
-def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, progress=None,
-        video_window: tuple[float, float] | None = None, duration=None) -> ReplayResult:
+def _last_nonblank(lines):
+    last = ''
+    for line in lines:
+        if line.strip():
+            last = line
+    return last
+
+
+def _last_error_event(stdout):
+    """Some releases mix JSON with plain text, including progress separated by CR."""
+    if not stdout.is_file():
+        return ''
+    last = ''
+    with open_text(stdout) as stream:
+        for line in stream:
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict) or row.get('level') != 'ERR':
+                continue
+            text = row.get('event') or row.get('message') or row.get('msg')
+            if isinstance(text, str) and text.strip():
+                last = _last_nonblank(text.splitlines())
+    return last
+
+
+def _failure_message(stderr, stdout, exit_code, keep_scratch):
+    # Universal newlines handle CR progress updates as well as LF and CRLF.
+    # Only classify the diagnostic. Even fragments can contain private data.
+    # lhtool may put a routine line on stderr and the real error as an ERR event on stdout, so check both.
+    with open_text(stderr) as stream:
+        texts = (_last_nonblank(stream).casefold(), _last_error_event(stdout).casefold())
+    # Match lhtool's own phrase ("cannot open capture", "cannot read the capture", "cannot open file for capture"),
+    # not a folder name such as Captures and not another failure that mentions a capture later on.
+    # Neither end may touch a path: no slash, backslash, colon or word character next to the phrase.
+    phrase = r'(?<![\\/:\w])cannot (?:open|read)(?: (?:the|a|file|for))* capture(?![\\/:\w])'
+    if any(re.search(phrase, text) for text in texts):
+        message = CAPTURE_MESSAGE
+    else:
+        message = (f'lhtool stopped with an error (exit {exit_code}). '
+                   'Check the recording, room map and openhouse version.')
+    if keep_scratch:
+        message += f' Its log is in {stderr} and stdout.jsonl if you used --keep-scratch.'
+    return message
+
+
+def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, progress=None, keep_scratch=False,
+        video_window: tuple[float, float] | None = None, duration=None, room_digest=None) -> ReplayResult:
     """Replay a capture and return its scratch outputs only after the guard passes."""
     _check_steamvr()
     check_cancel(cancel)
@@ -668,7 +754,25 @@ def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, pro
     else:
         with inputs.recording.open('rb') as reader, capture.open('xb') as writer:
             _copy(reader, writer, cancel)
-    shutil.copyfile(inputs.room, result.roommap)
+    if room_digest is None:
+        shutil.copyfile(inputs.room, result.roommap)
+    else:
+        with inputs.room.open('rb') as reader, result.roommap.open('xb') as writer:
+            _copy(reader, writer, cancel, room_digest)
+    room = None
+    if inputs.room_note or video_window is not None:
+        # Sample the saved map immediately after copying it. A missing timestamp
+        # should not prevent replay of the completed copy.
+        try:
+            room = inputs.room.stat()
+            newer = inputs.room_note and room.st_mtime_ns > inputs.recording.stat().st_mtime_ns
+        except OSError:
+            pass
+        else:
+            if newer:
+                print(NEWER_ROOM_WARNING, file=sys.stderr, flush=True)
+            elif inputs.room_note and video_window is not None:
+                print(inputs.room_note)
     if progress:
         progress('Replaying recording', .08)
     command = _tool_command(tool) + ['session', capture.name, '--rate', '20', '--trace', result.trace.name,
@@ -676,35 +780,27 @@ def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, pro
                                     *options]
     env = _offline_env(directory)
     real_room = _real_room()
-    before = _room_snapshot(real_room)
-    guard_message = f'the real {real_room} changed during the replay: stop and check'
+    copied_room = room if video_window is not None else None
+    before = _room_snapshot(real_room, copied_room=copied_room)
+    guard_message = 'The real room folder changed during the replay: stop and check'
     try:
         exit_code = _run_session(command, directory, env, result.stdout, stderr, cancel, progress)
     finally:
         try:
-            after = _room_snapshot(real_room)
+            after = _room_snapshot(real_room, copied_room=copied_room)
         except OSError as error:
             raise RoomChanged(guard_message) from error
         if before != after:
             raise RoomChanged(guard_message)
     _check_steamvr()
     check_cancel(cancel)
-    if exit_code or not result.trace.is_file() or not result.roommap.is_file():
-        message = (f'lhtool exited with {exit_code}' if exit_code else
-                   'lhtool did not leave both trace.jsonl and roommap.json')
-        # The caller may discard the temporary logs on return.
-        with stderr.open('rb') as stream:
-            stream.seek(max(0, stderr.stat().st_size - 4096))
-            lines = stream.read().decode('utf-8', 'replace').strip().splitlines()
-        detail = lines[-1][:240] if lines else 'Check the recording, room map and openhouse version.'
-        # Some releases put the only failure diagnostic on stdout. Avoid
-        # echoing raw JSON, which can include private paths and identifiers.
+    if exit_code or not result.trace.is_file() or not result.trace.stat().st_size or not result.roommap.is_file():
+        message = _failure_message(stderr, result.stdout, exit_code, keep_scratch)
         recovery = None
-        with open_text(result.stdout) as events:
-            if (any('cannot open capture' in line.lower() for line in lines)
-                    or any('cannot open capture' in line.lower() for line in events)):
-                recovery = f'Cannot open capture. Use lhtool at least as new as the recording. {TOOL_HELP}'
-        raise LHToolError(f'{message}: {recovery or detail}', recovery=recovery)
+        if message.startswith(CAPTURE_MESSAGE):
+            recovery = ('Cannot open capture. If lhtool is older, use a version at least as new as the recording. '
+                        f'{TOOL_HELP}')
+        raise LHToolError(message, recovery=recovery)
     return result
 
 

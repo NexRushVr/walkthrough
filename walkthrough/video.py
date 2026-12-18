@@ -1,6 +1,7 @@
 """Make a vertical 4K video from OBS footage and openhouse tracking (beta)."""
 
 from contextlib import contextmanager
+import hashlib
 import json
 import math
 import os
@@ -82,16 +83,17 @@ def check_format(path, kind):
         raise ValueError(f'Use a self-contained {kind} file ({", ".join(formats)}). Playlists are not supported.')
 
 
-def probe(executable, path, kind='video'):
+def probe(executable, path, kind='video', *, out):
     path = replay.local_path(path)
     check_format(path, kind)
     result = subprocess.run([executable, '-v', 'error', '-show_entries',
                              'stream=codec_type,duration:format=duration', '-of', 'json',
                              *video_sync.media_options(path), path],
                             capture_output=True)
+    if result.returncode:
+        message = video_sync.media_error('FFprobe', result.returncode, result.stderr, out, kind)
+        raise ValueError(f'{message} Playlists are not supported.')
     try:
-        if result.returncode:
-            raise ValueError
         info = json.loads(result.stdout)
         stream = next(s for s in info['streams'] if s['codec_type'] == kind)
         if kind == 'audio':
@@ -156,7 +158,66 @@ def scratch_folder(out, keep):
             _clear_scratch(folder)
 
 
+INPUT_CHANGED = 'An input file changed during the export. Close any program editing it and run again.'
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        while chunk := f.read(4 * 1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class Sources:
+    """Watch both styles from before probing through the last output copy."""
+
+    def __init__(self, **files):
+        self.paths = {}
+        self._signatures = {}
+        self._digests = {}
+        self.hashes = {}
+        self.add(**files)
+
+    def add(self, **files):
+        for key, path in files.items():
+            if path is not None:
+                self.paths[key] = path
+                if path not in self._signatures:
+                    self._signatures[path] = replay.file_signature(path.stat())
+
+    def hash_inputs(self):
+        # A raw recording is also the capture. Only overlays need camera hashes.
+        for key, path in self.paths.items():
+            signature = self._signatures[path]
+            identity, size = signature[:2], signature[2]
+            if identity not in self._digests:
+                if key == 'video' and size > replay.GB:
+                    print(f'Hashing the video ({size / replay.GB:.1f} GB) for the camera file...', flush=True)
+                self._digests[identity] = digest(path)
+            self.hashes[key] = self._digests[identity]
+
+    def verify(self):
+        for path, original in self._signatures.items():
+            try:
+                current = path.stat()
+            except OSError as error:
+                raise ValueError(INPUT_CHANGED) from error
+            if replay.file_signature(current) != original:
+                raise ValueError(INPUT_CHANGED)
+
+
 def run(args):
+    try:
+        return _run(args)
+    except replay.InsufficientSpace:
+        raise
+    except OSError as error:
+        # Native file errors can include absolute input and executable paths.
+        raise ValueError('Could not access a file. Check the inputs, tools and output folder.') from error
+
+
+def _run(args):
     replay._check_steamvr()
     for name in ('video', 'recording', 'audio', 'logo', 'lhtool', 'out', 'points'):
         path = getattr(args, name)
@@ -190,14 +251,22 @@ def run(args):
     for name in ('video', 'recording', 'audio', 'logo', 'points'):
         path = getattr(args, name)
         if path is not None and not path.is_file():
+            if name == 'recording' and path.suffix.lower() == '.zip':
+                raise ValueError('Cannot find the bug-report zip. Check its path.')
             raise ValueError(f'Cannot find the {name} file. Check its path.')
-    total, audio = probe(ffprobe, args.video)
+    sources = Sources(video=args.video, recording=args.recording, audio=args.audio, logo=args.logo,
+                      points=args.points, ffmpeg=ffmpeg, ffprobe=ffprobe)
+    out = args.out = replay._scratch_location(args.out or replay.local_path(args.video.stem + '-walkthrough-video'))
+    total, audio = probe(ffprobe, args.video, out=out)
     if args.audio:
-        probe(ffprobe, args.audio, 'audio')
-    lhtool = replay.find_lhtool(args.lhtool)
+        probe(ffprobe, args.audio, 'audio', out=out)
+    try:
+        lhtool = replay.find_lhtool(args.lhtool)
+    except FileNotFoundError as error:
+        raise ValueError(replay.MISSING_LHTOOL) from error
+    sources.add(lhtool=lhtool)
     start, end, first, last = ranges(args, total)
     video_time = video_sync.clock(args.video, args.video_start, 'video')
-    out = replay._scratch_location(args.out or replay.local_path(args.video.stem + '-walkthrough-video'))
     tag = 'preview' if args.preview else args.style
     targets = {} if args.fit_only else video_encode.outputs(out, tag, end - start)
     context = None
@@ -209,18 +278,17 @@ def run(args):
         if args.guided:
             marks_path = out / f'{tag}-marks.json'
             video_encode.check_output(out, [marks_path])
-        sources = overlay_guide.Sources(video=args.video, recording=args.recording, audio=args.audio,
-                                        ffmpeg=ffmpeg, lhtool=lhtool, points=args.points)
         rows = None if args.guided else overlay_fit.read_points(args.points, end - start)
     with scratch_folder(out, args.keep_scratch) as folder:
         scratch = Path(folder)
         if args.keep_scratch:
             print(f'Keeping private scratch at {scratch}', flush=True)
         inputs = replay.intake(args.recording, scratch=scratch)
-        if overlay:
-            sources.add(room=inputs.room, capture=inputs.recording)
-        if inputs.room_note:
-            print(inputs.room_note)
+        # Once replay has copied the live map, only the replay process window
+        # matters. Hash that copy as it is made, before lhtool can update it.
+        saved_room = replay.is_saved_room(inputs.room)
+        room_digest = hashlib.sha256() if saved_room and overlay else None
+        sources.add(room=None if saved_room else inputs.room, capture=inputs.recording)
         print('Reading recording timestamps...', flush=True)
         duration = replay.capture_duration(inputs.recording)
         capture_time = video_sync.clock(Path(inputs.original_name or inputs.recording),
@@ -232,16 +300,22 @@ def run(args):
         # calibration window stable when changing cuts or refining sync.
         left = max(0, guess - 15 * FPS)
         right = guess + total + 15 * FPS
-        if (right <= left or guess + start + video_sync.SEARCH < 0
+        # Sync can shift the cut, but cannot make it shorter.
+        if (right <= left or left >= duration * FPS or end - start > duration * FPS
+                or guess + start + video_sync.SEARCH < 0
                 or guess + end - video_sync.SEARCH > duration * FPS):
             raise ValueError(video_sync.COVERAGE)
+        if overlay:
+            sources.hash_inputs()
         print('Replaying the recording offline. This can take several minutes...', flush=True)
         try:
             result = replay.run(inputs, scratch, lhtool=lhtool, video_window=(left / FPS, right / FPS),
-                                duration=duration)
+                                duration=duration, room_digest=room_digest, keep_scratch=args.keep_scratch)
         except replay.LHToolError as error:
             print(f'walkthrough: {error}', file=sys.stderr, flush=True)
             return 1
+        if room_digest is not None:
+            sources.hashes['room'] = room_digest.hexdigest()
         try:
             payload, positions, origin = video_tracking.panel(inputs.recording, result, left / FPS, right / FPS,
                                                                overlay=context)
@@ -271,6 +345,7 @@ def run(args):
             video_encode.check_space(scratch, targets, end - start)
             hardware = video_encode.has_nvenc(ffmpeg)
             panel = video_render.render(ffmpeg, hardware, scratch, payload, start, end)
-            video_encode.compose(args, ffmpeg, hardware, scratch, panel, start, end, audio, targets)
+            video_encode.compose(args, ffmpeg, hardware, scratch, panel, start, end, audio, targets,
+                                 verify=sources.verify)
     for path in targets.values():
         print(path)

@@ -180,7 +180,8 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
             scratch = Path(cleanup.enter_context(TemporaryDirectory(prefix='walkthrough-', dir=parent)))
         inventory.start_scratch(scratch)
         inputs, tool, duration = replay.preflight(inputs, scratch, lhtool, stage, cancel, room, anonymize=anonymize)
-        result = replay.run(inputs, scratch, lhtool=tool, cancel=cancel, duration=duration, progress=stage)
+        result = replay.run(inputs, scratch, lhtool=tool, cancel=cancel, duration=duration, progress=stage,
+                            keep_scratch=keep_scratch)
         stage('Extracting tracking data', 0.55)
         cache = extract.build(inputs.recording, result)
         if not anonymize:

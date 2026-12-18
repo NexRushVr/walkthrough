@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 from . import replay
-from .video_sync import FPS, media_input
+from .video_sync import FPS, media_error, media_input, short_video
 
 
 WIDTH, HEIGHT = 2160, 1920
@@ -137,7 +137,7 @@ def outputs(out, tag, frames):
 def _check_space(folder, needed, purpose):
     free = shutil.disk_usage(folder).free
     if free < needed:
-        raise replay.InsufficientSpace(f'{purpose} needs {needed / 1e9:.2f} GB at {folder} '
+        raise replay.InsufficientSpace(f'{purpose} needs {needed / 1e9:.2f} GB '
                                        f'but only {free / 1e9:.2f} GB is free.')
 
 
@@ -191,18 +191,22 @@ def deliver(scratch, targets, *, verify=None):
 
 
 def encode(command, scratch):
-    result = subprocess.run(command, cwd=scratch, capture_output=True, text=True, errors='replace')
+    result = subprocess.run(command, cwd=scratch, capture_output=True)
     if result.returncode:
-        detail = next(iter(result.stderr.splitlines()), 'Check the FFmpeg build and free space.')
-        raise RuntimeError(f'FFmpeg failed: {detail[:240]}')
+        raise RuntimeError(media_error('FFmpeg', result.returncode, result.stderr, scratch.parent,
+                                       Path(command[-1]).stem))
+    if command[-1] == 'check.jpg':
+        image = scratch / 'check.jpg'
+        if not image.is_file() or not image.stat().st_size:
+            raise RuntimeError(short_video(0, 1, result.stderr, scratch.parent, 'check'))
 
 
-def compose(args, ffmpeg, hardware, scratch, panel, start, end, audio, targets):
+def compose(args, ffmpeg, hardware, scratch, panel, start, end, audio, targets, *, verify=None):
     print('Encoding the vertical HEVC master...', flush=True)
     (scratch / 'label.txt').write_text(args.label, encoding='utf-8')
     (scratch / 'title.txt').write_text(args.end_title, encoding='utf-8')
     encode(master_command(args, ffmpeg, hardware, panel, start, end, audio), scratch)
-    finish(ffmpeg, hardware, scratch, end - start, targets)
+    finish(ffmpeg, hardware, scratch, end - start, targets, verify=verify)
 
 
 def finish(ffmpeg, hardware, scratch, frames, targets, *, verify=None):

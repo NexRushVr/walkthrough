@@ -11,7 +11,7 @@ from threading import Thread
 
 from . import replay
 from .video_encode import COMMON, HEIGHT, WIDTH, hevc
-from .video_sync import FPS, media_input
+from .video_sync import FPS, ffmpeg_pipe, media_input
 
 
 ASSETS = {'': ('panel.html', 'text/html; charset=utf-8'),
@@ -141,9 +141,8 @@ def render(ffmpeg, hardware, scratch, payload, start, end):
            '-video_size', f'{WIDTH}x{HEIGHT}', '-framerate', str(FPS), *media_input('pipe:0'), '-an',
            *hevc(hardware, panel=True), panel]
     print('Drawing the tracking panel in Microsoft Edge...', flush=True)
-    with subprocess.Popen(cmd, stdin=subprocess.PIPE) as encoder:
+    with ffmpeg_pipe(cmd, scratch.parent, 'panel', stdin=subprocess.PIPE,
+                     render_error='The panel renderer (Edge) stopped while rendering.') as encoder:
         with encoder.stdin:
             draw(payload, encoder.stdin, start, end, scratch=scratch)
-        if encoder.wait():
-            raise RuntimeError('FFmpeg could not encode the panel. Check HEVC support and free disk space.')
     return panel

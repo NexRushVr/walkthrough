@@ -1,10 +1,14 @@
 """Match OBS optical flow to replay speed, in 60 Hz video frames."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from itertools import count
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import tempfile
 
 import numpy as np
 
@@ -67,21 +71,88 @@ def media_input(source):
     return [*media_options(source), '-i', source]
 
 
-def motion(ffmpeg, video, first, count):
+def media_error(tool, code, errors, out, name):
+    return _with_log(f'{tool} failed (exit {code}).', 'See', errors, out, name)
+
+
+def short_video(got, requested, errors, out, name):
+    message = (f'FFmpeg stopped early (got {got} of {requested} frames); '
+               'the video file may be incomplete.')
+    return _with_log(message, 'Details:', errors, out, name)
+
+
+def _with_log(message, label, errors, out, name):
+    """Keep raw diagnostics in the output folder. Only use fixed stage names."""
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+        for index in count(1):
+            stem = name if index == 1 else f'{name}-{index}'
+            log = out / f'{stem}.ffmpeg-log.txt'
+            try:
+                writer = log.open('xb')
+            except FileExistsError:
+                continue
+            with writer:
+                if isinstance(errors, bytes):
+                    writer.write(errors)
+                else:
+                    errors.seek(0)
+                    shutil.copyfileobj(errors, writer)
+            return f'{message} {label} {log.name}.'
+    except OSError:
+        return f'{message} Could not save the log in the output folder.'
+
+
+def _decode_error(errors):
+    # Ask FFmpeg for severity labels, but also recognize unlabelled diagnostics.
+    errors.seek(0)
+    return any(re.search(rb'\b(error|fatal|panic|failed|invalid data|corrupt(?:ed)?|truncated|ended prematurely)\b',
+                         line, re.I) for line in errors)
+
+
+@contextmanager
+def ffmpeg_pipe(command, out, name, *, frame_counts=None, render_error=None, **options):
+    # A second pipe can fill up while Python is busy sending or reading frames.
+    with tempfile.TemporaryFile(dir=options.get('cwd', out)) as errors:
+        with subprocess.Popen(command, stderr=errors, **options) as proc:
+            prefix = ''
+            try:
+                yield proc
+            except (OSError, RuntimeError) as error:
+                code = proc.wait()
+                if not code:
+                    raise
+                # A renderer can leave a partial frame. A broken pipe alone is an encoder error.
+                if render_error and isinstance(error, RuntimeError):
+                    prefix = render_error + ' '
+            else:
+                code = proc.wait()
+            if code:
+                raise RuntimeError(prefix + media_error('FFmpeg', code, errors, out, name))
+            if frame_counts is not None:
+                got, requested = frame_counts()
+                # FFprobe's rounded container duration can overstate video by a frame or two.
+                missing = requested - got
+                if missing > 2 or (missing > 0 and _decode_error(errors)):
+                    raise RuntimeError(short_video(got, requested, errors, out, name))
+
+
+def motion(ffmpeg, args, first, count):
     """95th percentile flow after removing camera pan, one sample per frame."""
     import cv2
 
     width, height = 480, 270
-    command = [ffmpeg, '-nostdin', '-v', 'error', '-ss', f'{first / FPS:.9f}', *media_input(video),
+    command = [ffmpeg, '-nostdin', '-v', 'level+error', '-ss', f'{first / FPS:.9f}', *media_input(args.video),
                '-vf', f'fps={FPS},scale={width}:{height},format=gray', '-frames:v', str(count),
                '-an', '-f', 'rawvideo', 'pipe:1']
     signal = []
     previous = None
-    with subprocess.Popen(command, stdout=subprocess.PIPE) as proc:
+    with ffmpeg_pipe(command, args.out, 'motion', stdout=subprocess.PIPE,
+                     frame_counts=lambda: (len(signal), count)) as proc:
         with proc.stdout:
             while raw := proc.stdout.read(width * height):
                 if len(raw) != width * height:
-                    raise ValueError('Incomplete OBS frame. Check that FFmpeg can decode the video.')
+                    break
                 frame = np.frombuffer(raw, np.uint8).reshape(height, width)
                 if previous is None:
                     signal.append(0.)
@@ -91,8 +162,6 @@ def motion(ffmpeg, video, first, count):
                     residual = flow - np.median(flow, axis=0)
                     signal.append(np.percentile(np.linalg.norm(residual, axis=1), 95))
                 previous = frame
-    if proc.returncode or len(signal) < count - 1:
-        raise ValueError('FFmpeg could not read the sync interval. Check the OBS video.')
     return np.asarray(signal)
 
 
@@ -170,7 +239,7 @@ def measure(args, ffmpeg, first, last, nominal, positions, cut_start, cut_end):
     if first >= last or cut_start + nominal + SEARCH < 0 or cut_end + nominal - SEARCH > positions.shape[1]:
         raise ValueError(COVERAGE)
     print(f'Measuring video motion from {first / FPS:g} to {last / FPS:g} s...', flush=True)
-    measured = motion(ffmpeg, args.video, first, last - first)
+    measured = motion(ffmpeg, args, first, last - first)
     return candidates(measured, signal, nominal + first)
 
 

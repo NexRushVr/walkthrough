@@ -9,7 +9,7 @@ The default `--style split` shows your video above a rotating room. Orange indic
 1. Download Walkthrough from GitHub with **Code > Download ZIP** and choose **Extract All**. Open the folder containing `pyproject.toml`, right-click an empty area and choose **Open in Terminal**.
 2. Run `python --version`. If the command is missing or the version is below 3.10, [install Python for Windows](https://www.python.org/downloads/windows/), reopen Terminal and check again. Then run `python -m pip install ".[video]"`. This adds OpenCV for motion matching and Playwright to drive Microsoft Edge. Walkthrough uses the Edge that comes with Windows 11, with WebGL 2 enabled. It draws offscreen using the included Three.js files.
 3. Get FFmpeg with FFprobe. In PowerShell, run `winget install --id Gyan.FFmpeg -e` and reopen Terminal. If you already have them, you can add `--ffmpeg "tools\bin\ffmpeg.exe"` to the video command. Keep `ffprobe.exe` in the same folder as `ffmpeg.exe`.
-4. Download `openhouse-windows-x64.zip` under **Assets** on the [openhouse releases page](https://github.com/YusufOzmen01/openhouse/releases). Extract the ZIP and use `apps\lhtool.exe` inside it. The driver installer alone leaves this tool out.
+4. Download `openhouse-windows-x64.zip` under **Assets** on the [openhouse releases page](https://github.com/YusufOzmen01/openhouse/releases). Extract the ZIP and use `apps\lhtool.exe` inside it. The installer may not include it. Point `--lhtool` to the extracted `apps\lhtool.exe` file.
 
 ## Film one take
 
@@ -22,6 +22,8 @@ The default `--style split` shows your video above a rotating room. Orange indic
 If you forgot to start recording, try **Save last 5 minutes** immediately after a short take, before exiting SteamVR. The `-last` filename gives the time you saved it. Walkthrough subtracts the actual span of tracking reports to estimate the start. The buffer can contain less than five minutes. If the beginning is missing, choose a shorter cut inside the recording or film again with **Record Session**.
 
 ## Run one command
+
+Do not edit or re-record input files during an export. Walkthrough checks for changes at the end but cannot catch every edit.
 
 In the Walkthrough terminal, replace the three quoted paths with your own. In File Explorer, **Copy as path** gives you the full path including quotes. Leave the report zipped. Use local files and folders, including for tools and output. URLs, network drives and UNC paths are unsupported. Walkthrough searches absolute folders on `PATH` for FFmpeg and skips the current directory. Use `--ffmpeg` to pick a specific copy.
 
@@ -104,7 +106,7 @@ the link and open it yourself. Ctrl+C in the terminal cancels the session.
    until the checks pass. The page closes its connection and the same command
    uses exactly the displayed calibration and projections. Your camera JSON
    includes clicks, exclusions, role assignments, timing and SHA-256 hashes
-   of local inputs. A changed input invalidates approval. Start a new session
+   of local inputs. A detected change invalidates approval. Start a new session
    for a new cut, changed files or another render. Keep this JSON private.
    If the tab disconnects during approval, check Terminal for export progress.
 
@@ -218,10 +220,12 @@ coverage, not measurements of physical alignment.
 
 **Keep the output folder private.** During export, a private `.scratch-*`
 folder inside it holds the replay capture, room map, trace and temporary
-video files. Walkthrough removes that folder on exit unless you choose
+video files. Walkthrough tries to remove that folder on exit unless you choose
 `--keep-scratch`. The guide saves your clicks and tracker assignments in
 `overlay-marks.json` (or `preview-marks.json`) in the output folder. This
-file stays there after the session. The link works only while the guide
-is running. Share only the video you have checked.
+file stays there after the session. If another tab saves newer marks,
+choose **Reload** to load them and discard unsaved edits in this tab.
+The link works only while the guide is running. Share only the video you
+have checked.
 
 Your video shows your room layout and movements. It includes the first OBS audio track by default, including your voice and any other voices on that track. Listen to it and check what appears on screen. Keep raw recordings, bug-report zips and any retained scratch files private. See [Before you share a report](../README.md#before-you-share-a-report) for the separate report privacy controls.

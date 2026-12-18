@@ -81,6 +81,8 @@ python -m walkthrough video "2026-01-01 15-30-00.mp4" --recording "session.zip" 
 
 For a fixed camera, add `--style overlay --guided` to [draw tracking over the footage](docs/video.md#guided-overlay-beta).
 
+Do not edit or re-record input files during an export. Walkthrough checks for changes at the end but cannot catch every edit.
+
 Check the motion and listen for voices before sharing. Remove `--preview` for the full vertical 4K video, H.264 copy and check JPG. Keep the raw recording private.
 
 ## Real examples
@@ -122,11 +124,21 @@ Choose the input that matches your files.
 - Open a single `.lhraw` or `.lhraw.gz` recording. Use `--room` to select the matching map. Without that option or a map beside the recording, Walkthrough uses your current saved room map and shows a warning. If you ran room setup again after recording, the positions in the report may not match the original room.
 - In the desktop app, drop a recording and its matching `roommap.json` together.
 
+When `run` or `video` uses your saved room, Walkthrough compares its last write time with the recording's. If the room file is newer, replay continues with this warning.
+
+> Your saved room file is newer than this recording. If you moved a base station since then, its position in this report may be wrong.
+
+Use the matching room map or the original bug-report zip when you can.
+
 The desktop file picker starts in `Documents\openhouse reports` when that folder exists. Walkthrough can find `lhtool.exe` in Downloads even when Windows **Extract All** puts the release in a folder inside another folder.
 
 By default, the command creates the report folder in the folder you run it from. Use `--out` to put it elsewhere. Replay needs about 2.2 GB of temporary disk space per recorded hour, plus space for input copies.
 
 Preflight reads the release's `BUILD.json` beside the executable or above its `apps` folder and the zip's `info.txt`. An older numeric version stops the run. Different build hashes alone cannot tell which is newer. Missing metadata appears as unknown. If you see **Cannot open capture**, extract a matching or newer [Windows release](https://github.com/YusufOzmen01/openhouse/releases) and select its tool.
+
+### lhtool not found
+
+The openhouse installer may not include `lhtool.exe`. Extract the Windows zip from the [openhouse releases](https://github.com/YusufOzmen01/openhouse/releases). Point `--lhtool` to the file inside its `apps` folder, for example `--lhtool "openhouse\apps\lhtool.exe"`. This also lets you pick a newer tool if the one Walkthrough found cannot read your recording.
 
 ## What the pages show
 
@@ -175,6 +187,13 @@ Choose **Try the demo**, or open a recording or bug-report zip. The app needs Op
 | ![Body roles for the synthetic session](docs/images/body-roles.png) | ![Wireless loss for the synthetic session](docs/images/wireless-loss.png) |
 | **[Base-station coverage](docs/images/base-station-coverage.png)** | **[3D room](docs/images/room-3d.png)** |
 | ![Base-station coverage for the synthetic session](docs/images/base-station-coverage.png) | ![3D paths, optical shadows and radio loss in the synthetic room](docs/images/room-3d.png) |
+
+## Beta 3 (0.2.0b3)
+
+- Video exports check for changes to input files before saving the results.
+- The overlay guide saves marks in one step. If another tab saved newer marks, choose **Reload** to see them.
+- Walkthrough keeps raw lhtool output out of error messages. If lhtool reports it cannot open the capture, Walkthrough suggests a newer version. Use `--keep-scratch` to retain the private logs.
+- Replay warns you if your saved room file is newer than the recording.
 
 ## Feedback
 

@@ -4,7 +4,7 @@ const film = $("film"), ctx = film.getContext("2d");
 const seconds = frames => (frames / 60).toFixed(3);
 let info, step = 0, f = 0, at, choice, session, review, frameData, photo;
 let roles, selected, rows = [], historyRows = [], ready = false, busy = false;
-let cursor = null;
+let cursor = null, revision, stale = false;
 
 function element(tag, text, parent) {
   const el = document.createElement(tag);
@@ -16,15 +16,16 @@ function pressed(el, value) {
   el.setAttribute("aria-pressed", String(value));
 }
 async function api(route, data = {}) {
-  const body = JSON.stringify(data);
+  const body = JSON.stringify({...data, baseRevision:revision});
   const res = await fetch(route, {method:"POST", headers:{"Content-Type":"application/json"},
     body, keepalive:route === "save" && body.length < 64000});
   const result = await res.json();
+  if (res.status === 409) stale = true;
   if (!res.ok) throw new Error(result.error || "The guide has closed. Start again in the terminal.");
   return result;
 }
 async function run(action, label = "Loading the frame...") {
-  if (busy) return;
+  if (busy || stale) return;
   busy = true;
   $("error").hidden = true;
   $("busy").textContent = label;
@@ -35,13 +36,18 @@ async function run(action, label = "Loading the frame...") {
     await action();
   } catch (error) {
     $("error").textContent = error.message;
+    if (stale) {
+      const reload = element("button", "Reload", $("error"));
+      reload.onclick = () => location.reload();
+    }
     $("error").hidden = false;
     $("frame").value = $("scrub").value = f;
   } finally {
     $("busy").hidden = true;
-    $("workspace").inert = false;
+    $("workspace").inert = stale;
     busy = false;
-    if (focus && focus.isConnected) focus.focus({preventScroll:true});
+    if (stale) $("error").querySelector("button").focus();
+    else if (focus && focus.isConnected) focus.focus({preventScroll:true});
   }
 }
 function page(n) {
@@ -266,10 +272,15 @@ function available() {
 async function save() {
   $("saved").textContent = "Saving marks...";
   try {
-    await api("save", {id:session.id, frame:f, roles, rows});
+    const saved = await api("save", {id:session.id, frame:f, roles, rows});
+    revision = saved.revision;
     $("saved").textContent = "Saved in your private output folder. Reopen the terminal link to resume.";
   } catch (error) {
-    $("saved").textContent = "Changes unsaved. Keep this tab open and check your output folder.";
+    $("saved").textContent = "Changes unsaved. ";
+    if (!stale) {
+      const retry = element("button", "Save", $("saved"));
+      retry.onclick = () => run(save, "Saving marks...");
+    }
     throw error;
   }
 }
@@ -351,7 +362,7 @@ $("undo").onclick = () => run(async () => {
 });
 $("nextPose").onclick = () => go(session.frames.find(n=>n>f) ?? session.frames[0]);
 document.addEventListener("keydown", e => {
-  if (busy || step === 3 || ["INPUT","SELECT"].includes(e.target.tagName)) return;
+  if (busy || stale || step === 3 || ["INPUT","SELECT"].includes(e.target.tagName)) return;
   if (step === 1 && e.target === film && (e.key === "Enter" || (e.shiftKey && e.key.startsWith("Arrow")))) {
     e.preventDefault();
     cursor = cursor || [360,640];
@@ -449,6 +460,7 @@ $("approve").onclick = () => run(async () => {
 }, "Checking that the input files are unchanged...");
 run(async () => {
   info = await api("init");
+  revision = info.revision;
   if (info.draft) {
     rows = info.draft.rows;
     roles = info.draft.roles;
