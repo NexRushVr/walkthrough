@@ -1,0 +1,49 @@
+
+:root { color-scheme: dark; --page: #10151e; --panel: #151d29; --edge: #2c3a4d; --ink: #f0f4fa; --muted: #abbacf; --accent: #92e5ed; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 17px/1.55 system-ui, "Segoe UI", sans-serif; }
+main { max-width: 1080px; margin: auto; padding: clamp(24px, 5vw, 56px) clamp(16px, 4vw, 32px); }
+h1 { font-size: clamp(2.1rem, 6vw, 3.3rem); letter-spacing: -.035em; line-height: 1.08; margin: 0 0 .9rem; }
+h2 { font-size: 1.3rem; letter-spacing: -.015em; margin: 2.6rem 0 1rem; }
+p { max-width: 66ch; margin: 0 0 1rem; }
+a { color: var(--accent); }
+a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.note { color: var(--muted); font-size: .92rem; }
+.room { display: block; margin: 1.8rem 0 .6rem; border: 1px solid var(--edge); border-radius: 10px; overflow: hidden; background: #0c1421; color: var(--ink); text-decoration: none; }
+.room img { display: block; width: 100%; height: auto; }
+.room span { display: block; padding: .95rem 1.1rem; background: #f5a64b; color: #10151e; font-size: 1.15rem; font-weight: 700; }
+.room:hover span, .room:focus-visible span { background: #ffbf70; }
+.room:hover { border-color: #f5a64b; }
+.pages a:hover { border-color: var(--accent); }
+.pages { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 12px; padding: 0; margin: 0; list-style: none; }
+.pages a { display: block; height: 100%; padding: 1rem 1.1rem; border: 1px solid var(--edge); border-radius: 10px; background: var(--panel); text-decoration: none; }
+.pages strong { display: block; color: var(--accent); }
+.pages span { color: var(--muted); font-size: .95rem; }
+.top{display:flex;flex-wrap:wrap;gap:8px 22px;margin-bottom:2.2rem;align-items:center;font-size:.91rem}
+.top a:first-child{margin-right:auto}h1{max-width:19ch}
+.hero{display:grid;grid-template-columns:1.07fr 1fr;gap:clamp(20px,4vw,46px);align-items:center}
+.hero .room{margin:0}.room canvas{display:block;width:100%!important;height:auto}
+.eyebrow{font-size:.82rem;letter-spacing:.115em;color:var(--accent);font-weight:700;text-transform:uppercase}
+.actions,.controls,.seeks{display:flex;align-items:center;flex-wrap:wrap;gap:10px 16px}
+.actions{margin-top:1.5rem}
+.primary,button{display:inline-block;border:1px solid var(--edge);font:inherit;font-weight:650;border-radius:7px;padding:.62rem .95rem;text-decoration:none;cursor:pointer;background:var(--panel);color:var(--accent)}
+.primary{color:var(--page);background:#f5a64b;border-color:transparent}.primary:hover{background:#ffbf70}
+button:hover{border-color:var(--accent)}button:disabled{opacity:.6;cursor:wait}
+:focus-visible{outline:2px solid var(--accent);outline-offset:4px}
+.pages li a{display:flex;flex-direction:column;gap:.45rem}.pages li strong{font-size:1.03rem}
+.pages li strong::after{content:" \2192";float:right}
+.footer{border-top:1px solid var(--edge);margin-top:2.6rem;padding-top:1.2rem}
+.footer p{max-width:76ch}.note strong{color:var(--ink)}
+.stage{display:grid;place-items:center;border:1px solid var(--edge);border-radius:10px;background:#09121f;padding:12px}
+.stage canvas{width:auto!important;max-width:100%;height:auto;max-height:60vh;display:block;object-fit:contain}
+.controls{padding:1rem 0}input[type=range]{min-width:140px;flex:1;accent-color:var(--accent);height:30px;cursor:pointer}
+#elapsed{font-size:.9rem;font-variant-numeric:tabular-nums;min-width:8.7em}
+#play{min-width:5.2em}.seeks{margin:0 0 1.6rem;gap:8px}.seeks button{font-size:.85rem;padding:.45rem .65rem}
+.intro h1{font-size:clamp(2rem,5vw,2.65rem);max-width:none}.intro p{max-width:78ch}
+figure{margin:2.6rem 0 0;scroll-margin-top:20px}
+figure img{width:100%;height:auto;display:block;border-radius:10px;border:1px solid var(--edge);background:#11141a}
+figure:target img{border-color:var(--accent)}figcaption p{max-width:76ch}
+figcaption h2{margin:.4rem 0}.back{font-size:.85rem;color:var(--muted)}
+.jump{display:flex;gap:.4rem 1rem;flex-wrap:wrap;font-size:.92rem;padding:1rem 0;border-block:1px solid var(--edge)}
+@media(max-width:800px){.hero{grid-template-columns:1fr}.top{margin-bottom:1.4rem}.room{max-width:560px}.stage{padding:2px}}
+@media(max-width:650px){.controls{gap:8px}.controls button{font-size:.9rem;padding:.5rem .7rem}input[type=range]{order:-1;flex-basis:100%}#elapsed{flex:1;text-align:center;font-size:.8rem}}

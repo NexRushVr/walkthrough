@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="walkthrough-schema" content="7"><meta name="walkthrough-sha256" content="765c5c7161de5262198d4f77b0967fbb8b8f6544ccaa795860d0eed5da36ec8c"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Walkthrough</title><style>
+:root{color-scheme:light;--bg:#f6f6f1;--card:#fff;--ink:#172520;--muted:#485955;--line:#d4ddd7;
+--visited:#617985;--blue:#0b70a8;--hot:#bb410f;--lit:#188260;--block:#8121ac}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#101916;--card:#19241f;
+--ink:#e3eee9;--muted:#b1c1b9;--line:#42524b;--visited:#a1b4c2;--blue:#64c9f5;--hot:#ff9a62;--lit:#6fd9a1;--block:#dda3ff}}
+:root[data-theme=dark]{color-scheme:dark;--bg:#101916;--card:#19241f;--ink:#e3eee9;--muted:#b1c1b9;--line:#42524b;
+--visited:#a1b4c2;--blue:#64c9f5;--hot:#ff9a62;--lit:#6fd9a1;--block:#dda3ff}
+*{box-sizing:border-box}body{margin:auto;max-width:1120px;padding:24px;background:var(--bg);color:var(--ink);
+font:16px/1.5 system-ui,sans-serif}h1,h2,h3{line-height:1.2}h1{font-size:clamp(28px,6vw,44px);margin:25px 0 8px}
+p{max-width:85ch}.sub{margin:0;color:var(--muted)}button{float:right;cursor:pointer;border:1px solid var(--line);
+border-radius:6px;color:var(--ink);background:var(--card);padding:7px 12px;font:inherit}
+section,details{padding:14px 18px;margin:16px 0;border:1px solid var(--line);border-radius:8px;background:var(--card)}
+summary{cursor:pointer;font-weight:650}h2,h3{margin-top:12px}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;
+font-size:.92rem;font-variant-numeric:tabular-nums}th,td{padding:6px 9px;border-bottom:1px solid var(--line);text-align:left}
+th{white-space:nowrap}.maps{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(400px,100%),1fr));gap:12px}
+.map{width:100%;max-height:430px}.map text{font:12px system-ui;fill:var(--muted)}.map path{fill:none;stroke:var(--line)}
+.map .base-label{paint-order:stroke;stroke:var(--card);stroke-width:3px}.base{fill:var(--ink)}.visit{fill:var(--visited)}
+.loss{fill:var(--blue)}.shadow,.hot{fill:var(--hot)}.lit{fill:var(--lit)}.block{fill:var(--block)}
+:target{outline:3px solid var(--blue);outline-offset:-3px;scroll-margin-top:4rem}
+.key{display:inline-block;width:.8em;height:.8em;margin-left:.6em;border-radius:2px}.plots{margin-top:10px}
+
+a{color:var(--blue)}nav ul{display:flex;flex-wrap:wrap;gap:8px 24px;padding:0;list-style:none}
+article{display:flex;flex-direction:column;gap:6px;border-top:1px solid var(--line);padding:16px 0}
+article p{margin:0}.status{order:-1;font-weight:650;color:var(--muted);font-size:.9rem}
+article:first-child .status,.warn{color:var(--hot)}strong{font-size:1.13rem}
+</style></head><body><style>
+.demo-bar{display:flex;flex-wrap:wrap;gap:4px 16px;align-items:center;clear:both;padding:9px 14px;margin:0 0 12px;
+font:14px/1.4 system-ui,"Segoe UI",sans-serif;background:#151d29;color:#f0f4fa;border:1px solid #2c3a4d;border-radius:8px}
+.demo-bar a{color:#92e5ed;padding:3px 0}.demo-bar span{margin-right:auto}
+.replay-notice{font:16px/1.5 system-ui,sans-serif;margin:0 0 16px;padding:8px 14px;border-left:4px solid #e59b37;max-width:none;color:var(--ink)}
+</style><nav class="demo-bar" aria-label="Session"><span>Walkthrough &middot; 8 min</span>
+<a href="../index.html">All session pages</a><a href="../live.html">Live replay</a><a href="../tour.html">App tour</a></nav><p class="replay-notice" role="note">These findings come from replaying a cleaned copy of the recording. Cleaning changed which brief tracking loss stood out.</p><main><header><h1>What went wrong?</h1><p class="sub">Shared session</p></header>
+<p>Recording time starts at the first captured report. Each live log starts at its own first minute. Do not align them without a shared marker. Replay cannot prove what a game saw. Check guessed roles against what you wore.</p>
+<section><article><strong><a href="body_roles.html#role-7">Tracker 8 (right elbow, guessed)</a> &middot; Recording 420.628 s (replay)</strong><p>Tracking was lost for 0.110 s. Insufficient evidence to count light in this interval. The device reacquired tracking on Base ch 10. <a href="driver_log.html#replay-loss-0">See evidence</a></p><p class="sub"><b>Next test</b> &middot; Repeat the same motion facing another way, then return to the first direction. A similar loss in both directions weakens a viewing-angle explanation.</p><p class="status">Finding</p></article></section><p>14% of this session was quiet; 3 suggested clips, total 1:30.</p><p>Body-part map: 1 of 1 replay tracking loss starts placed by last known position.</p><nav aria-label="Analysis pages"><ul><li><a href="body_roles.html">Body roles</a></li><li><a href="loss_map.html">Wireless loss</a></li><li><a href="occlusion_map.html">Base-station coverage</a></li><li><a href="room3d.html">3D room viewer</a></li><li><a href="light_planes.html">Laser planes</a></li><li><a href="driver_log.html">Driver log and tracking losses</a></li><li><a href="timeline.html">Timeline</a></li><li><a href="role_map.html">Body-part map</a></li></ul></nav>
+<h2>Other checks</h2><article><strong><a href="body_roles.html#role-4">Tracker 5 (head, guessed)</a> &middot; Coverage, whole recording</strong><p>Low coverage on Base ch 10. 471 sweeps seen out of 43,489 expected after adjustments. Expected counts depend on poses and the room model. <a href="occlusion_map.html#base-2-4">See evidence</a></p><p class="sub"><b>Next test</b> &middot; Repeat the route facing the base. If coverage stays low, body blocking alone looks less likely.</p><p class="status">Finding</p></article><article><strong><a href="body_roles.html#role-6">Tracker 7 (right foot, guessed)</a> &middot; Recording 419.152 s (replay)</strong><p>Base ch 5 accounts for 4 of 5 rejected-light runs. This device had 3 for alternate base position on that base. <a href="driver_log.html#replay-reject-0">See evidence</a></p><p class="sub"><b>Next test</b> &middot; Compare the same turn on a second tracker. If rejections follow one tracker across bases, that weakens a single-base explanation.</p><p class="status">Finding</p></article><article><strong>Live log</strong><p>No live log was included. <a href="driver_log.html#current">See evidence</a></p><p class="sub"><b>Next test</b> &middot; Save a report with a recording and driver log just after the symptom.</p><p class="status">Insufficient evidence</p></article><article><strong><a href="body_roles.html#role-6">Tracker 7 (right foot, guessed)</a> &middot; Laser planes, whole recording</strong><p>Base ch 2 had 6 doubled sweeps out of 33,792 and 6 timed pairs. Limited evidence for 83 device/base pairs. Timing needs 500 sweeps and 51 timed pairs per device and base. <a href="light_planes.html#plane-42">See evidence</a></p><p class="sub"><b>Next test</b> &middot; Try a longer recording in view of that base. Rare repeats can leave too few pairs.</p><p class="status">Insufficient evidence</p></article><article><strong><a href="body_roles.html#role-10">Tracker 11 (left foot, guessed)</a> &middot; Laser planes, whole recording</strong><p>Base ch 2 had 437 doubled sweeps out of 17,871 and 735 timed pairs. 1 device/base pair stayed below 10% doubled sweeps. <a href="light_planes.html#plane-70">See evidence</a></p><p class="sub"><b>Next test</b> &middot; Check a shorter capture around the symptom for a brief burst.</p><p class="status">No finding</p></article></main></body></html>

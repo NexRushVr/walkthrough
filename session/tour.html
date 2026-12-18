@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>App tour | Walkthrough</title><link rel="icon" href="data:,"><link rel="stylesheet" href="session.css"></head>
+<body><main id="top"><nav class="top" aria-label="Walkthrough"><a href="index.html">&larr; Full session</a><a href="reports/room3d.html">3D room</a><a href="live.html">Overlay</a><a href="tour.html">App tour</a></nav>
+<header class="intro"><h1>Inside the app</h1>
+<p>These are Walkthrough's desktop tabs in anonymous mode. Select any screenshot to see it at full size.</p>
+<p class="replay-notice" role="note">These findings come from replaying a cleaned copy of the recording. Cleaning changed which brief tracking loss stood out.</p></header><nav class="jump" aria-label="Jump to a tab"><a href="#overview">Overview</a><a href="#timeline">Timeline</a><a href="#body">Body</a><a href="#body-map">Body map</a><a href="#wireless">Wireless loss</a><a href="#stations">Base stations</a><a href="#room">3D room</a><a href="#reflections">Reflections</a><a href="#sessions">Sessions</a><a href="#export">Export/Share</a><a href="#stopped">Live overlay stopped</a><a href="#obs">Add it to OBS</a><a href="#running">Live overlay running</a></nav><figure id="overview"><figcaption><a class="back" href="#top">Back to tabs &uarr;</a>
+<h2>Overview</h2><p>Open a recording and read the strongest finding first. Here, <strong>See evidence</strong> leads to a brief loss on Tracker 8.</p></figcaption>
+<a href="tour/overview.png"><img width="1350" height="850" src="tour/overview.png" loading="lazy" alt="Walkthrough desktop, Overview"></a></figure><figure id="timeline"><figcaption><a class="back" href="#top">Back to tabs &uarr;</a>
+<h2>Timeline</h2><p>Compare movement across all twelve rows. The suggested clips cover about a minute and a half, including a burst of rejected light and a gap in motion samples.</p></figcaption>
+<a href="tour/timeline.png"><img width="1890" height="1080" src="tour/timeline.png" loading="lazy" alt="Walkthrough desktop, Timeline"></a></figure><figure id="body"><figcaption><a class="back" href="#top">Back to tabs &uarr;</a>
+<h2>Body</h2><p>Check each guess against height, swing and rotation. Tracker 2 was on the upper back, even though the app guesses left elbow with 40% confidence.</p></figcaption>
+<a href="tour/body.png"><img width="1350" height="850" src="tour/body.png" loading="lazy" alt="Walkthrough desktop, Body"></a></figure><figure id="body-map"><figcaption><a class="back" href="#top">Back to tabs &uarr;</a>
+<h2>Body map</h2><p>Compare time spent in each part of the room with time under weak coverage. <a href="reports/role_map.html">Open the floor maps</a> for a cell-by-cell view.</p></figcaption>
+<a href="tour/body-map.png"><img width="1890" height="1080" src="tour/body-map.png" loading="lazy" alt="Walkthrough desktop, Body map"></a></figure><figure id="wireless"><figcaption><a class="back" href="#top">Back to tabs &uarr;</a>
+<h2>Wireless loss</h2><p>Select a device to see its loss over time. Tracker 3 missed 1,139 motion samples, with the tallest spike near 400 seconds.</p></figcaption>
+<a href="tour/wireless.png"><img width="1350" height="850" src="tour/wireless.png" loading="lazy" alt="Walkthrough desktop, Wireless loss"></a></figure><figure id="stations"><figcaption><a class="back" href="#top">Back to tabs &uarr;</a>
+<h2>Base stations</h2><p>Each row compares observed sweeps with expected sweeps. Eleven shadow rays suggest a possible obstruction for channel 10.</p></figcaption>
+<a href="tour/stations.png"><img width="1350" height="850" src="tour/stations.png" loading="lazy" alt="Walkthrough desktop, Base stations"></a></figure><figure id="room"><figcaption><a class="back" href="#top">Back to tabs &uarr;</a>
+<h2>3D room</h2><p>Use <a href="reports/room3d.html">Open 3D view</a> to rotate the room, select a device path and inspect the seven station positions.</p></figcaption>
+<a href="tour/room.png"><img width="1350" height="850" src="tour/room.png" loading="lazy" alt="Walkthrough desktop, 3D room"></a></figure><figure id="reflections"><figcaption><a class="back" href="#top">Back to tabs &uarr;</a>
+<h2>Reflections</h2><p>This recording has no separate surface analysis, so the <a href="reports/room3d.html#reflection-note">reflection layer</a> is empty. The <a href="reports/light_planes.html">laser timing report</a> alone cannot confirm a reflection.</p></figcaption>
+<a href="tour/reflections.png"><img width="1350" height="850" src="tour/reflections.png" loading="lazy" alt="Walkthrough desktop, Reflections"></a></figure><figure id="sessions"><figcaption><a class="back" href="#top">Back to tabs &uarr;</a>
+<h2>Sessions</h2><p>Anonymous mode hides the private session library. You can explore this example without seeing any other recordings.</p></figcaption>
+<a href="tour/sessions.png"><img width="1350" height="850" src="tour/sessions.png" loading="lazy" alt="Walkthrough desktop, Sessions"></a></figure><figure id="export"><figcaption><a class="back" href="#top">Back to tabs &uarr;</a>
+<h2>Export/Share</h2><p>Share saves local pages and pictures with identifiers replaced. Review them before sharing because room geometry and movement remain visible.</p></figcaption>
+<a href="tour/export.png"><img width="1350" height="850" src="tour/export.png" loading="lazy" alt="Walkthrough desktop, Export/Share"></a></figure><figure id="stopped"><figcaption><a class="back" href="#top">Back to tabs &uarr;</a>
+<h2>Live overlay stopped</h2><p>Choose a corner or portrait layout and set the panel rotation. The checked option hides stations until the session sees them.</p></figcaption>
+<a href="tour/stopped.png"><img width="1350" height="850" src="tour/stopped.png" loading="lazy" alt="Walkthrough desktop, Live overlay stopped"></a></figure><figure id="obs"><figcaption><a class="back" href="#top">Back to tabs &uarr;</a>
+<h2>Add it to OBS</h2><p>Expand the setup guide and copy the address from your own running app into an OBS Browser source. Use 1920 by 1080 at 30 FPS for the corner layout.</p></figcaption>
+<a href="tour/obs.png"><img width="1350" height="1100" src="tour/obs.png" loading="lazy" alt="Walkthrough desktop, Add it to OBS"></a></figure><figure id="running"><figcaption><a class="back" href="#top">Back to tabs &uarr;</a>
+<h2>Live overlay running</h2><p>The green LIVE indicator shows 12 tracked devices, seven stations and a fitted floor. <a href="live.html">Play the recorded overlay</a> to see the result.</p></figcaption>
+<a href="tour/running.png"><img width="1350" height="840" src="tour/running.png" loading="lazy" alt="Walkthrough desktop, Live overlay running"></a></figure>
+</main></body></html>

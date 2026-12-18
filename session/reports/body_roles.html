@@ -1,0 +1,45 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="walkthrough-schema" content="7"><meta name="walkthrough-sha256" content="1223840edb94554a6e973ab8b85dc796f10f8965ca98bc1393a29e30c970dcfc">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Where each device was worn</title>
+<style>
+:root{color-scheme:light;--bg:#f6f6f1;--card:#fff;--ink:#172520;--muted:#485955;--line:#d4ddd7;
+--visited:#617985;--blue:#0b70a8;--hot:#bb410f;--lit:#188260;--block:#8121ac}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#101916;--card:#19241f;
+--ink:#e3eee9;--muted:#b1c1b9;--line:#42524b;--visited:#a1b4c2;--blue:#64c9f5;--hot:#ff9a62;--lit:#6fd9a1;--block:#dda3ff}}
+:root[data-theme=dark]{color-scheme:dark;--bg:#101916;--card:#19241f;--ink:#e3eee9;--muted:#b1c1b9;--line:#42524b;
+--visited:#a1b4c2;--blue:#64c9f5;--hot:#ff9a62;--lit:#6fd9a1;--block:#dda3ff}
+*{box-sizing:border-box}body{margin:auto;max-width:1120px;padding:24px;background:var(--bg);color:var(--ink);
+font:16px/1.5 system-ui,sans-serif}h1,h2,h3{line-height:1.2}h1{font-size:clamp(28px,6vw,44px);margin:25px 0 8px}
+p{max-width:85ch}.sub{margin:0;color:var(--muted)}button{float:right;cursor:pointer;border:1px solid var(--line);
+border-radius:6px;color:var(--ink);background:var(--card);padding:7px 12px;font:inherit}
+section,details{padding:14px 18px;margin:16px 0;border:1px solid var(--line);border-radius:8px;background:var(--card)}
+summary{cursor:pointer;font-weight:650}h2,h3{margin-top:12px}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;
+font-size:.92rem;font-variant-numeric:tabular-nums}th,td{padding:6px 9px;border-bottom:1px solid var(--line);text-align:left}
+th{white-space:nowrap}.maps{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(400px,100%),1fr));gap:12px}
+.map{width:100%;max-height:430px}.map text{font:12px system-ui;fill:var(--muted)}.map path{fill:none;stroke:var(--line)}
+.map .base-label{paint-order:stroke;stroke:var(--card);stroke-width:3px}.base{fill:var(--ink)}.visit{fill:var(--visited)}
+.loss{fill:var(--blue)}.shadow,.hot{fill:var(--hot)}.lit{fill:var(--lit)}.block{fill:var(--block)}
+:target{outline:3px solid var(--blue);outline-offset:-3px;scroll-margin-top:4rem}
+.key{display:inline-block;width:.8em;height:.8em;margin-left:.6em;border-radius:2px}.plots{margin-top:10px}
+</style><body><style>
+.demo-bar{display:flex;flex-wrap:wrap;gap:4px 16px;align-items:center;clear:both;padding:9px 14px;margin:0 0 12px;
+font:14px/1.4 system-ui,"Segoe UI",sans-serif;background:#151d29;color:#f0f4fa;border:1px solid #2c3a4d;border-radius:8px}
+.demo-bar a{color:#92e5ed;padding:3px 0}.demo-bar span{margin-right:auto}
+.replay-notice{font:16px/1.5 system-ui,sans-serif;margin:0 0 16px;padding:8px 14px;border-left:4px solid #e59b37;max-width:none;color:var(--ink)}
+</style><nav class="demo-bar" aria-label="Session"><span>Walkthrough &middot; 8 min</span>
+<a href="../index.html">All session pages</a><a href="../live.html">Live replay</a><a href="../tour.html">App tour</a></nav><p class="replay-notice" role="note">These findings come from replaying a cleaned copy of the recording. Cleaning changed which brief tracking loss stood out.</p><button id="theme" type="button">Toggle theme</button>
+<header><h1>Where each device was worn</h1><p class="sub">Shared session</p></header>
+<main><section><h2>Role guesses</h2><p>Inferred floor at room y = -2.33 m. Lowest sustained foot-like tracker height. Highest moving non-controller tracker used as the head reference. Head tracker axis calibrated against left-to-right controller separation.</p><div class="scroll"><table><thead><tr><th scope="col">Device</th><th scope="col">Hardware</th><th scope="col">Guess</th><th scope="col">Score</th><th scope="col">Pose s</th><th scope="col">Height m</th><th scope="col">Below head m</th><th scope="col">Forward m</th><th scope="col">Right m</th><th scope="col">Swing m</th><th scope="col">Gyro °/s</th><th scope="col">Accel g</th><th scope="col">Step Hz</th><th scope="col">First / middle / last</th></tr></thead><tbody><tr id="role-0"><td>Tracker 1</td><td>VIVE Tracker 3.0 MV</td><td>waist</td><td>54%</td><td>470.5</td><td>1.07</td><td>0.76</td><td>0.03</td><td>-0.17</td><td>0.14</td><td>34.1</td><td>0.067</td><td>3.33</td><td>waist, waist, waist</td></tr><tr id="role-1"><td>Tracker 2</td><td>VIVE Tracker 3.0 MV</td><td>left elbow</td><td>40%</td><td>466.5</td><td>1.41</td><td>0.42</td><td>-0.24</td><td>-0.20</td><td>0.11</td><td>36.1</td><td>0.051</td><td>3.33</td><td>left elbow, left elbow, left elbow</td></tr><tr id="role-2"><td>Tracker 3</td><td>Knuckles Right</td><td>right hand</td><td>99%</td><td>471.4</td><td>1.06</td><td>0.73</td><td>-0.06</td><td>0.14</td><td>0.36</td><td>114.9</td><td>0.208</td><td>3.33</td><td>right hand, right hand, right hand</td></tr><tr id="role-3"><td>Tracker 4</td><td>Knuckles Left</td><td>left hand</td><td>99%</td><td>469.4</td><td>0.99</td><td>0.85</td><td>-0.08</td><td>-0.18</td><td>0.34</td><td>119.4</td><td>0.207</td><td>3.33</td><td>left hand, left hand, left hand</td></tr><tr id="role-4"><td>Tracker 5</td><td>VIVE Tracker 3.0 MV</td><td>head</td><td>83%</td><td>471.5</td><td>1.83</td><td>0.00</td><td>0.00</td><td>0.00</td><td>0.00</td><td>50.6</td><td>0.060</td><td>3.33</td><td>head, head, head</td></tr><tr id="role-5"><td>Tracker 6</td><td>VIVE Tracker 3.0 MV</td><td>right knee</td><td>44%</td><td>470.6</td><td>0.45</td><td>1.38</td><td>-0.21</td><td>0.07</td><td>0.22</td><td>54.6</td><td>0.085</td><td>3.33</td><td>right knee, right knee, knee</td></tr><tr id="role-6"><td>Tracker 7</td><td>VIVE Tracker 3.0 MV</td><td>right foot</td><td>68%</td><td>470.9</td><td>0.08</td><td>1.75</td><td>-0.19</td><td>0.05</td><td>0.35</td><td>71.6</td><td>0.190</td><td>0.83</td><td>right foot, right foot, left foot</td></tr><tr id="role-7"><td>Tracker 8</td><td>VIVE Tracker 3.0 MV</td><td>right elbow</td><td>44%</td><td>468.8</td><td>1.31</td><td>0.53</td><td>-0.34</td><td>0.13</td><td>0.19</td><td>57.7</td><td>0.081</td><td>3.33</td><td>right elbow, right elbow, right elbow</td></tr><tr id="role-8"><td>Tracker 9</td><td>VIVE Tracker 3.0 MV</td><td>left elbow</td><td>42%</td><td>469.0</td><td>1.31</td><td>0.52</td><td>0.07</td><td>-0.28</td><td>0.19</td><td>58.7</td><td>0.087</td><td>3.33</td><td>left elbow, left elbow, left elbow</td></tr><tr id="role-9"><td>Tracker 10</td><td>VIVE Tracker 3.0 MV</td><td>chest</td><td>46%</td><td>468.4</td><td>1.40</td><td>0.44</td><td>-0.02</td><td>-0.02</td><td>0.10</td><td>36.0</td><td>0.060</td><td>1.54</td><td>chest, chest, chest</td></tr><tr id="role-10"><td>Tracker 11</td><td>VIVE Tracker 3.0 MV</td><td>left foot</td><td>93%</td><td>471.5</td><td>0.08</td><td>1.75</td><td>-0.04</td><td>-0.15</td><td>0.32</td><td>70.0</td><td>0.214</td><td>0.71</td><td>left foot, left foot, left foot</td></tr><tr id="role-11"><td>Tracker 12</td><td>VIVE Tracker 3.0 MV</td><td>left knee</td><td>57%</td><td>471.3</td><td>0.43</td><td>1.40</td><td>-0.04</td><td>-0.22</td><td>0.24</td><td>55.9</td><td>0.121</td><td>2.00</td><td>left knee, left knee, left knee</td></tr></tbody></table></div><p><strong>Tracker 6</strong> · Side checked against Tracker 12. Median separation 0.34 m with 95.2% agreement over 439 s.</p><p><strong>Tracker 7</strong> · Side checked against Tracker 11. Median separation 0.30 m with 89.5% agreement over 440 s.</p><p><strong>Tracker 11</strong> · Side checked against Tracker 7. Median separation 0.30 m with 89.5% agreement over 440 s.</p><p><strong>Tracker 12</strong> · Side checked against Tracker 6. Median separation 0.34 m with 95.2% agreement over 439 s.</p></section><section><h2>What the numbers mean</h2><p>The recording supplies IMU motion and hardware identity. Openhouse supplies the pose estimates; the table uses medians of fresh pose bins. Negative right means left. Swing is the 80th-percentile horizontal spread around the device’s usual position in the headset frame. Gyro and acceleration are RMS values, and acceleration is the deviation of its magnitude from 1 g. Step frequency is estimated from repeated height changes in active 8-second windows.</p><p>Placement, floor and the score are inferred. The score is a heuristic based on fit and agreement across thirds of the session. The tracker yaw calibration can confuse left and right when hands are crossed or turn independently of the player. Hardware class and stillness can identify a spare headset.</p></section></main><script>
+function showEvidence(){
+  const row=document.getElementById(location.hash.slice(1));
+  if(!row)return;
+  for(let p=row.parentElement;p;p=p.parentElement)if(p.tagName==='DETAILS')p.open=true;
+  row.scrollIntoView({block:'center'});
+}
+addEventListener('hashchange',showEvidence);
+showEvidence();
+document.getElementById('theme').onclick=()=>{
+const e=document.documentElement;
+const dark=e.dataset.theme?e.dataset.theme==='dark':matchMedia('(prefers-color-scheme:dark)').matches;
+e.dataset.theme=dark?'light':'dark';
+};
+</script></body></html>

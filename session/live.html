@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live overlay replay | Walkthrough</title><link rel="icon" href="data:,"><link rel="stylesheet" href="session.css"></head>
+<body><main id="top"><nav class="top" aria-label="Walkthrough"><a href="index.html">&larr; Full session</a><a href="reports/room3d.html">3D room</a><a href="live.html">Overlay</a><a href="tour.html">App tour</a></nav>
+<header class="intro"><h1>Live overlay replay</h1>
+<p>The panel shows what the OBS Browser source drew during replay. The LIVE indicator belongs to the recording. Playback starts at a turn, 1m 50s in.</p><p class="replay-notice" role="note">These findings come from replaying a cleaned copy of the recording. Cleaning changed which brief tracking loss stood out.</p></header>
+<div class="stage"><canvas aria-label="Recorded tracker positions, coverage rays and tracking alerts" width="760" height="552"></canvas></div>
+<div class="controls">
+<button id="play" class="primary" disabled data-control>Play</button>
+<input type="range" id="time" aria-label="Elapsed time" min="0" max="480" value="110" step="0.01" disabled data-control>
+<output id="elapsed" for="time" aria-live="off">Loading replay&hellip;</output>
+<button id="turn" aria-pressed="false" disabled data-control>Rotate to 90&deg;</button>
+</div>
+<div class="seeks">
+<button data-seek="0" disabled data-control>Start</button>
+<button data-seek="70" disabled data-control>Standing &middot; 1m 10s</button>
+<button data-seek="110" disabled data-control>Turn &middot; 1m 50s</button>
+<button data-seek="170" disabled data-control>Dip &middot; 2m 50s</button>
+<button data-seek="280" disabled data-control>Fast movement &middot; 4m 40s</button>
+</div>
+<p class="note"><strong>Hide base stations not seen this session</strong> &middot; On during capture. Each station appears after its first sighting. The count shows how many were in view recently.</p>
+<p class="note">The first few seconds show the trackers connecting and the floor fit settling. Battery readings were removed. <a href="tour.html#obs">See the OBS setup</a>.</p>
+<noscript>Enable JavaScript to play the recording.</noscript>
+<script src="view.js"></script><script src="frames.js"></script><script src="player.js"></script>
+
+</main></body></html>
