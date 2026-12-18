@@ -114,7 +114,7 @@ what to do if parity fails and how to make a separate anonymized report.
 
 ## Use your own session
 
-Walkthrough also writes JSON for body roles (`body_roles.json`), wireless loss (`loss_map.json`), base-station coverage (`occlusion_map.json`), laser planes (`light_planes.json`), tracking diagnostics (`driver_log.json`) and activity (`timeline.json`).
+Walkthrough also writes JSON for body roles (`body_roles.json`), wireless loss (`loss_map.json`), base-station coverage (`occlusion_map.json`), laser planes (`light_planes.json`), tracking diagnostics (`driver_log.json`), activity (`timeline.json`) and the body-part map (`role_map.json`).
 
 Choose the input that matches your files.
 
@@ -138,6 +138,7 @@ Preflight reads the release's `BUILD.json` beside the executable or above its `a
 | Base-station coverage | Which station reached each device, and what might be in the way? | Recorded light hits. Shadows and blockers are modeled for Lighthouse 2.0 stations. |
 | Laser planes | Do both laser planes appear in the same half turn? | Recorded Lighthouse 2.0 hits grouped by sensor and sweep. |
 | Driver log and tracking losses | Which base had rejected light, and how long was tracking lost? | Replay states and events, plus `logs/openhouse.txt` for the current session and lighthouse lines in `steamvr/vrserver.previous.txt` for the previous session. |
+| Body-part map | Where did each body part spend time, have fewer than two bases, or start losing tracking? | Top-down 0.25 m cells per guessed role: seconds with a known position, seconds with fewer than two contributing bases, and replay tracking-loss starts at the last known position. Unvisited cells are unknown. Both totals are reconciled on the page. |
 | 3D room | Where do paths, coverage, and loss line up? | Replayed paths, base-station coverage and wireless loss in one view. Needs WebGL 2. |
 
 openhouse reconstructs the device positions during replay. Short sessions and parts of the room you did not visit leave gaps.

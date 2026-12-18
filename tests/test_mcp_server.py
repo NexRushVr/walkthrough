@@ -342,7 +342,7 @@ def test_protocol_demo_and_paging(tmp_path, monkeypatch):
             assert documented == set(tools)
             assert all(schema['type'] == 'object' and 'properties' in schema for schema in tools.values())
             assert set(tools['trim']['required']) == {'source', 'out'}
-            assert set(tools['get_section']['properties']['section']['enum']) == {*report.REPORTS, 'timeline'}
+            assert set(tools['get_section']['properties']['section']['enum']) == set(report.DATA_STEMS)
             assert all(not {'lhtool', 'root', 'show_identifiers', 'include_notes', 'include_bookmarks'}
                        & set(s['properties']) for s in tools.values())
             prompts = (await session.list_prompts()).prompts

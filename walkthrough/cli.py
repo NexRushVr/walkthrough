@@ -15,7 +15,7 @@ import numpy as np
 
 from . import anonymize as privacy
 from . import (ab, body_roles, catalog, compare, driver_log, extract, inventory, light_planes, loss_map,
-               occlusion_map, replay, room3d, timeline, timeline_page, trim, video)
+               occlusion_map, replay, role_map, room3d, timeline, timeline_page, trim, video)
 from .findings import PAGES, write_index as _write_index
 from .report import DATA_STEMS, load, lower_priority, write_json, write_page, write_report
 
@@ -124,6 +124,7 @@ def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, stdo
     section = json.loads((staged / 'driver_log.json').read_bytes())['replay']
     activity = timeline.build(cache, section, pre_roll, post_roll)
     write_report(staged, 'timeline', timeline_page.TITLE, activity, timeline_page.render(activity))
+    role_map.run(cache, staged)
     # Tie the data files to this run with a digest of the tracked positions only: independent of device
     # names, deterministic, and nothing beyond the paths a shared 3D room already shows.
     _, arrays = load(cache, 'pos')

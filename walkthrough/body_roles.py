@@ -120,9 +120,15 @@ def head_frame(info, a, valid, head):
         'yaw_offset_deg': deg(correction), 'axis': 'xyz'[axis], 'usable': bool(present)}
 
 
-def frame(info, a):
+def known_poses(a):
+    """Fresh poses inside the solved room with a usable orientation."""
     valid = good_poses(a['pos'], a['kind'], a['base_pos'])
     valid &= np.isfinite(a['quat']).all(axis=-1) & (np.linalg.norm(a['quat'], axis=-1) > .5)
+    return valid
+
+
+def frame(info, a):
+    valid = known_poses(a)
     static = [fixed(a['pos'][:, i], valid[:, i], a['motion'][:, i]) for i in range(valid.shape[1])]
     head, reason = find_head(info, a, valid, static)
     floor = find_floor(info, a['pos'], valid, head, static)

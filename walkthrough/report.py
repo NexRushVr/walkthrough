@@ -15,8 +15,11 @@ from .replay import InputError
 SCHEMA_VERSION = 7
 SCHEMA_TAG = f'<meta name="walkthrough-schema" content="{SCHEMA_VERSION}">'
 REPORTS = ('body_roles', 'loss_map', 'occlusion_map', 'light_planes', 'driver_log')
-# Every data file of a report set. The Timeline follows the same rules as the analysis reports.
-DATA_STEMS = (*REPORTS, 'timeline')
+# Data files added after the first reports. Each is checked like the analysis reports whenever it is present,
+# and required whenever its page is used.
+OPTIONAL = ('timeline', 'role_map')
+# Every data file of a report set.
+DATA_STEMS = (*REPORTS, *OPTIONAL)
 
 
 class OldReport(InputError):
@@ -31,9 +34,13 @@ def check_report(data):
     return data
 
 
-def load_timeline(folder):
-    path = folder / 'timeline.json'
+def load_optional(folder, stem):
+    path = folder / f'{stem}.json'
     return check_report(json.loads(path.read_bytes())) if path.is_file() else None
+
+
+def load_timeline(folder):
+    return load_optional(folder, 'timeline')
 
 
 def load_reports(folder, *, pages=()):
@@ -44,10 +51,11 @@ def load_reports(folder, *, pages=()):
 def load_report_set(folder, *, pages=()):
     """Validate the report set, including any finished pages that will be reused."""
     reports = [check_report(json.loads((folder / f'{stem}.json').read_bytes())) for stem in REPORTS]
-    activity = load_timeline(folder)
-    if activity is None and 'timeline.html' in pages:
+    extras = {stem: load_optional(folder, stem) for stem in OPTIONAL}
+    if any(data is None and f'{stem}.html' in pages for stem, data in extras.items()):
         raise OldReport()
-    checked = reports if activity is None else [*reports, activity]
+    activity = extras['timeline']
+    checked = [*reports, *(data for data in extras.values() if data is not None)]
     if len({(data.get('session_id'), data.get('recording')) for data in checked}) != 1:
         raise OldReport('These report files come from different sessions. Run the report again.')
     for name in pages:

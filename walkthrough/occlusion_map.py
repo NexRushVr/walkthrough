@@ -123,6 +123,12 @@ def carve(base, cells, occupied, floor):
     return candidates, rays, len(lit_cells)
 
 
+def radio_impaired(meta, r, m):
+    """Don't treat a complete or severe radio dropout as evidence about light."""
+    wire = any(link != 'wired' for link, _, _ in meta['endpoints'])
+    return (r < 5) | (m > 2*r) if wire else np.zeros(len(r), bool)
+
+
 def base_rows(info, a, valid, head, floor, station, minimum,
               hfov_deg=BASE_HFOV_DEG, vfov_deg=BASE_VFOV_DEG):
     channel = info['channels'][station]
@@ -158,11 +164,7 @@ def base_rows(info, a, valid, head, floor, station, minimum,
         else:
             have_head = np.zeros(len(pos), bool) if i != head else np.ones(len(pos), bool)
             blocked = np.zeros(len(pos), bool)
-        # Don't treat a complete or severe radio dropout as evidence about light.
-        wire = any(link != 'wired' for link, _, _ in info['metadata'][i]['endpoints'])
-        r = a['received'][indices, i]
-        m = a['missing'][indices, i]
-        poor_radio = (r < 5) | (m > 2*r) if wire else np.zeros(len(pos), bool)
+        poor_radio = radio_impaired(info['metadata'][i], a['received'][indices, i], a['missing'][indices, i])
         use = ~blocked & ~poor_radio
         weight = np.column_stack((np.ones(len(pos), int), expect, seen, expect*use, seen*use,
                                   expect*blocked, (expect-seen)*blocked, expect*poor_radio*~blocked,

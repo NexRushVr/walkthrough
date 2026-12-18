@@ -4,14 +4,15 @@ from html import escape
 
 from .light_planes import LH2_REQUIRED, MIN_PAIRS, MIN_SWEEPS, base_name
 from .occlusion_map import MIN_EXPECTED, SHADOW_MAX
-from .report import SCHEMA_TAG, STYLE, load_report_set, load_reports, write_page
+from .report import SCHEMA_TAG, STYLE, load_optional, load_report_set, load_reports, write_page
+from .role_map import summary as role_map_summary
 from .timeline_page import summary as timeline_summary
 
 
 PAGES = (('body_roles.html', 'Body roles'), ('loss_map.html', 'Wireless loss'),
          ('occlusion_map.html', 'Base-station coverage'), ('room3d.html', '3D room viewer'),
          ('light_planes.html', 'Laser planes'), ('driver_log.html', 'Driver log and tracking losses'),
-         ('timeline.html', 'Timeline'))
+         ('timeline.html', 'Timeline'), ('role_map.html', 'Body-part map'))
 
 FINDING = 'Finding'
 CLEAR = 'No finding'
@@ -229,9 +230,12 @@ def index_header(body):
 
 def write_index(path, recording, note=None):
     reports, timeline = load_report_set(path.parent)
+    layer = load_optional(path.parent, 'role_map')
     line = f'<p>{timeline_summary(timeline)}</p>' if timeline else ''
-    links = ''.join(f'<li><a href="{name}">{title}</a></li>' for name, title in PAGES
-                    if timeline or name != 'timeline.html')
+    if layer:
+        line += f'<p>{escape(role_map_summary(layer))}</p>'
+    absent = {'timeline.html': timeline is None, 'role_map.html': layer is None}
+    links = ''.join(f'<li><a href="{name}">{title}</a></li>' for name, title in PAGES if not absent.get(name))
     warning = f'<p class="warn">{escape(note)}</p>\n' if note else ''
     rows = []
     for finding, device, role_link in summarize(*reports):

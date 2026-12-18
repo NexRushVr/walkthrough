@@ -63,11 +63,12 @@ def member_hash(path):
 def report_set(folder):
     """Require five physical data files with an actual shared session ID.
 
-    As in report.load_report_set, a Timeline is checked like the others whenever it is present.
-    Reports made before the Timeline existed still read.
+    As in report.load_report_set, a Timeline or body-part map is checked like the others whenever it is present.
+    Reports made before they existed still read.
     """
-    timeline = folder / 'timeline.json'
-    present = [name for name in DATA if name != timeline.name or timeline.exists() or timeline.is_symlink()]
+    optional = {folder / f'{stem}.json' for stem in report.OPTIONAL}
+    present = [name for name in DATA if folder / name not in optional or (folder / name).exists()
+               or (folder / name).is_symlink()]
     if not all(replay._physical_entry(folder / name, stat.S_ISREG) for name in present):
         raise report.OldReport()
     try:

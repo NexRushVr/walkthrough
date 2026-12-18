@@ -6,12 +6,12 @@ import json
 from imgui_bundle import IM_COL32, imgui, implot
 import numpy as np
 
-from walkthrough import timeline, timeline_page
+from walkthrough import role_map, timeline, timeline_page
 from walkthrough.anonymize import ROOM_DATA
 from walkthrough.findings import CLOCKS, FINDING, PAGES, summarize
 from walkthrough.light_planes import LH2_REQUIRED
 from walkthrough.loss_map import UNMEASURED
-from walkthrough.report import check_report, load_report_set, pct
+from walkthrough.report import check_report, load_optional, load_report_set, pct
 
 from . import sessions, theme, view3d
 
@@ -25,6 +25,7 @@ class PanelData:
     timelines: dict
     summary: list
     activity: dict
+    roles: dict
 
     @classmethod
     def load(cls, result):
@@ -43,7 +44,7 @@ class PanelData:
                              for _, received, missing in bins], dtype=float)
             timelines[serial] = seconds, loss
         summary = summarize(body, radio, coverage, planes, driver)
-        return cls(body, radio, coverage, room, timelines, summary, activity)
+        return cls(body, radio, coverage, room, timelines, summary, activity, load_optional(result.out, 'role_map'))
 
 
 def _table(name, columns, rows):
@@ -168,6 +169,26 @@ def body(app):
         ))
     if imgui.button('Open body report'):
         app.open_report('body_roles.html')
+
+
+def body_map(app):
+    data = app.data.roles
+    imgui.text_wrapped('Per body role: seconds with a known position, seconds with fewer than two contributing base '
+                       'stations, and replay tracking-loss starts placed by last known position. Cells never visited '
+                       'are unknown. Roles are guesses unless confirmed. Times for a role add up over all of its devices, '
+                       'so they can exceed the session length, and rates are per occupied device-minute.')
+    if not data['coverage_measured']:
+        imgui.text_wrapped(f'Coverage was not measured: no recorded light. {LH2_REQUIRED}')
+    elif data['base_count'] == 1:
+        imgui.text_colored(theme.WARN, 'One base station: every measured second counts as weak coverage.')
+    _table('body-map', ('Role', 'Devices', 'Dwell (s)', 'Cells', 'Weak (s) of measured', 'Loss starts', 'Per device-minute'),
+           [[str(item).replace('\u2014', '-') for item in row] for row in role_map.role_rows(data)])
+    imgui.spacing()
+    imgui.separator_text('Totals check')
+    for line in role_map.checks(data):
+        imgui.text_wrapped(line.replace('<strong>', '').replace('</strong>', ''))
+    if imgui.button('Open body-part map'):
+        app.open_report('role_map.html')
 
 
 def radio(app):
@@ -334,6 +355,7 @@ TABS = {
     'Overview': overview,
     'Timeline': activity,
     'Body': body,
+    'Body map': body_map,
     'Wireless loss': radio,
     'Base stations': base_stations,
     '3D room': view3d.draw,
@@ -344,7 +366,7 @@ TABS = {
 
 
 def draw(app):
-    if app.data is None and app.tab in {'Timeline', 'Body', 'Wireless loss', 'Base stations', '3D room'}:
+    if app.data is None and app.tab in {'Timeline', 'Body', 'Body map', 'Wireless loss', 'Base stations', '3D room'}:
         imgui.text_disabled('Open a recording or bug report on Overview to see results.')
     else:
         TABS[app.tab](app)

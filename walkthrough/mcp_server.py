@@ -33,7 +33,7 @@ from . import timeline as activity, trim as cutting
 from .report import REPORTS
 
 
-Section = Literal['body_roles', 'loss_map', 'occlusion_map', 'light_planes', 'driver_log', 'timeline']
+Section = Literal[report.DATA_STEMS]  # every report data file, the optional pages included
 # Keep indices and recording microseconds within the exact JSON client integer range.
 Index = Annotated[int, Field(ge=1, le=2**53 - 1)]
 Seconds = Annotated[float, Field(ge=0, le=(2**53 - 1) / 1e6, allow_inf_nan=False)]
@@ -352,7 +352,11 @@ def _roster(data, names):
 class Snapshot:
     private: list
     reports: list
-    timeline: dict | None
+    optional: dict  # each optional report section by stem, or None when the report predates it
+
+    @property
+    def timeline(self):
+        return self.optional['timeline']
 
 
 def _snapshot(directory, anonymous):
@@ -377,7 +381,7 @@ def _snapshot(directory, anonymous):
                 if anonymize.SERIAL.search(path.read_text(encoding='utf-8', errors='replace')):
                     raise replay.InputError('A device or receiver identifier remains. Rebuild the report.')
             reports = inventory.report_set(staging)
-        return Snapshot(private, reports, report.load_timeline(staging))
+        return Snapshot(private, reports, {stem: report.load_optional(staging, stem) for stem in report.OPTIONAL})
 
 
 # The shared modules word some messages for the CLI. Name the MCP parameters and the server's own launch
@@ -848,7 +852,11 @@ def _server(paths, anonymous, jobs, wire=None):
         """Page one JSON report section. Pass the stem without .json. No HTML is read."""
         if section == 'timeline':
             return load(report, True).timeline
-        return load(report).reports[REPORTS.index(section)]
+        if section in REPORTS:
+            return load(report).reports[REPORTS.index(section)]
+        if (data := load(report).optional[section]) is None:
+            raise replay.InputError(f'This report has no {section} section. Build a fresh report.')
+        return data
 
     @tool
     def timeline(report: str, cursor: str | None = None):

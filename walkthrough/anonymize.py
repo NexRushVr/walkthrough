@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import re
 
-from . import body_roles, driver_log, findings, light_planes, loss_map, occlusion_map, room3d, timeline_page
+from . import body_roles, driver_log, findings, light_planes, loss_map, occlusion_map, role_map, room3d, timeline_page
 from .report import html_page, verifies, write_json, write_page
 
 SERIAL = re.compile(r'LH[RB]-[0-9A-Z_-]+|OHDG-[0-9A-Z_-]*', re.IGNORECASE)
@@ -208,6 +208,8 @@ def apply(out_dir, mapping, *, shared_recording=None, data=None):
 
     if (out / 'timeline.html').exists() and 'timeline' not in documents:
         raise ValueError('Timeline data missing. Rebuild the report before sharing.')
+    if (out / 'role_map.html').exists() and 'role_map' not in documents:
+        raise ValueError('Body-part map data missing. Rebuild the report before sharing.')
     _render_pages(out, documents)
     path = room_path
     if room is not None:
@@ -246,6 +248,7 @@ def _render_pages(out, documents):
         'light_planes': (light_planes.TITLE, light_planes.render),
         'loss_map': (loss_map.TITLE, lambda data: loss_map.render(data, short_stations=False)),
         'occlusion_map': (occlusion_map.TITLE, lambda data: occlusion_map.render(data, short_stations=False)),
+        'role_map': (role_map.TITLE, lambda data: role_map.render(data, short_stations=False)),
     }
     for stem, (title, render) in renderers.items():
         path = out / f'{stem}.html'
