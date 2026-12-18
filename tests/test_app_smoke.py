@@ -64,6 +64,58 @@ def test_app_smoke(tmp_path, capsys, analysis, monkeypatch):
     assert wrapped == [pytest.approx(theme.WARN)] * 3
 
 
+def test_report_schema_gate_for_app_overview_share_and_room(tmp_path, analysis, monkeypatch):
+    pytest.importorskip('imgui_bundle')
+    from walkthrough import findings, report, room3d
+    from walkthrough.app import share
+    from walkthrough.app.demo import make_result
+    from walkthrough.app.main import App
+    from walkthrough.app.panels import PanelData
+
+    cli, _, scratch, _, _ = analysis
+    result = make_result(tmp_path)
+    app = App(tmp_path, scratch, anonymize=True)
+    app.load(result)
+    assert app.data and app.data.timelines
+    assert all(json.loads(path.read_bytes())['schema_version'] == report.SCHEMA_VERSION
+               for path in result.out.glob('*.json'))
+    path = result.out / 'loss_map.json'
+    radio = json.loads(path.read_bytes())
+    del radio['schema_version']
+    path.write_text(json.dumps(radio), encoding='utf-8')
+    message = 'Incompatible Walkthrough report. Run the report again.'
+    app.load(result)
+    assert app.error and app.status == message and app.result is app.data is None
+    monkeypatch.setattr(share, 'find_edge', lambda: pytest.fail('started export'))
+    dest = tmp_path / 'destination'
+    page = tmp_path / 'rebuilt.html'
+    calls = [lambda: PanelData.load(result), lambda: findings.load_summary(result.out),
+             lambda: room3d.run(tmp_path / 'cache.npz', page, analysis_dir=result.out)]
+    for synthetic, anonymous in [(False, False), (False, True), (True, False)]:
+        saved = replace(result, synthetic=synthetic, anonymized=anonymous)
+        calls.append(lambda saved=saved: share.export(saved, dest, scratch))
+    for call in calls:
+        with pytest.raises(report.OldReport) as caught:
+            call()
+        assert str(caught.value) == cli.error_message(caught.value, True, sharing=True) == message
+    assert not dest.exists() and not page.exists()
+
+
+def test_mixed_report_set_rejects_stale_copies(tmp_path, analysis):
+    pytest.importorskip('imgui_bundle')
+    from walkthrough import findings, report
+    from walkthrough.app import share
+    from walkthrough.app.demo import make_result
+
+    result = make_result(tmp_path)
+    result.index.write_text('<p>No finding</p>', encoding='utf-8')
+    with pytest.raises(report.OldReport):
+        share.export(result, tmp_path / 'dest', tmp_path)
+    (result.out / 'driver_log.json').write_text('{}', encoding='utf-8')
+    with pytest.raises(report.OldReport):
+        findings.load_summary(result.out)
+
+
 @pytest.mark.parametrize(('names', 'message'), [
     (['a.lhraw', 'b.lhraw'], 'Drop one bug-report zip, or one recording together with its roommap.json.'),
     (['unsupported.txt'], 'Select an .lhraw, .lhraw.gz or bug-report .zip.'),
@@ -181,9 +233,74 @@ def test_app_worker(tmp_path, analysis, room_source):
     assert app.status == (note or 'Reports ready')
     assert app.fraction == 1
     assert app.result.index.is_file()
+    assert any('Recording duration' in check for check in app.checks)
+    assert any('GB free' in check for check in app.checks)
+    assert any({'adjacent': 'beside', 'dropped': 'selected with', 'saved': 'Warning!'}[room_source]
+               in check for check in app.checks)
+    assert app.data.summary
     assert len(app.data.body['devices']) == 2
     if room_source == 'dropped':
         assert [base['position'] for base in app.data.room['bases'].values()] == [[.5, 2, 0]]
+
+
+def test_failed_load_clears_previous_report(tmp_path, analysis):
+    pytest.importorskip('imgui_bundle')
+    from walkthrough.app.main import App
+
+    _, _, scratch, source, tool = analysis
+    app = App(tmp_path / 'results', scratch)
+    app.lhtool = tool
+    app.start_recording(source)
+    wait_for_worker(app)
+    assert app.data.summary and app.result.index.is_file()
+    app.shared_path = tmp_path / 'previous'
+    app.start_recording(tmp_path / 'missing.zip')
+    wait_for_worker(app)
+    assert app.error and 'not found' in app.status
+    assert app.result is app.data is app.shared_path is None
+    assert not any('Recording duration' in check for check in app.checks)
+
+
+def test_anonymous_app_messages(tmp_path, analysis, capsys, monkeypatch):
+    pytest.importorskip('imgui_bundle')
+    pytest.importorskip('websocket')
+    from walkthrough.app import share
+    from walkthrough.app.main import App
+
+    secret = 'PrivateName-LHR-ABCDEF01'
+    private = tmp_path / secret
+    source, tool = replay_inputs(private)
+    app = App(private / 'reports', private / 'scratch', anonymize=True)
+    app.lhtool = tool
+    app.start_recording(source)
+    wait_for_worker(app)
+    assert not app.error and app.data.body['recording'] == 'Shared session'
+    assert any('Recording duration' in check for check in app.checks)
+    assert str(tmp_path) not in ' '.join(app.checks)
+    assert not app.data.timelines['Tracker 2'][1].size
+    assert all(not row.target.startswith('loss_map') for row, _, _ in app.data.summary)
+    monkeypatch.setattr(share, 'find_edge', lambda: tool)
+
+    def fail(*args):
+        raise OSError(secret)
+
+    monkeypatch.setattr(share, '_render_pngs', fail)
+    app._start_share(private / 'share')
+    wait_for_worker(app)
+    assert 'PNG' in app.status and secret not in app.status
+    assert app.shared_path.is_dir()
+    monkeypatch.setattr(share, 'export', fail)
+    app._start_share(private)
+    wait_for_worker(app)
+    assert app.error and secret not in app.status and app.result is not None
+    app.open_folder(private / 'missing')
+    assert app.error and secret not in app.status
+    app.reflections = private / secret
+    app.start_recording(source)
+    wait_for_worker(app)
+    assert app.error and secret not in app.status and app.data is None
+    console = capsys.readouterr()
+    assert str(tmp_path) not in console.out + console.err
 
 
 def test_cancel_replay_subprocess(tmp_path, analysis):
@@ -200,6 +317,21 @@ def test_cancel_replay_subprocess(tmp_path, analysis):
     assert marker.is_file() and not out.exists() and not list(scratch.iterdir())
 
 
+def test_desktop_evidence_link(tmp_path, analysis, monkeypatch):
+    pytest.importorskip('websocket')
+    from walkthrough.app import share
+    from walkthrough.app.main import App
+
+    cli, _, scratch, _, _ = analysis
+    app = App(tmp_path, scratch)
+    app.result = cli.RunResult(tmp_path, tmp_path / 'index.html', None)
+    opened = []
+    monkeypatch.setattr(share, 'find_edge', lambda: tmp_path / 'example.exe')
+    monkeypatch.setattr(share.subprocess, 'Popen', lambda args, **kwargs: opened.append(args[-1]))
+    app.open_report('driver_log.html#replay-loss-0')
+    assert opened == [(tmp_path / 'driver_log.html').as_uri() + '#replay-loss-0']
+
+
 def test_progress_cancel_before_writing(tmp_path, analysis):
     cli, replay, scratch, source, tool = analysis
     seen = []
@@ -211,9 +343,12 @@ def test_progress_cancel_before_writing(tmp_path, analysis):
     with pytest.raises(replay.RunCancelled):
         cli.run_all(source, out, False, progress, lambda: bool(seen and seen[-1][0] == 'Writing reports'),
                     lhtool=tool, scratch_dir=scratch)
-    assert [stage for stage, _ in seen] == ['Opening recording', 'Replaying recording', 'Extracting tracking data',
-                                           'Analyzing body roles', 'Analyzing wireless loss',
-                                           'Analyzing base station coverage', 'Building 3D room', 'Writing reports']
+    stages = [stage for stage, _ in seen]
+    assert stages[0] == 'Opening recording'
+    assert stages[stages.index('Replaying recording'):] == [
+        'Replaying recording', 'Extracting tracking data', 'Analyzing body roles', 'Analyzing wireless loss',
+        'Analyzing base station coverage', 'Building 3D room', 'Checking laser planes and driver events',
+        'Summarizing symptoms', 'Writing reports']
     assert sorted({fraction for _, fraction in seen}) == [fraction for _, fraction in seen]
     assert not out.exists() and not list(scratch.iterdir())
 
@@ -238,3 +373,79 @@ def test_share_when_edge_missing(tmp_path, monkeypatch, analysis):
         assert 'synthetic-room' not in text and 'TEST-RADIO-A' not in text
         assert 'Shared session' in text
     assert {file.name: file.read_bytes() for file in result.out.iterdir()} == before
+
+
+def test_share_rebuilds_a_copied_page_with_serials(tmp_path, monkeypatch, analysis):
+    pytest.importorskip('websocket')
+    from walkthrough import anonymize
+    from walkthrough.app import share
+
+    cli, replay, scratch, source, tool = analysis
+    plain = cli.run_all(source, tmp_path / 'plain', lhtool=tool, scratch_dir=scratch)
+    hidden = cli.run_all(source, tmp_path / 'hidden', True, lhtool=tool, scratch_dir=scratch)
+    assert hidden.anonymized and anonymize.SERIAL.search((plain.out / 'body_roles.html').read_text(encoding='utf-8'))
+    # A normal page copied into an anonymized report must not reach the bundle.
+    (hidden.out / 'body_roles.html').write_bytes((plain.out / 'body_roles.html').read_bytes())
+    monkeypatch.setattr(share, 'find_edge', lambda: None)
+    exported = share.export(hidden, tmp_path / 'share', scratch)
+    for page in exported.out.iterdir():
+        assert not anonymize.SERIAL.search(page.read_text(encoding='utf-8')), page.name
+
+
+def test_share_rebuilds_pages_so_a_copied_page_cannot_leak_the_recording_name(tmp_path, monkeypatch, analysis):
+    pytest.importorskip('websocket')
+    from walkthrough.app import share
+
+    cli, replay, scratch, source, tool = analysis
+    plain = cli.run_all(source, tmp_path / 'plain', lhtool=tool, scratch_dir=scratch)
+    hidden = cli.run_all(source, tmp_path / 'hidden', True, lhtool=tool, scratch_dir=scratch)
+    name = 'synthetic-room'
+    assert name in (plain.out / 'light_planes.html').read_text(encoding='utf-8')
+    # A normal page with no serials but the real recording name, copied into an anonymized report.
+    (hidden.out / 'light_planes.html').write_bytes((plain.out / 'light_planes.html').read_bytes())
+    monkeypatch.setattr(share, 'find_edge', lambda: None)
+    exported = share.export(hidden, tmp_path / 'share', scratch)
+    for page in exported.out.iterdir():
+        text = page.read_text(encoding='utf-8')
+        assert name not in text and 'Shared session' in text, page.name
+
+
+def test_anonymizing_twice_changes_nothing(tmp_path, analysis):
+    import shutil
+    from walkthrough import anonymize
+
+    cli, replay, scratch, source, tool = analysis
+    hidden = cli.run_all(source, tmp_path / 'hidden', True, lhtool=tool, scratch_dir=scratch)
+    again = tmp_path / 'again'
+    shutil.copytree(hidden.out, again)
+    anonymize.apply(again, {}, shared_recording='Shared session')
+    for path in hidden.out.glob('*.json'):
+        first, second = (json.loads(p.read_bytes()) for p in (path, again / path.name))
+        first['recording'] = second['recording']
+        for field in ('inputs', 'driver_sidecar', 'receiver_log'):
+            first.pop(field, None)
+        assert first == second, path.name
+
+
+def test_share_refuses_report_files_from_different_sessions(tmp_path, monkeypatch, analysis):
+    pytest.importorskip('websocket')
+    from walkthrough.app import share
+    from walkthrough.report import OldReport
+
+    cli, replay, scratch, source, tool = analysis
+    from walkthrough.app.demo import make_result
+
+    one = cli.run_all(source, tmp_path / 'one', True, lhtool=tool, scratch_dir=scratch)
+    demo = make_result(tmp_path / 'demo')
+    monkeypatch.setattr(share, 'find_edge', lambda: None)
+    body = one.out / 'body_roles.json'
+    original = body.read_bytes()
+    # A file from another session (the demo), then the same file with only its session id changed.
+    body.write_bytes((demo.out / 'body_roles.json').read_bytes())
+    with pytest.raises(OldReport, match='different sessions'):
+        share.export(one, tmp_path / 'share', scratch)
+    data = json.loads(original)
+    data['session_id'] = '0' * 16
+    body.write_text(json.dumps(data), encoding='utf-8')
+    with pytest.raises(OldReport, match='different sessions'):
+        share.export(one, tmp_path / 'share', scratch)

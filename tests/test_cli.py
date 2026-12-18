@@ -19,13 +19,39 @@ class Page(HTMLParser):
         super().__init__()
         self.tags = set()
         self.links = []
+        self.nav = []
+        self.in_nav = False
+        self.ids = set()
         self.feed(path.read_text(encoding='utf-8'))
         self.close()
 
     def handle_starttag(self, tag, attrs):
         self.tags.add(tag)
+        if tag == 'nav':
+            self.in_nav = True
+        if 'id' in dict(attrs):
+            self.ids.add(dict(attrs)['id'])
         if tag == 'a':
             self.links.append(dict(attrs).get('href'))
+            if self.in_nav:
+                self.nav.append(self.links[-1])
+
+    def handle_endtag(self, tag):
+        if tag == 'nav':
+            self.in_nav = False
+
+
+def check_links(out):
+    index = Page(out / 'index.html')
+    assert index.nav == list(PAGES)
+    targets = {}
+    for link in index.links:
+        name, marker, fragment = link.partition('#')
+        assert name in PAGES
+        if marker:
+            if name not in targets:
+                targets[name] = Page(out / name).ids
+            assert fragment in targets[name], link
 
 
 @pytest.fixture
@@ -54,7 +80,7 @@ def test_run_synthetic_end_to_end(run_cli, tmp_path):
     out = tmp_path / 'report'
     assert run(out) == 0
     assert {page.name for page in out.glob('*.html')} == {'index.html', *PAGES}
-    assert Page(out / 'index.html').links == list(PAGES)
+    check_links(out)
     for name in ('index.html', *PAGES):
         assert {'html', 'title', 'body'} <= Page(out / name).tags
     room = (out / 'room3d.html').read_text(encoding='utf-8')
@@ -118,7 +144,7 @@ def test_zip_run_keeps_scratch(run_cli, tmp_path):
         bundle.write(recording.with_name('roommap.json'), 'config/roommap.json')
     out = tmp_path / 'report'
     assert run(out, '--keep-scratch', source=archive) == 0
-    assert Page(out / 'index.html').links == list(PAGES)
+    check_links(out)
     assert len(list(scratch.rglob('cache.npz'))) == 1
     assert len(list(scratch.rglob('trace.jsonl'))) == 1
 
@@ -133,3 +159,129 @@ def test_room_guard_leaves_no_pages(run_cli, tmp_path, monkeypatch, capsys):
     assert run(out) == 1
     assert 'changed during the replay: stop and check' in capsys.readouterr().err
     assert not out.exists()
+
+
+@pytest.mark.parametrize('problem,action', [
+    ('map', 'missing config/roommap.json'),
+    ('recording', 'missing recording/'),
+    ('old', 'This tool is older'),
+    ('space', 'GB free'),
+    ('output', 'check-03'),
+    ('steamvr', 'Exit SteamVR'),
+])
+def test_preflight_stops_before_replay(run_cli, tmp_path, monkeypatch, capsys, problem, action):
+    from walkthrough import replay
+
+    run, recording, scratch = run_cli
+    source = tmp_path / 'report.zip'
+    out = tmp_path / 'check'
+    with zipfile.ZipFile(source, 'w') as z:
+        if problem != 'recording':
+            z.write(recording, 'recording/example.lhraw')
+        if problem != 'map':
+            z.write(recording.with_name('roommap.json'), 'config/roommap.json')
+        z.writestr('info.txt', 'openhouse 3.10.0-abcdef0')
+    if problem == 'old':
+        recording.with_name('BUILD.json').write_text('{"version":"3.9.0"}')
+    if problem == 'space':
+        usage = replay.shutil.disk_usage(tmp_path)._replace(free=0)
+        monkeypatch.setattr(replay.shutil, 'disk_usage', lambda path: usage)
+    if problem == 'output':
+        out.mkdir()
+        (out / 'loss_map.json').write_text('{}')  # a folder holding report files is refused
+        out.with_name('check-02').mkdir()
+        (out.with_name('check-02') / 'loss_map.json').write_text('{}')
+    if problem == 'steamvr':
+        monkeypatch.setattr(replay, '_vrserver_running', lambda: True)
+    monkeypatch.setattr(replay, 'run', lambda *a, **k: pytest.fail('replay started'))
+    assert run(out, source=source) == 1
+    error = capsys.readouterr().err
+    assert action in error
+    if problem == 'old':
+        assert '3.9.0' in error and '3.10.0' in error and replay.RELEASES in error
+        assert run(out, '--anonymize', source=source) == 1
+        anonymous = capsys.readouterr().err
+        assert action in anonymous and 'abcdef0' not in anonymous and str(tmp_path) not in anonymous
+    assert not (out / 'index.html').exists() and not list(scratch.iterdir())
+
+
+def test_preflight_success_order_and_explicit_room(run_cli, tmp_path, capsys, monkeypatch):
+    from walkthrough import cli
+
+    run, recording, _ = run_cli
+    opened = []
+    monkeypatch.setattr(cli.os, 'startfile', opened.append, raising=False)
+    recording.with_name('BUILD.json').write_text('{"version":"3.10.0","source_commit":"abcdef0"}')
+    folder = tmp_path / 'check'
+    assert run(folder, '--room', str(recording.with_name('roommap.json')), '--open-index') == 0
+    assert opened == [folder / 'index.html']
+    output = capsys.readouterr()
+    before, after = output.err.split('Replaying recording', 1)
+    for field in ('SteamVR is closed', 'selected with recording', '3.10.0 (abcdef0)', 'Recording duration',
+                  'GB free', 'replay copies'):
+        assert field in before
+    assert 'Summarizing symptoms' in after and 'Open index' in output.out
+
+
+def test_missing_tool_recovery(run_cli, tmp_path, capsys, monkeypatch):
+    from walkthrough import replay
+
+    run, recording, _ = run_cli
+    monkeypatch.setattr(replay, 'run', lambda *a, **k: pytest.fail('replay started'))
+    assert run(tmp_path / 'check', '--lhtool', str(tmp_path / 'absent.exe')) == 1
+    error = capsys.readouterr().err
+    assert 'Browse' in error and replay.RELEASES in error
+
+
+def test_anonymous_console_and_progress(run_cli, tmp_path, capsys, monkeypatch):
+    from walkthrough import cli, replay
+
+    private = tmp_path / 'PrivateName-LHR-ABCDEF01'
+    recording, tool = replay_inputs(private)
+    out = private / 'report'
+    scratch = private / 'scratch'
+    args = ['run', str(recording), '--out', str(out), '--scratch-dir', str(scratch), '--keep-scratch']
+    monkeypatch.setattr(replay, '_downloaded_lhtool', lambda _: tool)
+    monkeypatch.setenv('PATH', '')
+    monkeypatch.delenv('ProgramFiles', raising=False)
+    monkeypatch.delenv('ProgramFiles(x86)', raising=False)
+    monkeypatch.delenv('OPENHOUSE_HOME', raising=False)
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: private))
+    opened = []
+    monkeypatch.setattr(cli.os, 'startfile', opened.append, raising=False)
+    assert cli.main([*args, '--anonymize', '--open-index']) == 0
+    assert opened == [out / 'index.html']
+    console = capsys.readouterr()
+    assert 'index.html' in console.out
+    assert 'beside recording' in console.err and 'Reports ready' in console.err
+    assert str(tmp_path) not in console.out + console.err
+    assert 'PrivateName' not in console.out + console.err and 'LHR-' not in console.out + console.err
+    assert list(scratch.rglob('cache.npz'))
+    assert cli.main([*args, '--anonymize']) == 1
+    console = capsys.readouterr()
+    assert '--out' in console.err and str(tmp_path) not in console.out + console.err
+    assert cli.main([*args, '--out', str(private / 'local')]) == 0
+    console = capsys.readouterr()
+    assert str(tool) in console.err and str(private / 'local' / 'index.html') in console.out
+
+
+def test_anonymous_errors_hide_external_diagnostics(run_cli, tmp_path, capsys):
+    run, recording, _ = run_cli
+    secret = 'PrivateName-OHDG-ABCDEF01'
+    tool = recording.with_name('failure.py')
+    tool.write_text(f'import sys\nsys.exit("{secret}")\n', encoding='utf-8')
+    out = tmp_path / 'report'
+    for options in (['--lhtool', str(tool)], ['--reflections', str(tmp_path / secret)]):
+        assert run(out, '--anonymize', *options) == 1
+        console = capsys.readouterr()
+        assert 'walkthrough:' in console.err
+        assert secret not in console.out + console.err and str(tmp_path) not in console.out + console.err
+    assert run(out, '--lhtool', str(tool)) == 1
+    assert secret in capsys.readouterr().err
+
+
+def test_anonymous_argument_errors_hide_unexpected_paths(run_cli, tmp_path, capsys):
+    run, _, _ = run_cli
+    with pytest.raises(SystemExit) as stopped:
+        run(tmp_path / 'report', '--anonymize', str(tmp_path / 'PrivateName'))
+    assert stopped.value.code == 2 and 'PrivateName' not in capsys.readouterr().err

@@ -3,16 +3,20 @@
 import argparse
 from contextlib import ExitStack
 from dataclasses import dataclass
+import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
 from tempfile import TemporaryDirectory, gettempdir, mkdtemp
 
+import numpy as np
+
 from . import anonymize as privacy
 from . import ab, body_roles, driver_log, extract, light_planes, loss_map, occlusion_map, replay, room3d, video
 from .findings import PAGES, write_index as _write_index
-from .report import load, lower_priority
+from .report import REPORTS, load, lower_priority
 
 
 OUTPUT_FILES = ('body_roles.json', 'loss_map.json', 'occlusion_map.json', 'light_planes.json', 'driver_log.json',
@@ -27,11 +31,46 @@ class RunResult:
     share_labels: dict[str, str] | None = None
     synthetic: bool = False
     room_note: str | None = None
+    anonymized: bool = False
+
+
+def argument_parser(argv, **kwargs):
+    # argparse can echo unrecognized arguments before it returns a namespace.
+    if '--anonymize' not in (sys.argv[1:] if argv is None else argv):
+        return argparse.ArgumentParser(**kwargs)
+
+    class AnonymousParser(argparse.ArgumentParser):
+        def error(self, message):
+            super().error('Invalid arguments. See --help for usage.')
+
+    return AnonymousParser(**kwargs)
+
+
+def error_message(error, anonymize, *, sharing=False):
+    """Never interpolate OS errors, decoder text or tool output into anonymous messages."""
+    if not (anonymize or sharing) or isinstance(error, replay.InputError):
+        return str(error)
+    if sharing:
+        return 'Share failed. Check the report and choose a writable local export folder.'
+    if isinstance(error, replay.SteamVRRunning):
+        return replay.STEAMVR_MESSAGE
+    if isinstance(error, replay.RoomChanged):
+        return 'The saved room changed during replay. Stop and check the room map.'
+    if isinstance(error, replay.InsufficientSpace):
+        return 'Insufficient scratch space. Choose a drive with more space using --scratch-dir or Advanced.'
+    if isinstance(error, replay.LHToolError):
+        return error.recovery
+    if isinstance(error, FileExistsError):
+        return 'Output already exists. Choose a new folder with --out.'
+    if isinstance(error, FileNotFoundError):
+        return 'File not found. Check the recording, room map, replay tool and any optional inputs.'
+    if isinstance(error, OSError):
+        return 'File access failed. Check local read and write permissions and available space.'
+    return 'Could not build the anonymous report. Check the inputs or export a fresh recording.'
 
 
 def _publish(staged, out):
-    # Create only the named deliverables. Existing unrelated files can stay in OUT.
-    out.mkdir(parents=True, exist_ok=True)
+    out.mkdir(parents=True, exist_ok=_empty_dir(out))
     created = []
     try:
         for name in OUTPUT_FILES:
@@ -45,34 +84,57 @@ def _publish(staged, out):
         raise
 
 
+def _empty_dir(path):
+    """A real folder holding none of the report files, as the published version accepted."""
+    return path.is_dir() and not path.is_symlink() and not any((path / name).exists() for name in OUTPUT_FILES)
+
+
 def _check_output(out):
-    if out.exists() and not out.is_dir():
-        raise FileExistsError(f'Choose an output directory: {out}')
-    if any((out / name).exists() or (out / name).is_symlink() for name in OUTPUT_FILES):
-        raise FileExistsError(f'Walkthrough outputs already exist in {out}. Choose a different --out directory.')
+    if _empty_dir(out):
+        return  # An existing folder without report files is fine, as in the published version.
+    if out.exists() or out.is_symlink():
+        number = 2
+        while True:
+            fresh = out.parent / f'{out.name or "report"}-{number:02d}'
+            if not fresh.exists() and not fresh.is_symlink():
+                raise FileExistsError(f'Output already exists at {out}. Try --out "{fresh}".')
+            number += 1
 
 
-def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, result=None):
+def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, stdout=None, current_log=None,
+                    anonymize=False, demo_route=None):
     stage('Analyzing body roles', 0.70)
     body_roles.run(cache, staged)
     stage('Analyzing wireless loss', 0.76)
     if log is not None and log.suffix.lower() == '.gz':
-        loss_path = loss_map.run(cache, staged, log)
+        loss_path = loss_map.run(demo_route or cache, staged, log)
     else:
         loss_path = loss_map.run(cache, staged, receiver_log=log)
     stage('Analyzing base station coverage', 0.82)
     occlusion_map.run(cache, staged)
     stage('Building 3D room', 0.90)
-    room3d.run(cache, staged / 'room3d.html', reflections=reflections, analysis_dir=staged)
+    room3d.run(cache, staged / 'room3d.html', reflections=reflections, analysis_dir=staged,
+               verbose=inputs is not None and not anonymize)
     info, _ = load(cache)
+    stage('Checking laser planes and driver events', .92)
     light_planes.run(cache, staged, info['recording'], inputs.info if inputs else None)
-    driver_log.run(cache, staged, info['recording'], inputs, result)
+    driver_log.run(cache, staged, info['recording'], inputs=inputs, stdout=stdout, current_log=current_log)
+    # Tie the five data files to this run with a digest of the tracked positions only: independent of device
+    # names, deterministic, and nothing beyond the paths a shared 3D room already shows.
+    _, arrays = load(cache, 'pos')
+    session = hashlib.sha256(np.ascontiguousarray(arrays['pos']).tobytes()).hexdigest()[:16]
+    for stem in REPORTS:
+        path = staged / f'{stem}.json'
+        data = json.loads(path.read_bytes())
+        data['session_id'] = session
+        path.write_text(json.dumps(data, allow_nan=False, separators=(',', ':')) + '\n', encoding='utf-8')
+    stage('Summarizing symptoms', .94)
     _write_index(staged / 'index.html', info['recording'], note=inputs.room_note if inputs else None)
     return privacy.build_mapping(info, json.loads(loss_path.read_bytes()))
 
 
 def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
-            lhtool=None, keep_scratch=False, reflections=None, scratch_dir=None) -> RunResult:
+            lhtool=None, keep_scratch=False, reflections=None, scratch_dir=None, room=None) -> RunResult:
     """Build reports offline. Call on_progress(stage, fraction) from the caller's thread.
 
     A true result from cancel() stops replay or prevents publication at the next stage.
@@ -86,22 +148,24 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
     stage('Opening recording', 0.0)
     out = replay._scratch_location(out)
     _check_output(out)
+    stage('New output folder selected' if anonymize else f'New output folder {out}', .005)
     parent = replay._scratch_location(gettempdir() if scratch_dir is None else scratch_dir)
     parent.mkdir(parents=True, exist_ok=True)
     with ExitStack() as cleanup:
         if keep_scratch:
             scratch = Path(mkdtemp(prefix='walkthrough-', dir=parent))
-            print(f'Scratch kept at {scratch}')
+            print('Scratch retained. Keep these files private.' if anonymize else f'Scratch kept at {scratch}')
         else:
             scratch = Path(cleanup.enter_context(TemporaryDirectory(prefix='walkthrough-', dir=parent)))
-        if not isinstance(inputs, replay.Inputs):
-            inputs = replay.intake(inputs, scratch=scratch, cancel=cancel)
-        stage('Replaying recording', 0.08)
-        result = replay.run(inputs, scratch, lhtool=lhtool, cancel=cancel)
+        inputs, tool, duration = replay.preflight(inputs, scratch, lhtool, stage, cancel, room, anonymize=anonymize)
+        result = replay.run(inputs, scratch, lhtool=tool, cancel=cancel, duration=duration, progress=stage)
         stage('Extracting tracking data', 0.55)
         cache = extract.build(inputs.recording, result)
+        if not anonymize:
+            print(f'Wrote {cache}', flush=True)
         staged = scratch / 'pages'
-        mapping = _render_reports(cache, staged, inputs.driver_log, reflections, stage, inputs=inputs, result=result)
+        mapping = _render_reports(cache, staged, inputs.driver_log, reflections, stage, inputs=inputs,
+                                  stdout=result.stdout, anonymize=anonymize)
         if anonymize:
             stage('Replacing identifiers', 0.95)
             shared_recording = 'Shared session'
@@ -112,11 +176,11 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
     if on_progress is not None:
         on_progress('Reports ready', 1.0)
     return RunResult(out, out / 'index.html', scratch if keep_scratch else None,
-                     mapping if not anonymize else None, room_note=inputs.room_note)
+                     mapping if not anonymize else None, room_note=inputs.room_note, anonymized=anonymize)
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog='walkthrough', description=__doc__)
+    parser = argument_parser(argv, prog='walkthrough', description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     video.add_command(commands)
     ab.add_command(commands)
@@ -126,10 +190,19 @@ def main(argv=None):
     run.add_argument('source', type=Path, metavar='recording|bug-report.zip')
     run.add_argument('--out', type=Path, metavar='DIR', help='report directory (default: SOURCE-walkthrough)')
     run.add_argument('--lhtool', type=Path, metavar='PATH', help='path to lhtool.exe from an openhouse release')
+    run.add_argument('--room', type=Path, help='matching roommap.json for a loose recording')
+    run.add_argument('--scratch-dir', type=Path, help='local folder for temporary replay files')
+    for command in (demo, run):
+        command.add_argument('--open-index', action='store_true', help='open the finished report on Windows')
     run.add_argument('--anonymize', action='store_true', help='replace device, base and receiver identifiers')
     run.add_argument('--keep-scratch', action='store_true', help='keep replay files and the cache in the temp folder')
     run.add_argument('--reflections', type=Path, metavar='JSON', help='optional reflections layer for the 3D viewer')
     args = parser.parse_args(argv)
+    anonymous = args.command == 'run' and args.anonymize
+
+    def progress(stage, fraction):
+        print(stage, file=sys.stderr, flush=True)
+
     try:
         if args.command == 'ab':
             return args.action(args) or 0
@@ -139,19 +212,26 @@ def main(argv=None):
         if args.command == 'demo':
             from .demo import run as run_demo
 
-            result = run_demo(args.out)
+            result = run_demo(args.out, progress)
         else:
             source_name = replay._capture_stem(args.source.name) or args.source.stem
             out = args.out or Path(f'{source_name}-walkthrough')
-            result = run_all(args.source, out, args.anonymize, lhtool=args.lhtool,
-                             keep_scratch=args.keep_scratch, reflections=args.reflections)
+            result = run_all(args.source, out, args.anonymize, progress, lhtool=args.lhtool, room=args.room,
+                             keep_scratch=args.keep_scratch, reflections=args.reflections, scratch_dir=args.scratch_dir)
     except KeyboardInterrupt:
         print('walkthrough: Cancelled.', file=sys.stderr)
         return 130
-    except (OSError, ValueError, RuntimeError) as error:
-        print(f'walkthrough: {error}', file=sys.stderr)
+    except Exception as error:
+        if not anonymous and not isinstance(error, (OSError, ValueError, RuntimeError)):
+            raise
+        print(f'walkthrough: {error_message(error, anonymous)}', file=sys.stderr)
         return 1
-    print(result.index)
+    print('Open index.html in the output folder.' if anonymous else f'Open index: {result.index}')
+    if args.open_index:
+        try:
+            os.startfile(result.index)
+        except (OSError, AttributeError):
+            print('Open index.html in your browser.', file=sys.stderr)
     return 0
 
 

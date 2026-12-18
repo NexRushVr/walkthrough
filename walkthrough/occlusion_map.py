@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from .body_roles import frame
+from .light_planes import LH2_REQUIRED
 from .report import fmt, load, lower_priority, map_svg, pct, quat_to_matrix, table, walk_voxels, write_report
 from .extract import SOB_PERIOD_TICKS
 
@@ -253,7 +254,7 @@ def projection(base, station, horiz, vertical, floor, *, short_stations=True):
 def render(data, *, short_stations=True):
     sections = []
     rows = []
-    for station, base in data['bases'].items():
+    for i, (station, base) in enumerate(data['bases'].items()):
         exp = sum(d['expected'] for d in base['devices'])
         hit = sum(d['seen'] for d in base['devices'])
         adj = sum(d['adjusted_expected'] for d in base['devices'])
@@ -284,12 +285,15 @@ def render(data, *, short_stations=True):
                            '<p>No blocker crossed by at least four distinct shadow rays passed the clearance checks.</p>')
                         + '<details><summary>Coverage counts by device</summary>'
                         + table(['Device', 'Expected', 'Seen', 'Adjusted expected', 'Adjusted seen', 'Body removed',
-                                 'Body unseen removed', 'Radio removed', 'Expected with no head pose'], dev)
+                                 'Body unseen removed', 'Radio removed', 'Expected with no head pose'], dev, f'base-{i}')
                         + '</details></section>')
     note = '' if any(base['lit_voxels'] or base['shadow_voxels'] for base in data['bases'].values()) else (
         '<p>Not enough data to classify any voxels as lit or shadowed.</p>')
+    if not any(base['active_s'] for base in data['bases'].values()):
+        note = f'<p>Not enough data to measure coverage. {LH2_REQUIRED}</p>'
     return ('<section><h2>Optical coverage</h2>' + note + '<p>Measured light hits are grouped by base, device and sweep. '
-            'At least two distinct sensors must report a hit for a sweep to be seen. Expected counts are modeled '
+            'A sweep is a half turn of the rotor. Coverage counts it as seen when at least two sensors detect light. '
+            'Seen % divides those sweeps by expected sweeps. Expected counts are modeled '
             f'from rotor cadence in 0.1-second bins where at least {data["min_facing_sensors"]} sensors face '
             f'an active base and the pose lies within the station’s ±{data["base_hfov_deg"]:g}° horizontal and '
             f'±{data["base_vfov_deg"]:g}° vertical field of view. Openhouse supplies fresh poses. Sweep timing '

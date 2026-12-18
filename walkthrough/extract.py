@@ -253,10 +253,10 @@ class Stream:
         deltas = np.diff(np.asarray(self.ticks))
         steps = deltas.copy()
         excluded = np.array(sorted(k - 1 for k in self.breaks if k < len(self.ticks)), dtype=int)
-        if len(excluded) < len(steps):
-            steps[excluded] = np.iinfo(steps.dtype).max
-        else:
-            excluded = excluded[:0]
+        if len(excluded) >= len(steps):
+            # Every interval crosses a stream restart: nothing measures the sampling, so report unmeasured.
+            return bins, unplaced, {'error': 'no sample interval without a stream restart'}
+        steps[excluded] = np.iinfo(steps.dtype).max
         middle = (len(steps) - len(excluded)) // 2
         steps.partition(middle)
         period = int(steps[middle])
@@ -602,7 +602,6 @@ def build_cache(recording, replay_result, out, wait=None):
                             missing=missing, unplaced=unplaced, motion=motion, points=pm, normals=nm,
                             seen=seen, beams=beams, base_pos=[s['pos'] for s in stations],
                             base_rot=[s['R'] for s in stations])
-    print(f'Wrote {out}', flush=True)
     return out
 
 
@@ -617,6 +616,7 @@ def main(*, priority=lower_priority):
     with replay_completion(args.replay_pid) as wait:
         replay = ReplayResult(args.trace, args.trace.with_name('roommap.json'), args.trace.with_name('stdout.jsonl'))
         build_cache(args.recording, replay, args.out, wait)
+    print(f'Wrote {args.out}', flush=True)
 
 
 if __name__ == '__main__':

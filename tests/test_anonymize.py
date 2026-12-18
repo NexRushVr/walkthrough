@@ -92,7 +92,8 @@ def room_data(out):
     return json.loads(anonymize.ROOM_DATA.search((out / 'room3d.html').read_text(encoding='utf-8'))[2])
 
 
-@pytest.mark.parametrize('name', ['LHR-ZZTRACKER', 'lhr-lower_case-9', 'VENDOR_puck.7', 'A&B<tracker>9', '31415926'])
+@pytest.mark.parametrize('name', ['LHR-ZZTRACKER', 'lhr-lower_case-9', 'VENDOR_puck.7', 'A&B<tracker>9', '31415926',
+                                  'Tracker 834921', 'Base ch 99', 'Receiver Willow'])
 def test_unusual_device_names_do_not_reach_the_reports(run_cli, tmp_path, monkeypatch, name):
     run, _, _ = run_cli
     rename(monkeypatch, device=name)
@@ -143,3 +144,35 @@ def test_leftover_identifier_stops_the_report(run_cli, tmp_path, monkeypatch):
     out = tmp_path / 'share'
     assert run(out, '--anonymize') == 1
     assert not out.exists()
+
+
+@pytest.mark.parametrize('name', ['Receiver Willow', 'Tracker 834921'])
+def test_label_shaped_receiver_names_do_not_reach_the_reports(run_cli, tmp_path, monkeypatch, name):
+    run, _, _ = run_cli
+    rename(monkeypatch, receiver=name)
+    out = tmp_path / 'share'
+    assert run(out, '--anonymize') == 0
+    for path in out.iterdir():
+        content = path.read_text(encoding='utf-8').lower()
+        assert name.lower() not in content, path.name
+
+
+@pytest.mark.parametrize('device_id', ['Tracker 834921', 'Receiver Willow'])
+def test_label_shaped_reflection_ids_are_replaced_and_survive_share(run_cli, tmp_path, monkeypatch, device_id):
+    from walkthrough.app import share
+
+    run, _, _ = run_cli
+    reflections = tmp_path / 'reflections.json'
+    reflections.write_text(json.dumps({
+        'surfaces': [{'id': 'wall', 'facing': None, 'hull_world': [[0, 0, 0], [1, 0, 0], [0, 1, 0]],
+                      'points_sample': [[0, 0, 0]]}],
+        'marks': [{'place': [0., 1., -1.], 'reflected_hits': 3, 'device_id': device_id}]}), encoding='utf-8')
+    out = tmp_path / 'share'
+    assert run(out, '--anonymize', '--reflections', str(reflections)) == 0
+    assert device_id not in (out / 'room3d.html').read_text(encoding='utf-8')
+    # Sharing anonymizes again; stamped labels stay as they are.
+    monkeypatch.setattr(share, 'find_edge', lambda: None)
+    before = room_data(out)['reflections']['hits'][-1]['device']
+    exported = share.export(cli.RunResult(out, out / 'index.html', None, anonymized=True), tmp_path / 'b', tmp_path)
+    assert device_id not in (exported.out / 'room3d.html').read_text(encoding='utf-8')
+    assert room_data(exported.out)['reflections']['hits'][-1]['device'] == before

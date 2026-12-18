@@ -10,6 +10,8 @@ from .replay import open_text
 from .report import fmt, table, write_report
 
 TITLE = 'Laser planes'
+LH2_REQUIRED = ('Laser plane and coverage checks require Lighthouse 2.0 base stations. '
+                'With 1.0 stations, use the driver log to check tracking losses.')
 BINS = 100
 PEAK_SEPARATION = 15  # bins, circular distance
 CENTROID_RADIUS = 2  # bins on either side of the smoothed maximum
@@ -70,8 +72,10 @@ def peaks(histogram, count=2):
 def classify(sweeps, rate, gap, period_s, pair_lobes, lobes):
     if sweeps < MIN_SWEEPS:
         return None, None
-    if rate < DOUBLED_FLAG or not gap:
-        return 'ok', 'ok'
+    if not gap:
+        return None, None
+    if rate < DOUBLED_FLAG:
+        return 'no_finding', 'no_finding'
     # Pairing already selects hits in a common half. Check the physical time
     # gap independently, then match the two peaks to different all-hit lobes.
     first, second = sorted(pair_lobes)
@@ -137,8 +141,11 @@ def strip(phase):
 def render(data):
     rows = data['pairs']
     if not rows:
-        return '<p>No raw Lighthouse 2.0 sweeps available for this session.</p>'
-    parts = ['<p>Each strip spans one turn from the beam word. The dashed line marks half a turn. '
+        return f'<p>Insufficient evidence. No raw Lighthouse 2.0 sweeps available for this session. {LH2_REQUIRED}</p>'
+    parts = [f'<p>A sweep is a half turn with light. A doubled sweep has at least one sensor hit twice. '
+             f'The timing check needs {MIN_SWEEPS} sweeps and {MIN_PAIRS} timed pairs. '
+             f'Below {DOUBLED_FLAG:g}% doubled sweeps there is no flag. Short episodes can still occur.</p>',
+             '<p>Each strip spans one turn from the beam word. The dashed line marks half a turn. '
              'From top to bottom, the rows show all hits, first hits and repeat hits. '
              'Each row scales to its own peak. Hover for counts.</p>',
              '<p>A plane split requires a tight gap near a third of a turn and two matching peaks in one half. '
@@ -148,8 +155,10 @@ def render(data):
     def positions(points):
         return ' / '.join(fmt(x, 3) for x in points) or '-'
 
-    for r in sorted(rows, key=lambda row: -row['doubled_sweeps_pct']):
-        label = (r['verdict'] or 'too few sweeps').replace('_', ' ')
+    for i, r in sorted(enumerate(rows), key=lambda item: -item[1]['doubled_sweeps_pct']):
+        label = (r['verdict'] or 'Insufficient evidence').replace('_', ' ')
+        if not r['verdict']:
+            label += f' (need {MIN_SWEEPS} sweeps and {MIN_PAIRS} timed pairs)'
         if r['pair_verdict'] == 'tight_pairs' and r['verdict'] == 'spread_doubles':
             label += ' | tight pairs, all-hit peaks disagree'
         if r['near_half']:
@@ -158,8 +167,9 @@ def render(data):
         station = base_name(r)
         if station.startswith('LHB-'):
             station += f' (channel {r["channel"]})'
-        parts.append(f'<section><h2>{escape(r["device"])} &middot; {escape(station)}</h2>'
+        parts.append(f'<section id="plane-{i}"><h2>{escape(r["device"])} &middot; {escape(station)}</h2>'
                      f'<p><strong>{label}</strong> &middot; {r["sweeps"]:,} sweeps &middot; '
+                     f'{r["pairs"]:,} timed pairs &middot; '
                      f'{r["doubled_sweeps_pct"]:.1f}% doubled sweeps &middot; '
                      f'{r["doubled_sensors_pct"]:.1f}% repeated sensors &middot; '
                      f'{r["doubled_hits_pct"]:.1f}% of hits on repeated sensors</p>')

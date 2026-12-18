@@ -16,6 +16,7 @@ from time import monotonic, sleep
 import websocket
 
 from walkthrough import anonymize, cli, replay
+from walkthrough.report import load_reports
 
 
 HTML = ('index.html', *(name for name, _ in cli.PAGES))
@@ -41,12 +42,13 @@ def find_edge():
     return None
 
 
-def open_page(page, scratch):
+def open_page(page, scratch, anchor=''):
     edge = find_edge()
     if edge is None:
         raise FileNotFoundError(f'Edge is unavailable. The HTML report is at {page}.')
     profile = Path(mkdtemp(prefix='edge-view-', dir=scratch))
-    subprocess.Popen([str(edge), f'--user-data-dir={profile}', *EDGE_FLAGS, '--new-window', page.as_uri()],
+    uri = page.as_uri() + (f'#{anchor}' if anchor else '')
+    subprocess.Popen([str(edge), f'--user-data-dir={profile}', *EDGE_FLAGS, '--new-window', uri],
                      creationflags=replay.BELOW_NORMAL)
 
 
@@ -173,6 +175,7 @@ def _render_pngs(edge, staging, scratch, on_progress, cancel):
 
 
 def export(result, parent, scratch, on_progress=lambda *_: None, cancel=None):
+    load_reports(result.out, pages=HTML)
     parent = replay._scratch_location(parent)
     scratch = replay._scratch_location(scratch)
     scratch.mkdir(parents=True, exist_ok=True)
@@ -183,8 +186,14 @@ def export(result, parent, scratch, on_progress=lambda *_: None, cancel=None):
         for name in cli.OUTPUT_FILES:
             shutil.copyfile(result.out / name, staging / name)
         if not result.synthetic:
+            # Every time, as published: never pass a page through, even from a report marked anonymous.
             anonymize.apply(staging, result.share_labels or {}, shared_recording='Shared session')
             cli._write_index(staging / 'index.html', 'Shared session', note=result.room_note)
+            # Never trust the flag alone: a page copied in from another run must not carry identifiers out.
+            for name in cli.OUTPUT_FILES:
+                if anonymize.SERIAL.search((staging / name).read_text(encoding='utf-8', errors='replace')):
+                    raise ValueError(f'Share stopped: {name} still contains a device or receiver identifier. '
+                                     'Run the report again with --anonymize.')
 
         images, note = [], ''
         if edge := find_edge():
@@ -192,8 +201,8 @@ def export(result, parent, scratch, on_progress=lambda *_: None, cancel=None):
                 images = _render_pngs(edge, staging, scratch, on_progress, cancel)
             except replay.RunCancelled:
                 raise
-            except (OSError, RuntimeError, websocket.WebSocketException) as error:
-                note = f'PNG export unavailable: {error}'
+            except (OSError, RuntimeError, websocket.WebSocketException):
+                note = 'PNG export unavailable. Open the HTML pages in the share bundle.'
         else:
             note = 'PNGs skipped because Microsoft Edge is unavailable.'
 

@@ -7,8 +7,8 @@ from tempfile import TemporaryDirectory, gettempdir
 
 import numpy as np
 
-from . import anonymize, cli, occlusion_map, replay
-from .extract import SOB_PERIOD_TICKS
+from . import anonymize, cli, light_planes, occlusion_map, replay
+from .extract import ChannelLight, SOB_PERIOD_TICKS
 from .report import angle, quat_to_matrix, wrap
 
 
@@ -148,6 +148,51 @@ def _reflection_input(path, bases, stations, pos):
     path.write_text(json.dumps(data), encoding='utf-8')
 
 
+def _diagnostics(root, info, t, seen, kind):
+    """Plant a loss and a separate phase pattern. Run both through the real classifiers."""
+    control, foot = info['devices'][-2:]
+    info['metadata'][-2]['confirmed_role'] = 'left foot'
+    info['metadata'][-2]['demo_control'] = True
+    info['metadata'][-1]['confirmed_role'] = 'right foot'
+    start = info['capture_start']
+    during = (t >= 120) & (t < 124)
+    kind[during, -1] = 0
+    seen[during, -2:, 0] = 4
+    states = [[start, device, 'tracking'] for device in info['devices']]
+    states.extend([[start + 120, foot, 'lost'], [start + 124, foot, 'tracking']])
+    # Match the two-sensor sweep counts on channel one. Both feet have enough
+    # timed pairs. Only the right foot frequently repeats a sensor in one half.
+    channels = {}
+    for i, device in [(-2, control), (-1, foot)]:
+        light = channels[device, 0] = ChannelLight(0, light_planes.Phases())
+        for rev in range(int(seen[:, i, 0].sum())):
+            light.beam(rev * light.nominal, 0)
+            # Alternate halves for the control. Its occasional repeat stays
+            # close to the first hit instead of forming a second peak there.
+            first = .105 if device == foot else .135 + .5 * (rev % 2)
+            second = .435 if device == foot else first + .01
+            light.hit((rev + first) * light.nominal, 0, 0)
+            light.hit((rev + second) * light.nominal, 1, 0)
+            if rev % (2 if device == foot else 16) == 0:
+                light.hit((rev + second) * light.nominal, 0, 0)
+    planes = light_planes.summarize(channels, {1: info['stations'][0]})
+    station = info['stations'][0][4:]
+    stdout = root / 'demo-events.jsonl'
+    events = [(119.7, f'reacquiring on {station}'), (123.9, f'REACQUIRED base {station}')]
+    stdout.write_text(''.join(json.dumps(dict(t=start+at, serial=foot, event=event)) + '\n'
+                              for at, event in events), encoding='utf-8')
+    log = root / 'demo-log.txt'
+    log.write_text(
+        f'2000-01-01 00:00:01 {control}: coasting -> tracking\n'
+        f'2000-01-01 00:00:02 {foot}: coasting -> tracking\n'
+        f'2000-01-01 00:00:10 {foot}: coasting -> lost\n'
+        f'2000-01-01 00:00:11 {foot}: base {station}: 8 well-lit frames rejected in a row '
+        '(too few sensor rows, 2 sensor rows)\n'
+        f'2000-01-01 00:00:13 {foot}: light diagnostics (1 s): 50 frames, 5 used, 45 not used otherwise\n'
+        f'2000-01-01 00:00:15 {foot}: lost -> tracking\n', encoding='utf-8')
+    return states, planes, stdout, log
+
+
 def _make_inputs(root):
     t = np.arange(round(DURATION_S / BIN_S)) * BIN_S
     pos, quat, accel, gyro = _body(t)
@@ -189,13 +234,21 @@ def _make_inputs(root):
     cache = root / 'demo.npz'
     counts = np.where(received > 0, received, 100)
     motion = np.stack((counts, counts * accel**2, counts * gyro**2), axis=-1)
-    np.savez_compressed(cache, info=json.dumps(info), pos=pos, quat=quat, kind=np.ones(shape, np.uint8),
-                        motion=motion, received=received, missing=missing, unplaced=np.zeros_like(missing),
-                        seen=seen, beams=(seen > 0).astype(np.uint16) * 6, base_pos=bases, base_rot=rotations,
+    kind = np.ones(shape, np.uint8)
+    # Wireless rates were generated along the full simulated route. Keep those
+    # positions independent of the dropout planted in the replay below.
+    route = root / 'demo-route.npz'
+    samples = dict(pos=pos, quat=quat, motion=motion, received=received, missing=missing,
+                   unplaced=np.zeros_like(missing), base_pos=bases)
+    np.savez_compressed(route, info=json.dumps(dict(info, demo_route=True)), kind=kind, **samples)
+    states, planes, stdout, log = _diagnostics(root, info, t, seen, kind)
+    np.savez_compressed(cache, info=json.dumps(info), kind=kind, **samples,
+                        states=json.dumps(states), light_planes=json.dumps(planes),
+                        seen=seen, beams=(seen > 0).astype(np.uint16) * 6, base_rot=rotations,
                         normals=np.tile(normals, (shape[1], 1, 1)), points=np.tile(sensors, (shape[1], 1, 1)))
     reflections = root / 'demo-reflections.json'
     _reflection_input(reflections, bases, stations, pos)
-    return cache, driver, reflections
+    return cache, driver, reflections, stdout, log, route
 
 
 def fit_body_table(folder):
@@ -220,8 +273,9 @@ def run(out, on_progress=None, cancel=None, *, scratch_dir=None):
     with TemporaryDirectory(prefix='walkthrough-demo-', dir=parent) as temporary:
         scratch = Path(temporary)
         pages = scratch / 'pages'
-        cache, log, reflections = _make_inputs(scratch)
-        mapping = cli._render_reports(cache, pages, log, reflections, stage)
+        cache, radio, reflections, stdout, log, route = _make_inputs(scratch)
+        mapping = cli._render_reports(cache, pages, radio, reflections, stage, stdout=stdout,
+                                      current_log=log, demo_route=route)
         anonymize.apply(pages, mapping, shared_recording=LABEL)
         fit_body_table(pages)
         stage('Writing reports', .98)

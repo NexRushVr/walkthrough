@@ -14,7 +14,7 @@ from time import sleep
 
 import numpy as np
 
-from .report import good_poses, load, lower_priority
+from .report import SCHEMA_TAG, SCHEMA_VERSION, check_report, good_poses, load, lower_priority
 
 
 HERE = Path(__file__).resolve().parent
@@ -70,10 +70,7 @@ def read_json(path):
     raise ValueError(f'{path}: {error}') from error
 
 
-def read_analysis(path, info):
-    data = read_json(path)
-    if data is None:
-        return None
+def check_inputs(path, info, data):
     if data.get('recording') and data['recording'] != info['recording']:
         raise ValueError(f'{path}: recording differs from the cache')
     for key in ('recording', 'room'):
@@ -81,7 +78,6 @@ def read_analysis(path, info):
         actual = obj(obj(data.get('inputs')).get(key)).get('sha256')
         if expected and actual and expected != actual:
             raise ValueError(f'{path}: {key} hash differs from the cache')
-    return data
 
 
 def pack_paths(info, arrays, bases, roles):
@@ -196,12 +192,18 @@ def radio_signals(data):
             if (window := number(exchange.get('window_s'))) is not None:
                 windows.add(window)
     signals = []
+    note = data.get('position_note')
     if sample_cells:
-        signals.append({'id': 'samples', 'label': 'Motion-sample gaps', 'devices': sample_cells})
+        signals.append({'id': 'samples', 'label': 'Motion-sample gaps', 'devices': sample_cells,
+                        'note': 'Missing / (received + missing) motion samples with a position and gaps up to 0.2 s.'})
     if exchange_cells:
         interval = f'{next(iter(windows)):g} s' if len(windows) == 1 else 'rolling'
+        weight = 'time on the simulated route' if note else 'fresh pose time'
         signals.append({'id': 'exchanges', 'label': 'Doorman failed exchanges', 'devices': exchange_cells,
-                        'note': f'Loss is averaged over {interval} windows and placed by fresh pose time.'})
+                        'note': f'Failed / attempted exchanges, averaged over {interval} windows by {weight}.'})
+    if note:
+        for signal in signals:
+            signal['note'] += ' ' + note
     return signals
 
 
@@ -327,7 +329,8 @@ def room_payload(info, arrays, roles, optical, loss, reflections):
     low = (np.floor((lo - .25) * 2) / 2).tolist()
     high = (np.ceil((hi + .25) * 2) / 2).tolist()
     low[1], high[1] = round(floor, 4), max(high[1], floor + 1)
-    return {'recording': info['recording'], 'duration': round(len(arrays['pos']) * info['bin_s'], 1),
+    return {'schema_version': SCHEMA_VERSION, 'recording': info['recording'],
+            'duration': round(len(arrays['pos']) * info['bin_s'], 1),
             'bounds': [low, high], 'floorNote': floor_note, 'bases': bases, 'paths': paths,
             'coverage': pack_coverage(optical, bases), 'radio': pack_radio(loss),
             'reflections': pack_reflections(reflections, bases),
@@ -347,6 +350,7 @@ def script_json(payload):
 
 def render(payload):
     template = (HERE / 'room3d_template.html').read_text(encoding='utf-8')
+    template = template.replace('<head>', '<head>' + SCHEMA_TAG, 1)
     vendor = HERE / 'vendor'
     modules = {'imports': {'three': module_uri(vendor / 'three.module.min.js'),
                            'orbit-controls': module_uri(vendor / 'OrbitControls.js')}}
@@ -382,25 +386,33 @@ def write_html(path, content, replace):
     return 'Wrote'
 
 
-def run(cache, out=None, *, reflections=None, analysis_dir=None, replace=False):
+def run(cache, out=None, *, reflections=None, analysis_dir=None, replace=False, verbose=True):
     """Export the cache and its sibling layers and return the HTML path."""
     cache = Path(cache)
     output = Path(out) if out is not None else cache.with_name('room3d.html')
     if output.suffix.lower() != '.html':
         raise ValueError('--out must be an .html file')
-    info, arrays = load(cache, 'pos', 'kind', 'base_pos', 'base_rot')
     directory = Path(analysis_dir) if analysis_dir is not None else cache.parent
-    roles, optical, loss = (read_analysis(directory / name, info) for name in
-                            ('body_roles.json', 'occlusion_map.json', 'loss_map.json'))
+    names = ('body_roles.json', 'occlusion_map.json', 'loss_map.json')
+    layers = [read_json(directory / name) for name in names]
+    for data in layers:
+        if data is not None:
+            check_report(data)
+    info, arrays = load(cache, 'pos', 'kind', 'base_pos', 'base_rot')
+    for name, data in zip(names, layers):
+        if data is not None:
+            check_inputs(directory / name, info, data)
+    roles, optical, loss = layers
     reflection_data = read_json(Path(reflections)) if reflections is not None else None
     if reflections is not None and reflection_data is None:
         raise FileNotFoundError(reflections)
     payload = room_payload(info, arrays, roles, optical, loss, reflection_data)
     content = render(payload)
     action = write_html(output, content, replace)
-    print(f'{action} {output} ({len(content):,} bytes)')
-    if payload['missing']:
-        print('Missing analysis layers: ' + ', '.join(payload['missing']))
+    if verbose:
+        print(f'{action} {output} ({len(content):,} bytes)')
+        if payload['missing']:
+            print('Missing analysis layers: ' + ', '.join(payload['missing']))
     return output
 
 

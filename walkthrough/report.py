@@ -7,6 +7,37 @@ import os
 
 import numpy as np
 
+from .replay import InputError
+
+
+SCHEMA_VERSION = 7
+SCHEMA_TAG = f'<meta name="walkthrough-schema" content="{SCHEMA_VERSION}">'
+REPORTS = ('body_roles', 'loss_map', 'occlusion_map', 'light_planes', 'driver_log')
+
+
+class OldReport(InputError):
+    def __init__(self, message='Incompatible Walkthrough report. Run the report again.'):
+        super().__init__(message)
+
+
+def check_report(data):
+    """Reject incompatible reports before interpreting fields or rebuilding a page."""
+    if not isinstance(data, dict) or data.get('schema_version') != SCHEMA_VERSION:
+        raise OldReport()
+    return data
+
+
+def load_reports(folder, *, pages=()):
+    """Validate the report set, including any finished pages that will be reused."""
+    reports = [check_report(json.loads((folder / f'{stem}.json').read_bytes())) for stem in REPORTS]
+    if len({(data.get('session_id'), data.get('recording')) for data in reports}) != 1:
+        raise OldReport('These report files come from different sessions. Run the report again.')
+    for name in pages:
+        with (folder / name).open('rb') as page:
+            if SCHEMA_TAG.encode() not in page.read(512):
+                raise OldReport()
+    return reports
+
 
 def lower_priority():
     """Run local Windows analysis at BelowNormal and verify the priority."""
@@ -100,9 +131,13 @@ def fmt(x, places=2):
     return '—' if x is None else f'{x:,.{places}f}'
 
 
-def table(head, rows):
+def table(head, rows, anchor=None):
     header = ''.join(f'<th scope="col">{escape(str(h))}</th>' for h in head)
-    body = ''.join('<tr>' + ''.join(f'<td>{escape(str(v))}</td>' for v in row) + '</tr>' for row in rows)
+    parts = []
+    for i, row in enumerate(rows):
+        marker = f' id="{escape(anchor)}-{i}"' if anchor else ''
+        parts.append(f'<tr{marker}>' + ''.join(f'<td>{escape(str(v))}</td>' for v in row) + '</tr>')
+    body = ''.join(parts)
     return f'<div class="scroll"><table><thead><tr>{header}</tr></thead><tbody>{body}</tbody></table></div>'
 
 
@@ -166,16 +201,25 @@ th{white-space:nowrap}.maps{display:grid;grid-template-columns:repeat(auto-fit,m
 .map{width:100%;max-height:430px}.map text{font:12px system-ui;fill:var(--muted)}.map path{fill:none;stroke:var(--line)}
 .map .base-label{paint-order:stroke;stroke:var(--card);stroke-width:3px}.base{fill:var(--ink)}.visit{fill:var(--visited)}
 .loss{fill:var(--blue)}.shadow,.hot{fill:var(--hot)}.lit{fill:var(--lit)}.block{fill:var(--block)}
+:target{outline:3px solid var(--blue);outline-offset:-3px;scroll-margin-top:4rem}
 .key{display:inline-block;width:.8em;height:.8em;margin-left:.6em;border-radius:2px}.plots{margin-top:10px}
 '''
 
 
 def html_page(title, recording, body):
-    return f'''<!doctype html><html lang="en"><meta charset="utf-8">
+    return f'''<!doctype html><html lang="en"><meta charset="utf-8">{SCHEMA_TAG}
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>{escape(title)}</title>
 <style>{STYLE}</style><body><button id="theme" type="button">Toggle theme</button>
 <header><h1>{escape(title)}</h1><p class="sub">{escape(recording)}</p></header>
 <main>{body}</main><script>
+function showEvidence(){{
+  const row=document.getElementById(location.hash.slice(1));
+  if(!row)return;
+  for(let p=row.parentElement;p;p=p.parentElement)if(p.tagName==='DETAILS')p.open=true;
+  row.scrollIntoView({{block:'center'}});
+}}
+addEventListener('hashchange',showEvidence);
+showEvidence();
 document.getElementById('theme').onclick=()=>{{
 const e=document.documentElement;
 const dark=e.dataset.theme?e.dataset.theme==='dark':matchMedia('(prefers-color-scheme:dark)').matches;
@@ -189,6 +233,7 @@ def write_report(out, stem, title, data, body, *, replace=False):
     data_path, page_path = (out / f'{stem}.{ext}' for ext in ('json', 'html'))
     if not replace and (data_path.exists() or page_path.exists()):
         raise FileExistsError(f'{stem} outputs exist in {out}; choose a new output directory')
+    data['schema_version'] = SCHEMA_VERSION
     mode = 'w' if replace else 'x'
     with data_path.open(mode, encoding='utf-8') as output:
         output.write(json.dumps(data, allow_nan=False, separators=(',', ':')) + '\n')

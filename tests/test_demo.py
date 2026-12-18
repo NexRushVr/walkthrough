@@ -21,8 +21,11 @@ def test_synthetic_reports(reports):
         'head', 'left hand', 'right hand', 'waist', 'chest', 'left elbow', 'right elbow',
         'left knee', 'right knee', 'left foot', 'right foot',
     }
-    assert all(row['evidence']['pose_s'] == 300 for row in body['devices'].values())
+    assert all(row['evidence']['pose_s'] == (296 if row['guess'] == 'right foot' else 300)
+               for row in body['devices'].values())
     assert len(radio['devices']) == 10
+    assert 'simulated route' in radio['position_note']
+    assert radio['devices']['Tracker 11']['mapped_missing'] == 9509
     assert len(radio['doorman_receivers']) == 2
     for row in radio['devices'].values():
         assert row['receiver'] and row['radio_exchange']
@@ -37,8 +40,32 @@ def test_synthetic_reports(reports):
     room = json.loads(anonymize.ROOM_DATA.search((reports.out / 'room3d.html').read_text(encoding='utf-8'))[2])
     assert room['duration'] == 300
     assert len(room['paths']) == 11
+    foot = next(path for path in room['paths'] if path['id'] == 'Tracker 11')
+    assert foot['samples'] == 2960 and len(foot['segments']) == 2
     assert {signal['id'] for signal in room['radio']['signals']} == {'samples', 'exchanges'}
     assert room['reflections']['hits']
+
+
+def test_planted_loss_and_control(reports):
+    from test_cli import check_links
+
+    check_links(reports.out)
+    driver = json.loads((reports.out / 'driver_log.json').read_bytes())
+    loss, = driver['replay']['losses']
+    assert (loss['device'], loss['recording_s'], loss['duration_s']) == ('Tracker 11', 120., 4.)
+    assert loss['recorded_sweeps'] == 451
+    assert not {'missing', 'expected'} & loss.keys()
+    assert 'expected motion' not in (reports.out / 'driver_log.html').read_text(encoding='utf-8')
+    assert driver['current']['light_windows'][0]['most_light_unused']
+    assert driver['current']['rejections']['parsed'] == driver['current']['rejections']['raw'] == 1
+    planes = json.loads((reports.out / 'light_planes.json').read_bytes())
+    assert [(p['device'], p['base'], p['verdict']) for p in planes['pairs']] == [
+        ('Tracker 10', 'Base ch 1', 'no_finding'), ('Tracker 11', 'Base ch 1', 'plane_split')]
+    html = reports.index.read_text(encoding='utf-8')
+    assert html.index('right foot, confirmed') < html.index('<nav')
+    assert 'Live log +10.000 s' in html and 'Recording 120.000 s' in html and 'left foot, confirmed' in html
+    assert 'Next test' in html and '4.000 s. 451 recorded sweeps in complete bins.' in html
+    assert 'expected motion' not in html and 'receiving light' not in html
 
 
 def test_demo_cli_is_deterministic_and_local(reports, tmp_path, monkeypatch):

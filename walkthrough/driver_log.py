@@ -1,6 +1,7 @@
 """Summarize driver events without copying free-form log text into a report."""
 from collections import Counter, defaultdict
 from datetime import datetime
+from html import escape
 import json
 import math
 import re
@@ -37,7 +38,8 @@ SLOW = re.compile(rf'slow RunFrame:?\s+({NUMBER}) ms \(stock driver ({NUMBER}) m
 RESTART = re.compile(rf'reacquiring on {BASE}(?: \(attempt (\d+)\))?', re.I)
 CONFLICT = re.compile(rf"base {BASE}'s light keeps contradicting the pose from {BASE}", re.I)
 REACQUIRED = re.compile(rf'REACQUIRED base {BASE}')
-TRANSITION = re.compile(r'\b(tracking|coasting|lost|disconnected) -> (tracking|coasting|lost|disconnected)\b')
+TRANSITION = re.compile(r'\b(tracking|coasting|lost|disconnected|uninitialized(?= -> tracking\b))'
+                        r' -> (tracking|coasting|lost|disconnected)\b')
 DISCONNECT = re.compile(rf'(?:{DEVICE.pattern}:?\s+|^)disconnected\s*$', re.I)
 STAMP = re.compile(r'^(?:(\d{4}-\d\d-\d\d)|\w{3} (\w{3}) +(\d{1,2}) (\d{4})) (\d\d:\d\d:\d\d(?:\.\d+)?)')
 MONTHS = 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split()
@@ -239,32 +241,40 @@ def origin_keyframes(inputs):
 
 
 def recorded_light(cache, origin, intervals):
-    """Use complete coverage bins in the trace interval, independent of log reporting cadence."""
+    """Count two-sensor sweeps in complete recording bins during each replay loss."""
     info = json.loads(str(cache['info']))
     seen = cache['seen']
+    has_light = seen.any(axis=(0, 2))
+    offset = origin - info['capture_start']
     for loss in intervals:
+        loss['recording_s'] = round(offset + loss['start_s'], 6)
         if loss['end_s'] is None or loss['device'] not in info['devices']:
             continue
-        offset = origin - info['capture_start']
+        # Use the replay interval itself. Rounding a displayed timestamp can admit an extra bin.
         start = max(0, math.ceil((offset + loss['start_s']) / info['bin_s']))
         stop = min(len(seen), math.floor((offset + loss['end_s']) / info['bin_s']))
         if start < stop:
             i = info['devices'].index(loss['device'])
-            loss['recorded_sweeps'] = int(seen[start:stop, i].sum())
+            if has_light[i]:
+                loss['recorded_sweeps'] = int(seen[start:stop, i].sum())
 
 
-def run(cache, out, recording, inputs, replay):
+def run(cache, out, recording, *, inputs=None, stdout=None, current_log=None):
     data = dict(recording=recording, current=None, previous=None, replay=None, origin_one_keyframe=[])
     if inputs:
         data['origin_one_keyframe'] = origin_keyframes(inputs)
-        for name, path in [('current', inputs.openhouse_log), ('previous', inputs.previous_log)]:
-            if path:
-                data[name] = breakdown(log_rows(path, name == 'previous'))
-    if replay:
+        current_log = inputs.openhouse_log
+        if inputs.previous_log:
+            data['previous'] = breakdown(log_rows(inputs.previous_log, True))
+    if current_log:
+        data['current'] = breakdown(log_rows(current_log, False))
+    if stdout:
         with np.load(cache, allow_pickle=False) as f:
             changes = json.loads(str(f['states']))
             origin = changes[0][0] if changes else 0
-            data['replay'] = breakdown(replay_rows(replay.stdout, origin), changes)
+            data['replay'] = breakdown(replay_rows(stdout, origin), changes)
+            if changes:
+                data['replay']['recording_offset_s'] = round(origin - json.loads(str(f['info']))['capture_start'], 6)
             if data['replay']['losses']:
                 recorded_light(f, origin, data['replay']['losses'])
     return write_report(out, 'driver_log', TITLE, data, render(data))
@@ -280,18 +290,23 @@ def correction_detail(run):
 
 
 def render(data):
-    sections = ['<p>Logs can cover more time than the recording. Log seconds start at the first '
+    sections = ['<p>Tracking loss measures seconds from a lost pose until tracking returns on that device. '
+                'It counts time without a tracked pose, independent of motion sample or radio exchange counts. '
+                'Logs can cover more time than the recording. Log seconds start at the first '
                 'logged minute. Replay seconds start with the first trace sample. Compare devices '
                 'within each section.</p>']
+    if origins := data.get('origin_one_keyframe'):
+        sections.append(f'<p id="origin">One keyframe at 0.0 mm for the room origin ({escape(", ".join(origins))}).</p>')
     for key, title in [('replay', 'Replay'), ('current', 'Current session'), ('previous', 'Previous session')]:
         section = data[key]
         if not section:
-            sections.append(f'<section><h2>{title}</h2><p>No data available.</p></section>')
+            sections.append(f'<section id="{key}"><h2>{title}</h2><p>Insufficient evidence. '
+                            'Use a report zip with the recording and its driver logs.</p></section>')
             continue
         r = section['rejections']
         check = ('Counts match.' if r['counts_match'] else
                  '<strong>Counts differ. Some warnings or fields could not be parsed. The breakdown is incomplete.</strong>')
-        sections.append(f'<section><h2>{title}</h2><p>{r["parsed"]:,} rejection runs parsed '
+        sections.append(f'<section id="{key}"><h2>{title}</h2><p>{r["parsed"]:,} rejection runs parsed '
                         f'from {r["raw"]:,} matching messages. {check}</p>')
         if r['bases']:
             sections.append(table(['Reporting base', 'Rejection runs'], r['bases'].items()))
@@ -305,28 +320,30 @@ def render(data):
             sections.append('<h3>Tracking losses</h3>'
                             f'<p>{explanation} A restart is shown if logged within one second before the loss. '
                             'A disconnect interrupts the loss without a measured recovery. A dash means unknown.</p>')
-            sections.append(table(['Device', 'Lost (s)', 'Tracking (s)', 'Duration (s)', 'Announced restart base',
+            extra = ['Lost in recording (s)'] if replay else []
+            sections.append(table(['Device', *extra, 'Lost (s)', 'Tracking (s)', 'Duration (s)', 'Announced restart base',
                                    'Reacquired base', 'Recorded sweeps' if replay else 'Estimated used / frames'],
-                                  [[loss['device'], fmt(loss['start_s'], 3),
+                                  [[loss['device'], *([fmt(loss.get('recording_s'), 3)] if replay else []),
+                                    fmt(loss['start_s'], 3),
                                     'Disconnected' if 'disconnected_s' in loss else fmt(loss['end_s'], 3),
                                     fmt(loss['duration_s'], 3), (loss['trigger'] or {}).get('base', '-'),
                                     loss.get('reacquired_base', '-'),
                                     loss.get('recorded_sweeps', '-') if replay else
                                     (f"{loss['used']} / {loss['frames']}" if loss.get('full_windows') else '-')]
-                                   for loss in section['losses']]))
+                                   for loss in section['losses']], f'{key}-loss'))
 
-        def detail(label, header, rows):
+        def detail(label, header, rows, anchor=None):
             if rows:
-                sections.append(f'<details><summary>{label}</summary>{table(header, rows)}</details>')
+                sections.append(f'<details><summary>{label}</summary>{table(header, rows, anchor)}</details>')
 
         detail('Light windows that may overlap a loss (excluded from totals)', ['Device', 'Lost (s)', 'Window end (s)', 'Reason'],
                [[loss['device'], fmt(loss['start_s'], 3), fmt(w['end_s'], 3), w['note']]
                 for loss in section['losses'] for w in loss.get('overlapping_windows', [])])
         detail('Rejections by device and reason',
-               ['Device', 'Reporting base', 'Reason', 'Runs', 'Correction base and size (limit) / sensor rows'],
-               [[g['device'], g['base'], g['reason'], g['count'],
+               ['Device', 'Reporting base', 'Reason', 'Runs', 'First (s)', 'Correction base and size (limit) / sensor rows'],
+               [[g['device'], g['base'], g['reason'], g['count'], fmt(g['runs'][0]['t'], 3),
                  ', '.join(correction_detail(x) for x in g['runs'])]
-                for g in r['groups']])
+                for g in r['groups']], f'{key}-reject')
         detail('Events per minute', ['Minute', 'Rejections, losses, resets, restart warnings and no matching light'],
                [[m['minute'], m['events']] for m in section['events_per_minute']])
         detail('Tracking timeline', ['Time (s)', 'Device', 'State or event', 'Base', 'Prior primary', 'Attempt'],
@@ -337,8 +354,8 @@ def render(data):
         detail(f'Light diagnostics at live wall-clock window end ({flagged} flagged)',
                ['Time (s)', 'Device', 'Span (s)', 'Frames', 'Used', 'Unused otherwise', 'Flag'],
                [[fmt(w['t']), w['device'], w['seconds'], w['frames'], w['used'], w['unused_otherwise'],
-                 'Most light unused' if w['most_light_unused'] else ''] for w in windows])
+                 'Most light unused' if w['most_light_unused'] else ''] for w in windows], f'{key}-unused')
         detail('Slow RunFrame calls', ['Time (s)', 'Total (ms)', 'Inside stock display driver (ms)'],
-               [[fmt(e['t']), e['total_ms'], e['stock_display_ms']] for e in section['slow_runframe']])
+               [[fmt(e['t']), e['total_ms'], e['stock_display_ms']] for e in section['slow_runframe']], f'{key}-slow')
         sections.append('</section>')
     return ''.join(sections)

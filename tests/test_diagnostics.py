@@ -6,9 +6,9 @@ import zipfile
 import numpy as np
 import pytest
 
-from fixtures.make_synthetic import DEVICES, STATION
+from fixtures.make_synthetic import DEVICES, STATION, cache_arrays
 from test_cli import run_cli
-from walkthrough import anonymize, driver_log, extract, findings, light_planes, replay
+from walkthrough import anonymize, driver_log, extract, findings, light_planes, loss_map, replay
 
 DEVICE = DEVICES[1]
 BASE = STATION[4:]
@@ -49,7 +49,9 @@ def test_raw_phases_and_denominators():
 def test_cutoffs_and_disagreement():
     assert pair(50)['gap_ms'] is None
     assert pair(51, count=510)['verdict'] == 'plane_split'
-    assert pair(51, count=511)['verdict'] == 'ok'
+    assert pair(51, count=511)['verdict'] == 'no_finding'
+    assert pair(50)['verdict'] is None
+    assert '500 sweeps and 51 timed pairs' in light_planes.render({'pairs': [pair(50)]})
     assert pair(0)['pair_lobes'] == []
     assert pair(499, count=499)['verdict'] is None
     assert pair(spread=True)['verdict'] == 'spread_doubles'
@@ -73,8 +75,7 @@ def repeated_hits(first, second, others=(), channel=0):
 
 
 def plane_finding(row):
-    driver = dict(current=None, previous=None, replay=None, origin_one_keyframe=[])
-    return next(findings.findings({'pairs': [row]}, driver))[1]
+    return next(findings.plane_findings({'pairs': [row]})).observation
 
 
 @pytest.mark.parametrize('others', [(), (.405,)])
@@ -144,6 +145,62 @@ def test_lh1_only_report_has_no_plane_verdict(run_cli, tmp_path):
     assert run(out) == 0
     assert json.loads((out / 'light_planes.json').read_bytes())['pairs'] == []
     assert 'No raw Lighthouse 2.0' in (out / 'light_planes.html').read_text(encoding='utf-8')
+    for name in ('light_planes.html', 'occlusion_map.html', 'index.html'):
+        page = (out / name).read_text(encoding='utf-8')
+        assert '2.0 base stations' in page
+        assert 'Record more motion' not in page and 'Timing needs' not in page
+
+
+def test_tracking_start_without_a_loss():
+    section = driver_log.breakdown([(1., DEVICE, 'uninitialized -> tracking')])
+    assert section['timeline'] == [dict(t=1., device=DEVICE, kind='tracking', previous='uninitialized')]
+    assert not section['losses']
+    assert findings.tracking('current', section).state == findings.CLEAR
+    assert not driver_log.breakdown([(1., DEVICE, 'uninitialized -> lost')])['losses']
+
+
+def test_all_intervals_across_restarts_are_unmeasured():
+    stream = extract.Stream()
+    stream.segments = [(0, extract.gaps.LINK_DOORMAN)]
+    for i, ticks in enumerate((1000, 2000, 3000)):
+        if i:
+            stream.restart()
+        stream.ticks.append(ticks)
+        stream.host.append(i * 0.004)
+    bins, unplaced, check = stream.missing(4)
+    assert 'missing' not in check and check['error'] == 'no sample interval without a stream restart'
+    assert not extract.gaps.motion_measured({'gap_check': check})
+    assert not bins.any() and not unplaced.any()
+
+
+@pytest.mark.parametrize('check', [{}, {'error': 'nonpositive median IMU step'},
+                                   {'error': 'no sample interval without a stream restart'}])
+def test_unscorable_wireless_stream(check):
+    info, arrays = cache_arrays(10, wireless=True)
+    info['metadata'][1]['gap_check'] = check
+    arrays['received'][:2, 1] = 1
+    arrays['kind'][:] = 1
+    radio = loss_map.analyze(info, arrays)
+    row = radio['devices'][DEVICE]
+    assert row['received'] == 2 and row['motion_measured'] is False
+    assert row['missing'] is row['missing_pct'] is row['first_half_pct'] is row['second_half_pct'] is None
+    assert not row['floor_cells'] and not row['time_counts']
+    assert not row['room_bearing_counts'] and not row['body_bearing_counts']
+    assert row['hotspot_threshold_pct'] is None
+    assert 'Insufficient evidence' in loss_map.render(radio)
+
+
+@pytest.mark.parametrize('missing', [0, 10])
+def test_wireless_counts_stay_on_the_wireless_page(missing):
+    info, arrays = cache_arrays(100, wireless=True)
+    arrays['received'][0, 1] = 90
+    arrays['missing'][0, 1] = missing
+    radio = loss_map.analyze(info, arrays)
+    assert radio['devices'][DEVICE]['time_counts'] == [[0, 90, missing]]
+    assert 'Peak window' not in loss_map.render(radio)
+    driver = dict(replay=None, current=None, previous=None, origin_one_keyframe=[])
+    rows = findings.summarize(dict(devices={}), radio, dict(bases={}), dict(pairs=[]), driver)
+    assert all(not f.target.startswith('loss_map') for f, _, _ in rows)
 
 
 def rejection(reason='IMU rotation', correction='3.25 deg', slot=None):
@@ -200,7 +257,7 @@ def test_unparsed_rejections_are_visible():
     assert not r['counts_match'] and r['parsed'] == 1 and r['raw'] == 2
     data = dict(replay=None, previous=None, current=s, origin_one_keyframe=[])
     assert 'Counts differ' in driver_log.render(data)
-    assert 'incomplete' in next(findings.findings({'pairs': []}, data))[2]
+    assert 'incomplete' in next(findings.light_use('current', s)).observation
 
 
 @pytest.mark.parametrize('reason,unit', [
@@ -316,9 +373,7 @@ def test_restart_and_reacquisition_can_differ(replay_log):
             (3., DEVICE, 'lost -> tracking')]
     changes = [(0., DEVICE, 'tracking'), (1.5, DEVICE, 'lost'), (3., DEVICE, 'tracking')]
     section = driver_log.breakdown(rows, changes if replay_log else None)
-    driver = dict(current=None, previous=None, replay=None, origin_one_keyframe=[])
-    driver['replay' if replay_log else 'current'] = section
-    (_, text, _), = findings.findings({'pairs': []}, driver)
+    text = findings.tracking('replay' if replay_log else 'current', section).observation
     assert f'announced a restart on {STATION}' in text
     assert f'reacquired tracking on {driver_log.base("2")}' in text
 
@@ -370,7 +425,7 @@ def test_replay_error_on_stdout_only(run_cli, tmp_path, capsys):
                     "sys.exit(2)\n", encoding='utf-8')
     assert run(tmp_path / 'unused', '--anonymize') == 1
     error = capsys.readouterr().err
-    assert 'Cannot open capture' in error and 'as new as the recording' in error
+    assert 'Cannot open capture' in error and 'as new as the recording' in error and replay.RELEASES in error
     assert 'private-name' not in error
 
 
@@ -405,8 +460,8 @@ def test_trace_and_stdout_bom_no_startup_or_duplicate_loss(tmp_path):
     cache = {'info': json.dumps(info), 'seen': np.ones((90, 1, 2))}
     driver_log.recorded_light(cache, 10., data['losses'])
     assert closed['recorded_sweeps'] == 38
-    text = list(findings.findings({'pairs': []}, dict(current=None, previous=None, replay=data, origin_one_keyframe=[])))
-    assert 'contradicting base' in text[0][1] and 'receiving light' in text[0][1]
+    text = findings.tracking('replay', data).observation
+    assert 'contradicting base' in text and '38 recorded sweeps in complete bins' in text
 
 
 def test_zip_logs_are_separate_and_redacted(run_cli, tmp_path):
@@ -451,3 +506,90 @@ def test_plane_identifiers_rebuilt(tmp_path):
     for path in tmp_path.iterdir():
         text = path.read_text(encoding='utf-8')
         assert DEVICE not in text and BASE not in text and 'Tracker 1' in text and 'Base ch 1' in text
+
+
+def test_summary_states_and_clocks():
+    body = dict(devices={DEVICE: dict(guess='foot')})
+    radio = dict(time_bin_s=10, duration_s=10, devices={DEVICE: dict(time_counts=[[0, 2000, 0]])})
+    counts = dict(device=DEVICE, adjusted_expected=800, adjusted_seen=760)
+    optical = dict(bases={STATION: dict(devices=[counts])})
+    driver = dict(replay=None, current=None, previous=None, origin_one_keyframe=[])
+
+    def summary(plane):
+        return findings.summarize(body, radio, optical, dict(pairs=[plane]), driver)
+
+    short = summary(pair(50))
+    assert short[0][0].state == 'Insufficient evidence'
+    assert any('500 sweeps and 51 timed pairs' in f.observation for f, _, _ in short)
+    driver['current'] = driver_log.breakdown([(21., DEVICE, 'coasting -> tracking')])
+    driver['replay'] = driver_log.breakdown([], [(2., DEVICE, 'tracking')])
+    clean = pair(55, count=700)
+    assert all(f.state == 'No finding' for f, _, _ in summary(clean))
+    counts['adjusted_seen'] = 40
+    observed = summary(clean)
+    assert {f.target for f, _, _ in observed if f.state == 'Finding'} == {'occlusion_map.html#base-0-0'}
+    section = driver_log.breakdown([], [(2., DEVICE, 'tracking'), (3., DEVICE, 'lost'), (5., DEVICE, 'tracking')])
+    section['recording_offset_s'] = 2.
+    driver['replay'] = section
+    section['losses'][0]['recorded_sweeps'] = 0
+    lead, who, link = summary(clean)[0]
+    assert 'Recording 3.000 s' in lead.source and '0 recorded sweeps in complete bins' in lead.observation
+    assert 'guessed' in who and link == 'body_roles.html#role-0'
+    assert findings.clock('current', driver['current'], 21.) == 'Live log +21.000 s'
+    broken = driver_log.breakdown([], [(0., DEVICE, 'tracking'), (1., DEVICE, 'lost'),
+                                      (2., DEVICE, 'disconnected'), (7., DEVICE, 'tracking')])
+    lead = findings.tracking('replay', broken)
+    assert 'disconnect' in lead.observation and 'unknown' in lead.observation
+    assert '6.000' not in lead.observation
+
+
+def test_missing_channels_and_zero_sweeps_are_distinct():
+    info = dict(capture_start=0., devices=[DEVICE], bin_s=.1)
+    cache = dict(info=json.dumps(info), seen=np.zeros((10, 1, 0)))
+    loss = dict(start_s=0., end_s=1., device=DEVICE)
+    driver_log.recorded_light(cache, 0., [loss])
+    assert 'recorded_sweeps' not in loss
+    cache['seen'] = np.zeros((10, 1, 1))
+    cache['seen'][0] = 1
+    loss['start_s'] = .1
+    driver_log.recorded_light(cache, 0., [loss])
+    assert loss['recorded_sweeps'] == 0
+
+
+def test_replay_counts_only_complete_bins_without_rounding_boundaries():
+    info = dict(capture_start=0., devices=[DEVICE], bin_s=.1)
+    seen = np.zeros((50, 1, 1))
+    seen[41:43, 0, 0] = [1, 21]
+    cache = dict(info=json.dumps(info), seen=seen)
+    loss = dict(start_s=4.1, end_s=4.3, duration_s=.2, device=DEVICE, trigger=None)
+    driver_log.recorded_light(cache, 0., [loss])
+    assert loss['recorded_sweeps'] == 1
+    text = findings.tracking('replay', dict(losses=[loss])).observation
+    assert '1 recorded sweep in complete bins.' in text and 'receiving light' not in text
+
+
+def test_untimed_loss_is_not_a_clear_result():
+    section = dict(losses=[], timeline=[dict(t=None, device=DEVICE, kind='tracking'),
+                                        dict(t=None, device=DEVICE, kind='lost'),
+                                        dict(t=None, device=DEVICE, kind='tracking')])
+    result = findings.tracking('current', section)
+    assert result.state == findings.UNKNOWN and 'without timestamps' in result.observation
+
+
+def test_existing_empty_output_folder_is_accepted(tmp_path):
+    from walkthrough import cli
+    empty = tmp_path / 'out'
+    empty.mkdir()
+    cli._check_output(empty)
+    (empty / 'notes.txt').write_text('x')  # unrelated files are fine, as published
+    cli._check_output(empty)
+    (empty / 'index.html').write_text('x')
+    with pytest.raises(FileExistsError):
+        cli._check_output(empty)
+
+
+def test_lost_at_startup_is_not_an_untimed_loss():
+    section = dict(losses=[], timeline=[dict(t=0., device=DEVICE, kind='lost'),
+                                        dict(t=2., device=DEVICE, kind='tracking')])
+    result = findings.tracking('replay', section)
+    assert 'without timestamps' not in result.observation

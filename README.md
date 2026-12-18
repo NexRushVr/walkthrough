@@ -2,9 +2,36 @@
 
 > **AI-assisted:** built with help from AI coding tools.
 
-Walkthrough turns [openhouse](https://github.com/YusufOzmen01/openhouse) recordings into reports on wireless sample loss, Lighthouse 2.0 coverage, and likely tracker placement. It runs locally on Windows 10 or 11 and has no telemetry.
+## I have an openhouse report zip
 
-It is an unofficial extension, independent of the openhouse project.
+Use Walkthrough on Windows 10 or 11 to see which device lost tracking, when it happened and what to try next. It runs locally without telemetry and is independent of [openhouse](https://github.com/YusufOzmen01/openhouse).
+
+If something just went wrong, choose **Save last 5 minutes** in the openhouse overlay now. Note the time, body part and movement. For a planned test, start **Record Session** beforehand. Find the finished report in `Documents\openhouse reports`.
+
+### Which three zips do I need?
+
+| File | What to do |
+| --- | --- |
+| Your report, for example `openhouse-report-20000101-120000-12345.zip` | Leave it zipped. It needs one recording under `recording/` and `config/roommap.json`. |
+| Walkthrough source, for example `walkthrough-main.zip` | On this repository's main page choose **Code > Download ZIP**, then **Extract All**. Find the folder containing `pyproject.toml`. |
+| [openhouse Windows release](https://github.com/YusufOzmen01/openhouse/releases) such as `openhouse-windows-x64.zip` | Extract it separately. Find `apps\lhtool.exe`. The installer leaves it out. Use a release at least as new as the recording. |
+
+### Run one report
+
+1. **Exit SteamVR.** In File Explorer, open the Walkthrough folder containing `pyproject.toml`. Type `powershell` in the address bar and press Enter.
+2. Run `python --version`. Use Python 3.10 or later. If `python` is missing or opens the Microsoft Store, try `py --version`. If that works, use `py` in place of `python` below. Otherwise, get the Windows installer from [python.org](https://www.python.org/downloads/windows/), tick **Add python.exe to PATH**, then reopen PowerShell.
+3. For first-time setup run `python -m pip install numpy`. Prefer a window with buttons? See the [optional desktop app](#desktop-app-optional).
+4. Replace the two example paths below with the full paths to the closed report and the extracted tool. Choose a new output name each time. Run this one command in PowerShell.
+
+```powershell
+python -m walkthrough run "path\to\openhouse-report.zip" --lhtool "path\to\apps\lhtool.exe" --out check-01 --open-index
+```
+
+Walkthrough checks the zip, room map, replay version, SteamVR and free space before replay. Progress appears in PowerShell. Your browser opens `check-01\index.html` with **What went wrong?** Select **See evidence** for the relevant row. Check a guessed role against what you wore. The files stay on your PC. [Review privacy before sharing](#before-you-share-a-report).
+
+**Stuck? [Ask an AI tool with these prompts](docs/ai-prompts.md).** Start with P09 and a reviewed summary. Keep the zip private.
+
+## Try the synthetic demo
 
 **[Open the live demo](https://nexrushvr.github.io/walkthrough/)** to spin the 3D room around and look through the reports in your browser.
 
@@ -12,21 +39,13 @@ It is an unofficial extension, independent of the openhouse project.
 
 *Built-in demo. The room and the session are synthetic.*
 
-## Real examples
-
-- **[A dance, replayed](docs/dance-example.md):** a VRChat dance with its tracking, the recording to download, and how the video and tracking were lined up. [Watch the video on X](https://x.com/i/status/2131858299486380403).
-- **[A five-minute session](https://github.com/NexRushVr/walkthrough/releases/tag/example-session-1):** full-body play in a room with seven base stations.
-
-## Build the demo yourself
-
-The demo needs Python 3.10 or later. It does not need openhouse, a headset, or a recording. Download this repository (**Code > Download ZIP**) and unzip it, or clone it. Then run this in its folder:
+With the Walkthrough source, Python and NumPy set up as above, try the local demo without a recording, headset or replay tool.
 
 ```powershell
-pip install numpy
-python -m walkthrough demo --out demo-report
+python -m walkthrough demo --out demo-report --open-index
 ```
 
-Open `demo-report\index.html`. The five-minute session has eleven devices, four base stations, a cabinet that mostly blocks one station, and one part of the room with higher wireless loss.
+In the five-minute demo, Tracker 11 on the right foot loses tracking for four seconds at 120 seconds. The loss row shows 451 recorded sweeps in complete bins. Compare Tracker 10 on the left foot in **Laser planes**. Only the right foot shows a split on channel 1. Both observations are planted. The split alone cannot explain the loss. The wireless map uses the full simulated route, including the gap in the replay path.
 
 ## Make a tracking video (beta)
 
@@ -42,35 +61,33 @@ For a fixed camera, add `--style overlay --guided` to [draw tracking over the fo
 
 Check the motion and listen for voices before sharing. Remove `--preview` for the full vertical 4K video, H.264 copy and check JPG. Keep the raw recording private.
 
+## Real examples
+
+- **[A dance, replayed](docs/dance-example.md):** a VRChat dance with its tracking, the recording to download, and how the video and tracking were lined up. [Watch the video on X](https://x.com/i/status/2131858299486380403).
+- **[A five-minute session](https://github.com/NexRushVr/walkthrough/releases/tag/example-session-1):** full-body play in a room with seven base stations.
+
+## Diagnose a session
+
+- Start at **What went wrong?** in the index or desktop Overview. Follow the device link to check its role. Check the evidence before trying the suggested test.
+- [Read the diagnostics](docs/diagnostics.md) for motion gaps, laser timing, rejected light and tracking losses. The recording and the live log use separate clocks.
+- [Compare stock and openhouse](docs/ab-test.md) using matched live pose measurements.
+- [Prompts for AI tools](docs/ai-prompts.md) covers session search, diagnosis, sharing and specialist checks. Try P09 for a loss or P10 for a possible plane split.
+
 ## Use your own session
 
-1. **Save a recording.** In the openhouse overlay, choose **Save last 5 minutes** right after something goes wrong. openhouse puts a bug-report zip in `Documents\openhouse reports`.
-2. **Get the replay tool.** Download the Windows zip from the [openhouse releases](https://github.com/YusufOzmen01/openhouse/releases) and unzip it. Walkthrough needs `apps\lhtool.exe`, which the openhouse installer does not keep. Tested with openhouse v1.0.5.
-3. **Exit SteamVR**, then run:
+Walkthrough also writes JSON for body roles (`body_roles.json`), wireless loss (`loss_map.json`), base-station coverage (`occlusion_map.json`), laser planes (`light_planes.json`) and tracking diagnostics (`driver_log.json`).
 
-```powershell
-python -m walkthrough run session.zip --lhtool "path\to\apps\lhtool.exe" --out report
-```
-
-Open `report\index.html`. Walkthrough also writes JSON for body roles (`body_roles.json`), wireless loss (`loss_map.json`), base-station coverage (`occlusion_map.json`), laser planes (`light_planes.json`) and tracking diagnostics (`driver_log.json`).
-
-You can open a session three ways:
+Choose the input that matches your files.
 
 - Open a bug-report zip. It holds both the recording and its room map.
-- Open a single `.lhraw` or `.lhraw.gz` recording. If there is no room map beside it, Walkthrough uses your current saved room map and shows a warning. If you ran room setup again after recording, the positions in the report may not match the original room.
+- Open a single `.lhraw` or `.lhraw.gz` recording. Use `--room` to select the matching map. Without that option or a map beside the recording, Walkthrough uses your current saved room map and shows a warning. If you ran room setup again after recording, the positions in the report may not match the original room.
 - In the desktop app, drop a recording and its matching `roommap.json` together.
 
 The desktop file picker starts in `Documents\openhouse reports` when that folder exists. Walkthrough can find `lhtool.exe` in Downloads even when Windows **Extract All** puts the release in a folder inside another folder.
 
 By default, the command creates the report folder in the folder you run it from. Use `--out` to put it elsewhere. Replay needs about 2.2 GB of temporary disk space per recorded hour, plus space for input copies.
 
-## Diagnose a session
-
-Open `report\index.html` after a run. Each finding names its evidence and what you can conclude from it.
-
-- [Read the diagnostics](docs/diagnostics.md) to check laser timing, rejected light and tracking losses.
-- [Compare stock and openhouse](docs/ab-test.md) with the same pose measurements under both drivers.
-- [Analyze a session with a coding agent](docs/ai-analysis.md) to test explanations and plan a follow-up.
+Preflight reads the release's `BUILD.json` beside the executable or above its `apps` folder and the zip's `info.txt`. An older numeric version stops the run. Different build hashes alone cannot tell which is newer. Missing metadata appears as unknown. If you see **Cannot open capture**, extract a matching or newer [Windows release](https://github.com/YusufOzmen01/openhouse/releases) and select its tool.
 
 ## What the pages show
 
@@ -80,7 +97,7 @@ Open `report\index.html` after a run. Each finding names its evidence and what y
 | Wireless loss | Which device lost motion samples, when, and where in the room? | Gaps in each device's own clock, plus receiver link logs when available. The map covers only gaps of 0.2 seconds or less with a known position. Receiver direction and high-loss areas are estimates and do not identify a cause. |
 | Base-station coverage | Which station reached each device, and what might be in the way? | Recorded light hits. Shadows and blockers are modeled for Lighthouse 2.0 stations. |
 | Laser planes | Do both laser planes appear in the same half turn? | Recorded Lighthouse 2.0 hits grouped by sensor and sweep. |
-| Driver log and tracking losses | Which base had rejected light, and how long was tracking lost? | Replay states and events, plus the current and previous logs when supplied in a zip. |
+| Driver log and tracking losses | Which base had rejected light, and how long was tracking lost? | Replay states and events, plus `logs/openhouse.txt` for the current session and lighthouse lines in `steamvr/vrserver.previous.txt` for the previous session. |
 | 3D room | Where do paths, coverage, and loss line up? | Replayed paths, base-station coverage and wireless loss in one view. Needs WebGL 2. |
 
 openhouse reconstructs the device positions during replay. Short sessions and parts of the room you did not visit leave gaps.
@@ -93,17 +110,22 @@ Reports can include device serials and your room layout. Add `--anonymize` to re
 
 - `--lhtool PATH` picks the replay tool. If omitted, Walkthrough checks the openhouse install folders, `PATH`, and extracted openhouse releases in Downloads.
 - `--out DIR` sets the report folder. The default is `<capture-name>-walkthrough`. Use a new folder for each run.
+- `--room PATH` selects a matching map for a loose recording. Zips always use their embedded map.
+- `--scratch-dir DIR` puts temporary copies and replay output on a local drive with enough space.
+- `--open-index` opens the finished local report in your default browser on Windows.
 - `--keep-scratch` keeps the recording copy, replay trace, and cache in the temporary folder for debugging. Keep those files private.
 - `--reflections JSON` shows a precomputed reflections layer in the 3D room. Walkthrough does not include the analyzer that makes one.
 
 ## Desktop app (optional)
+
+Start the app with `walkthrough-app --anonymize` to replace identifiers in reports and hide paths in messages.
 
 ```powershell
 pip install ".[app]"
 walkthrough-app
 ```
 
-Choose **Try the demo**, or open a recording or bug-report zip. The app needs OpenGL 3.3 and uses Microsoft Edge to open reports and create optional PNGs. It still needs `lhtool.exe` for your own sessions.
+Choose **Try the demo**, or open a recording or bug-report zip. The app needs OpenGL 3.3 and uses Microsoft Edge to open reports and create optional PNGs. Use **Browse for lhtool.exe** for your own sessions. **Advanced** lets you choose a scratch folder or supply a reflections file. After replay, check **Overview** or select **Open index**.
 
 ## Demo pages
 

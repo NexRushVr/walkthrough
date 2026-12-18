@@ -11,6 +11,7 @@ import re
 import numpy as np
 
 from .body_roles import frame
+from .gaps import motion_measured
 from .report import angle, deg, fmt, groups, load, lower_priority, map_svg, pct, table, wrap, write_report
 from .radio_log import DEVICE, LOG_INTERVAL, RESET_DONGLE, dongle_mapping, parse_driver_log, parse_logs
 
@@ -20,6 +21,7 @@ RADIO_WINDOW = LOG_INTERVAL.total_seconds()
 RADIO_PATCH = 1.
 HOST_EPOCH = datetime(2000, 1, 1)
 TITLE = 'Wireless motion gaps and radio-exchange loss'
+UNMEASURED = 'Insufficient evidence. The sample timing could not establish a motion loss rate.'
 
 
 def counts(bins, r, m, length):
@@ -277,14 +279,17 @@ def analyze(info, a, reference=None, receivers=None, diagnostics=None, later=Non
             'bearing_step_deg': 360 // SECTORS,
             'time_bin_s': 10, 'duration_s': round(len(t) * info['bin_s'], 6), 'head_yaw': yaw_info, 'devices': {},
             'motion_signal': 'missing_motion_samples', 'doorman_signal': 'failed_radio_exchanges'}
+    if info.get('demo_route'):
+        data['position_note'] = 'The demo maps wireless data along the simulated route, including the replay gap.'
     for i, (d, meta) in enumerate(zip(info['devices'], info['metadata'])):
         if not any(link != 'wired' for link, _, _ in meta['endpoints']):
             continue
         r, m, long = (a[k][:, i] for k in ('received', 'missing', 'unplaced'))
+        measured = motion_measured(meta)
         prev = (reference or {}).get('devices', {}).get(d, {})
         ref_imu = prev.get('radio', {}).get('imu', {})
         head_delta = a['pos'][:, i, [0, 2]] - a['pos'][:, head, [0, 2]] if head is not None else np.zeros((len(t), 2))
-        position = valid[:, i] & (long == 0) & ((r + m) > 0)
+        position = valid[:, i] & (long == 0) & ((r + m) > 0) & measured
         loc = a['pos'][:, i, [0, 2]]
         xy, (n, g) = groups(np.floor(loc[position] / CELL).astype(int), r[position], m[position])
         eligible = n + g >= 500
@@ -313,7 +318,7 @@ def analyze(info, a, reference=None, receivers=None, diagnostics=None, later=Non
         if isinstance(dongle, dict):
             dongle = dongle.get('dongle')
         receiver_source = 'session report' if dongle else None
-        comparisons = match_slot_curves(info, meta, r, m, diagnostics)
+        comparisons = match_slot_curves(info, meta, r, m, diagnostics) if measured else {}
         later_receiver = (later or {}).get(d)
         later_name = re.sub(r'^(OHDG-\w+)/(\d+)$', r'\1 slot \2', later_receiver['dongle']) if later_receiver else None
         if seen_in_log := (receivers or {}).get(d):
@@ -344,15 +349,19 @@ def analyze(info, a, reference=None, receivers=None, diagnostics=None, later=Non
                               'receiver_curve_checks': comparisons,
                               'later_receiver': later_receiver,
                               'recorded_endpoints': meta['endpoints'],
-                              'received': int(r.sum()), 'missing': int(m.sum()),
-                              'missing_pct': pct(m.sum(), r.sum()+m.sum()),
-                              'first_half_pct': pct(m[start].sum(), (r[start]+m[start]).sum()),
-                              'second_half_pct': pct(m[~start].sum(), (r[~start]+m[~start]).sum()),
-                              'mapped_missing': int(g.sum()), 'long_gap_missing': int(long.sum()),
-                              'room_bearing_counts': absolute, 'body_bearing_counts': relative,
-                              'time_counts': by_time, 'minute_counts': by_minute, 'floor_cells': cells,
+                              'motion_measured': measured, 'received': int(r.sum()),
+                              'missing': int(m.sum()) if measured else None,
+                              'missing_pct': pct(m.sum(), r.sum()+m.sum()) if measured else None,
+                              'first_half_pct': pct(m[start].sum(), (r[start]+m[start]).sum()) if measured else None,
+                              'second_half_pct': pct(m[~start].sum(), (r[~start]+m[~start]).sum()) if measured else None,
+                              'mapped_missing': int(g.sum()) if measured else None,
+                              'long_gap_missing': int(long.sum()) if measured else None,
+                              'room_bearing_counts': absolute if measured else [],
+                              'body_bearing_counts': relative if measured else [],
+                              'time_counts': by_time if measured else [], 'minute_counts': by_minute if measured else [],
+                              'floor_cells': cells,
                               'cell_median_pct': round(100*median, 3) if eligible.any() else None,
-                              'hotspot_threshold_pct': round(100*threshold, 3),
+                              'hotspot_threshold_pct': round(100*threshold, 3) if measured else None,
                               'reference_missing': ref_imu.get('missing'),
                               'reference_received': ref_imu.get('samples'), 'direction': direction,
                               'radio_exchange': None}
@@ -394,11 +403,11 @@ def radio_timeline(rows, duration, *, rssi=False):
               else [('Failed exchanges', None, 'blue')])
     values = [value for row in rows for value in (row['rssi_dbm'] if rssi else [row['loss_pct']]) if value is not None]
     if not values:
-        return '<p>No RSSI readings were present in these reports.</p>'
+        return '<p>No signal strength readings were present in these reports.</p>'
     low, high = (min(values), max(values)) if rssi else (0, max(values))
     high = max(high, low + 1)
     unit = ' dBm' if rssi else '%'
-    label = 'Doorman RSSI' if rssi else 'Doorman failed radio exchanges'
+    label = 'Doorman signal strength' if rssi else 'Doorman failed radio exchanges'
     lines = []
     for name, index, color in series:
         for row in rows:
@@ -453,7 +462,7 @@ def render_radio(row, markers, duration):
             (map_svg([('loss', dots)], markers, ['Room x (m)', 'Room z (m)']) if dots else
              '<p>No fresh poses overlapped the assigned radio windows.</p>') +
             '</div><div><h3>Failed exchanges through the session</h3>' + radio_timeline(windows, duration) +
-            '<h3>Reported RSSI</h3><p><span class="key" style="background:var(--blue)"></span> Dongle hears tracker '
+            '<h3>Signal strength (dBm)</h3><p><span class="key" style="background:var(--blue)"></span> Dongle hears tracker '
             '<span class="key" style="background:var(--hot)"></span> Tracker hears dongle</p>' +
             radio_timeline(windows, duration, rssi=True) + '</div></div><h3>Receiver-bearing fits from radio loss</h3>' +
             table(['Receiver', *RADIO_FIT_COLUMNS], fits))
@@ -464,6 +473,12 @@ def render(data, *, short_stations=True):
     parts = []
     markers = [(p[0], p[2], s[-4:] if short_stations else s) for s, p in data['stations'].items()]
     for d, row in data['devices'].items():
+        if not row.get('motion_measured', True):
+            summary.append((d, row['receiver'] or '-', f'{row["received"]:,}', '-', 'Insufficient evidence',
+                            '-', '-', '-', '-'))
+            parts.append(f'<details><summary>{escape(d)} · {escape(row["model"])}</summary><p>{UNMEASURED}</p>'
+                         + render_radio(row, markers, data['duration_s']) + '</details>')
+            continue
         dr = row['direction']
         shown = shown_bearing(dr)
         summary.append((d, row['receiver'] or '—', f'{row["received"]:,}', f'{row["missing"]:,}',
@@ -512,7 +527,7 @@ def render(data, *, short_stations=True):
         radio_section = (
             '<section><h2>Doorman failed radio exchanges by receiver</h2><p>A failed exchange can still be followed by '
             'sample delivery. The driver reports one percentage for the previous 30 seconds. Each floor cell shows the '
-            'average of the report percentages, weighted by the time spent in that cell with a fresh pose. A window '
+            'average of the report percentages, weighted by the time spent in that cell with a usable position. A window '
             'can cover many cells. Colors therefore show coarse associations across a path through the room.</p>'
             '<p>The direction fit uses one observation per full slot report with at least 15 seconds of usable poses. '
             'It averages the bearing vectors within the window, compares windows for the same tracker in a 1 m patch '
@@ -523,9 +538,13 @@ def render(data, *, short_stations=True):
         note = '<p>Not enough data for radio analysis. No wireless devices were recorded.</p>'
     elif all(row['direction']['confidence'] == 'insufficient' for row in data['devices'].values()):
         note = '<p>Not enough data to fit a receiver bearing from motion samples.</p>'
+    positions = escape(data.get('position_note', 'Position comes from fresh replay poses.'))
     return ('<section><h2>Wireless motion samples</h2>' + note +
-            '<p>Missing samples are counted from the device clock with the session-report gap rules. '
-            'Position comes from fresh replay poses. Darker squares show a higher missing share. '
+            '<p>Motion loss is missing samples divided by expected samples (received plus missing). '
+            'Radio loss is failed exchanges divided by attempted exchanges in each reported window. '
+            'A failed exchange can still deliver a sample later. Neither percentage measures invalid poses. '
+            'Only gaps up to 0.2 s with a position are mapped. '
+            f'{positions} Darker squares show a higher missing share. '
             'Orange squares are inferred candidates above the device’s own median. The counts alone cannot '
             'identify a desk, phone, PC or other source. Time starts at the first recorded report.</p>'
             + table(['Device', 'Receiver', 'Received', 'Missing', 'Loss %', 'First half %', 'Second half %',
@@ -541,7 +560,7 @@ def main(*, priority=lower_priority):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('cache', type=Path)
     ap.add_argument('--reference', type=Path, help='Existing session_report .data.json for counts and receiver labels')
-    ap.add_argument('--driver-sidecar', type=Path, help='Recording .driver.jsonl.gz for per-slot radio loss and RSSI')
+    ap.add_argument('--driver-sidecar', type=Path, help='Recording .driver.jsonl.gz for radio loss and signal strength')
     ap.add_argument('--receiver-log', type=Path, help='Optional later vrserver.txt to corroborate receiver and slot')
     ap.add_argument('--out', type=Path, required=True)
     args = ap.parse_args()

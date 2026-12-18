@@ -45,8 +45,10 @@ python -m walkthrough ab compare --still runs\stock-still-1.csv runs\oh-still-1.
 
 **Tracked** is the share of polls with a valid `Running_OK` pose. A transition out of
 that state counts once. Motion glitches measure departures from constant velocity
-above 1, 2 or 5 cm, or 5 degrees, per minute. The check uses evenly spaced fresh
-poses. Flags less than four typical fresh-pose intervals apart count as one event
+above 1, 2 or 5 cm, or 5 degrees, per minute. The check uses triples of fresh poses
+with no intervening invalid poll. Each interval must be shorter than three times
+the median fresh-pose interval. The two intervals may differ by less than half
+that median plus 0.1 ms. Flags less than four median fresh-pose intervals apart count as one event
 unless an invalid poll intervenes. Fast movement can affect the result.
 `nan` means no usable triple of fresh, valid poses. Still results need at least 10 valid poses and give RMS,
 p99 and maximum distance from the median position, plus angular RMS around the middle valid orientation; with

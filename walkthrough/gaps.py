@@ -8,6 +8,11 @@ from . import recording
 LINK_STOCK, LINK_DOORMAN, LINK_WIRED = 'stock receiver', 'doorman', 'wired'
 
 
+def motion_measured(meta):
+    """Legacy caches supply counts directly. An empty or failed gap check leaves placeholder zeros."""
+    return 'gap_check' not in meta or 'missing' in meta['gap_check']
+
+
 def link_of(e):
     """The link an endpoint record stands for: a stock receiver (wireless kind), a Doorman Dongle slot (6767:0727) or a
     USB cable (any other wired kind)."""

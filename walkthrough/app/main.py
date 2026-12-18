@@ -1,6 +1,5 @@
 """Walkthrough desktop controller, frame loop and Windows entry point."""
 
-import argparse
 import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -9,11 +8,12 @@ from tempfile import TemporaryDirectory, gettempdir, mkdtemp
 from threading import Event, Thread
 
 from walkthrough import cli, replay
-from walkthrough.report import lower_priority
+from walkthrough.report import OldReport, check_report, lower_priority
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog='walkthrough-app', description=__doc__)
+    parser = cli.argument_parser(argv, prog='walkthrough-app', description=__doc__)
+    parser.add_argument('--anonymize', action='store_true', help='replace identifiers and hide local paths')
     parser.add_argument('--smoke', action='store_true', help='render each tab offscreen using a synthetic room')
     parser.add_argument('--screenshots', type=Path, metavar='DIR', help='save PNGs of the synthetic tabs with --smoke')
     args = parser.parse_args(argv)
@@ -22,32 +22,37 @@ def main(argv=None):
     try:
         from imgui_bundle import portable_file_dialogs
     except ImportError as error:
-        parser.exit(1, f'Install walkthrough[app] for the desktop app: {error}\n')
-    lower_priority()
+        detail = '' if args.anonymize else f': {error}'
+        parser.exit(1, f'Install walkthrough[app] for the desktop app{detail}\n')
     try:
+        lower_priority()
         if args.smoke:
             from .demo import make_result
 
             with TemporaryDirectory(prefix='walkthrough-smoke-') as temporary:
                 root = Path(temporary)
-                app = App(root, root)
+                app = App(root, root, anonymize=args.anonymize)
                 app.load(make_result(root))
                 _run_window(app, args.screenshots, smoke=True)
         else:
             reports = replay._local_appdata() / 'Walkthrough' / 'Reports'
             scratch = replay._scratch_location(gettempdir())
-            _run_window(App(reports, scratch))
-    except (OSError, RuntimeError) as error:
+            _run_window(App(reports, scratch, anonymize=args.anonymize))
+    except Exception as error:
+        if not args.anonymize and not isinstance(error, (OSError, RuntimeError)):
+            raise
+        message = cli.error_message(error, args.anonymize)
         if sys.stderr is not None:
-            print(f'Walkthrough: {error}', file=sys.stderr)
+            print(f'Walkthrough: {message}', file=sys.stderr)
         elif not args.smoke:
-            portable_file_dialogs.message('Walkthrough', str(error)).result()
+            portable_file_dialogs.message('Walkthrough', message).result()
         return 1
     return 0
 
 
 class App:
-    def __init__(self, reports, scratch):
+    def __init__(self, reports, scratch, *, anonymize=False):
+        self.anonymize = anonymize
         self.reports = reports
         self.scratch = scratch
         self.recordings = replay._local_appdata() / 'openhouse' / 'recordings'
@@ -67,6 +72,7 @@ class App:
         self.events = SimpleQueue()
         self.cancel = Event()
         self.worker = None
+        self.checks = []
 
     @property
     def busy(self):
@@ -75,14 +81,29 @@ class App:
     def load(self, result, data=None):
         from .panels import PanelData
 
-        self.result = result
-        self.data = PanelData.load(result) if data is None else data
         self.radio_device = 0
         self.shared_path = None
         self.tab = 'Overview'
-        self.status = 'Reports ready'
+        try:
+            if data is None:
+                data = PanelData.load(result)
+            else:
+                check_report(data.radio)
+        except OldReport as error:
+            self.result = self.data = None
+            self.status, self.error = str(error), True
+            return
+        self.result, self.data = result, data
+        self.status, self.error = 'Reports ready', False
 
-    def _start(self, task):
+    def _start(self, task, *, sharing=False):
+        self.shared_path = None
+        if not sharing:
+            # A new analysis owns the whole view, even if it fails or is cancelled.
+            self.tab = 'Overview'
+            self.checks.clear()
+            self.result = self.data = None
+            self.radio_device = 0
         self.cancel.clear()
         self.error = False
         self.fraction = 0.
@@ -97,7 +118,7 @@ class App:
             except replay.RunCancelled:
                 self.events.put(('cancelled', 'Cancelled'))
             except Exception as error:
-                self.events.put(('error', str(error)))
+                self.events.put(('error', cli.error_message(error, self.anonymize, sharing=sharing)))
 
         self.worker = Thread(target=work, name='walkthrough-worker')
         self.worker.start()
@@ -118,9 +139,9 @@ class App:
             recording = replay.pair_dropped([Path(path) for path in source]) if isinstance(source, list) else source
             if (isinstance(recording, Path) and replay._capture_stem(recording.name) is None
                     and recording.suffix.lower() != '.zip'):
-                raise ValueError('Select an .lhraw, .lhraw.gz or bug-report .zip.')
+                raise replay.InputError('Select an .lhraw, .lhraw.gz or bug-report .zip.')
             out = self._report_output('session-')
-            result = cli.run_all(recording, out, False, progress, cancel, lhtool=lhtool,
+            result = cli.run_all(recording, out, self.anonymize, progress, cancel, lhtool=lhtool,
                                  reflections=reflections, scratch_dir=self.scratch)
             return 'loaded', (result, PanelData.load(result))
 
@@ -151,7 +172,7 @@ class App:
             replay._scratch_location(self.reports)
             return 'shared', export(result, parent, self.scratch, progress, cancel)
 
-        self._start(write_share)
+        self._start(write_share, sharing=True)
 
     def _pick_file(self, title, folder, filters, action):
         from imgui_bundle import portable_file_dialogs
@@ -174,6 +195,12 @@ class App:
         self._pick_file('Choose reflections JSON', Path.home(), ['Reflections report', '*.json'],
                         lambda path: setattr(self, 'reflections', path))
 
+    def pick_scratch(self):
+        from imgui_bundle import portable_file_dialogs
+
+        self.dialog = portable_file_dialogs.select_folder('Choose a local folder for temporary files', str(self.scratch))
+        self.dialog_action = lambda path: setattr(self, 'scratch', replay._scratch_location(path))
+
     def pick_share_folder(self):
         from imgui_bundle import portable_file_dialogs
 
@@ -186,15 +213,17 @@ class App:
                 raise FileNotFoundError(f'Folder unavailable: {folder}')
             os.startfile(folder)
         except OSError as error:
-            self.status, self.error = str(error), True
+            private = self.anonymize or folder == self.shared_path
+            self.status, self.error = cli.error_message(error, private), True
 
     def open_report(self, name):
         from .share import open_page
 
         try:
-            open_page(self.result.out / name, self.scratch)
+            page, _, anchor = name.partition('#')
+            open_page(self.result.out / page, self.scratch, anchor)
         except OSError as error:
-            self.status, self.error = str(error), True
+            self.status, self.error = cli.error_message(error, self.anonymize), True
 
     def poll(self):
         if self.dialog is not None and self.dialog.ready(0):
@@ -202,7 +231,10 @@ class App:
             action = self.dialog_action
             self.dialog = self.dialog_action = None
             if path:
-                action(Path(path[0] if isinstance(path, list) else path))
+                try:
+                    action(Path(path[0] if isinstance(path, list) else path))
+                except (OSError, ValueError) as error:
+                    self.status, self.error = cli.error_message(error, self.anonymize), True
         while True:
             try:
                 event, value = self.events.get_nowait()
@@ -211,12 +243,14 @@ class App:
             if event == 'progress':
                 if not self.cancel.is_set():
                     self.status, self.fraction = value
+                    if 0 < self.fraction < .08 and not self.status.startswith('Generating'):
+                        self.checks.append(self.status)
                 continue
             self.worker.join()
             self.worker = None
             if event == 'loaded':
                 self.load(*value)
-                if self.result.room_note:
+                if self.result and self.result.room_note:
                     self.status, self.error = self.result.room_note, False
             elif event == 'shared':
                 self.shared_path = value.out

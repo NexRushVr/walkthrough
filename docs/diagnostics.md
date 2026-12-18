@@ -1,6 +1,6 @@
 # Read the session diagnostics
 
-[Run Walkthrough](../README.md#use-your-own-session) on a report zip with a recording.
+[Run Walkthrough](../README.md#run-one-report) on a report zip with a recording.
 Open `index.html` and start with a finding. Follow the page links to check the counts.
 A log can cover a longer session than the recording. The replay reconstructs tracking
 from the recording and the supplied room map. It cannot tell you exactly what a game saw.
@@ -10,6 +10,32 @@ including the device model scales in `lighthouse_scale.json`. Missing scales can
 the onset of a loss. In a controlled replay with only the scale file restored, the loss
 duration closely matched the live duration. The isolated run showed a longer loss.
 Keep the resource policy the same when comparing runs and use the live log for live timing.
+
+## What went wrong?
+
+Overview and the index show the longest completed replay loss first when available.
+Use **See evidence** to open its row. Follow the device link to check a guessed role.
+Only the demo supplies confirmed foot placements. The summary shows representative
+rows. Use the full pages for other devices or shorter episodes.
+
+- **Finding** identifies a measured event or pattern. Check its clock and try the suggested test.
+- **No finding** applies only to the named check. Other devices, times or unmeasured signals can differ.
+- **Insufficient evidence** means a check lacks usable data or a pattern is ambiguous.
+  A missing count stays unknown.
+
+Open **Wireless loss** for sample counts and rates. The summary gives no wireless
+verdict. Motion loss divides missing samples by received plus missing samples.
+A gap belongs to the bin where the next sample arrived, so it can start before
+the displayed window. A zero rate does not establish continuous reception.
+Radio loss divides failed exchanges by attempted exchanges in each link window.
+Either can occur while tracking stays valid. The floor map requires a fresh
+position and gaps of at most 0.2 seconds.
+
+Coverage compares whole-recording device/base totals with at least 140 adjusted
+expected sweeps. It highlights the lowest seen fraction, flagging 22% or lower.
+These screening limits come from the coverage map. Individual shadow cells also
+require repeated visits or multiple devices. If the current room map replaced the
+recording's map, check spatial conclusions again with the paired map.
 
 ## Laser planes
 
@@ -26,9 +52,10 @@ its own scale. Hover for counts. The highest doubled sweep rates come first.
   center of the hits within two bins on either side, wrapping across the sync word.
   The two strongest all-hit peaks must be at least 15 bins apart. Margins are
   absolute distances to 0.5. `near_half` means either peak is less than 0.05 turn away.
-- Below 500 sweeps there is no verdict. At least 51 pairs are needed for the gap
-  percentiles (p10, median, p90 in ms). `ok` means the flag did not fire, including
-  cases with too few pairs. It cannot rule out a short problem.
+- Below 500 sweeps or 51 timed pairs there is insufficient evidence for a timing
+  verdict (JSON null). Even a clean control may have very few repeats. With both
+  limits met, `no_finding` means fewer than 10% doubled sweeps. Short episodes can
+  still occur. Gap percentiles are p10, median and p90 in milliseconds.
 - At 10% or more doubled sweeps and at least 51 pairs, `pair_verdict` checks for
   `tight_pairs`. The median gap must be 0.25 to 0.40 of that channel's nominal
   turn period, and p90 minus p10 must be below 1 ms. The pair peaks must share
@@ -54,7 +81,9 @@ reflection. Compare other viewing angles and a known-good recording.
 
 `driver_log.html` and `driver_log.json` separate the replay, `logs/openhouse.txt` and
 the previous session's lighthouse lines in `steamvr/vrserver.previous.txt`. Raw files
-without those logs still get replay results. The demo has no raw sweeps or replay.
+without those logs still get replay results. For a live comparison, save a report
+immediately after the symptom. The demo supplies synthetic hits, trace states and
+driver events without running an executable.
 
 - One rejection run is one driver warning about consecutive well-lit frames. Expand
   the groups for sensor rows, corrections and limits. Counts use the reporting
@@ -63,7 +92,9 @@ without those logs still get replay results. The demo has no raw sweeps or repla
   from the breakdown and flags a mismatch with the raw phrase count. Minute buckets count
   runs, losses, resets, restart warnings and messages that no light fits.
 - Log times start at the beginning of the first logged minute. Replay times start at
-  the first trace sample. Loss lasts from `lost` to `tracking` on the same device.
+  the first trace sample. The index converts that time to recording seconds by
+  adding `recording_offset_s` (first trace time minus first recorded report time).
+  Loss lasts from `lost` to `tracking` on the same device.
   Replay ignores startup before the first fix for loss durations, but the per-minute
   counts include every lost, reset and restart event. Unfinished losses and disconnects have
   no duration. A restart within the preceding second is shown alongside the loss.
@@ -84,8 +115,8 @@ without those logs still get replay results. The demo has no raw sweeps or repla
   qualifying window was available.
   Replay measures the windows in wall time but timestamps events in recording time.
   Walkthrough omits these unaligned windows. Replay losses show recorded sweeps with
-  at least two sensors in complete 0.1 s bins. These counts do not tell you how many
-  frames the filter used.
+  at least two sensors in complete 0.1 s bins. These counts do not establish continuous
+  reception or tell you how many frames the filter used.
 - One keyframe at 0.0 mm is normal for the origin. Slow RunFrame rows separate the
   time spent in the stock display driver. That portion is outside openhouse tracking.
 

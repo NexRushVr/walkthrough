@@ -15,6 +15,9 @@ ROOM_DATA = re.compile(r'(<script id="room-data" type="application/json">)(.*?)(
 RECEIVER_FIELDS = {'receiver', 'dongle', 'receiver_slot'}
 DEVICE_FIELDS = {'device', 'head_device', 'devices'}
 NAME_MAPS = {'devices': 'Tracker', 'bases': 'Base', 'stations': 'Base'}
+# Labels this module gives out. They are kept only in data this module already stamped as anonymized,
+# so anonymizing twice changes nothing while a label-shaped original name is still replaced.
+LABEL = re.compile(r'(?:Tracker \d+|Base(?: ch)? \d+|Receiver [A-Z]+)', re.IGNORECASE)
 RECEIVER_MAPS = {'doorman_receivers', 'receiver_curve_checks', 'receiver_directions'}
 
 
@@ -63,6 +66,12 @@ def apply(out_dir, mapping, *, shared_recording=None):
     out = Path(out_dir)
     labels = {serial.upper(): label for serial, label in mapping.items()}
     used = set(labels.values())
+    # Reserve the labels of data anonymized before, so new labels never collide with them.
+    for path in out.glob('*.json'):
+        text = path.read_text(encoding='utf-8')
+        if json.loads(text).get('anonymized') is True:
+            used.update(LABEL.findall(text))
+    trusted = [False]  # whether the document being redacted was stamped by this module
     names = sorted(filter(_serial_like, labels), key=len, reverse=True)
     embedded = re.compile('|'.join([*map(re.escape, names), SERIAL.pattern]), re.IGNORECASE)
     tracked = {name: label for name, label in labels.items() if not label.startswith('Receiver ')}
@@ -73,6 +82,8 @@ def apply(out_dir, mapping, *, shared_recording=None):
     }
 
     def label_name(name, kind):
+        if trusted[0] and LABEL.fullmatch(name):
+            return name
         name = name.upper()
         if name not in labels:
             labels[name] = next(label for label in generators[kind] if label not in used)
@@ -132,10 +143,36 @@ def apply(out_dir, mapping, *, shared_recording=None):
 
     documents = {}
     for path in sorted(out.glob('*.json')):
-        data = report_data(json.loads(path.read_bytes()))
+        data = json.loads(path.read_bytes())
+        trusted[0] = data.get('anonymized') is True
+        data = report_data(data)
+        data['anonymized'] = True
         path.write_text(json.dumps(data, allow_nan=False, separators=(',', ':')) + '\n', encoding='utf-8')
         documents[path.stem] = data
 
+    _render_pages(out, documents)
+    path = out / 'room3d.html'
+    if path.exists():
+        room = json.loads(ROOM_DATA.search(path.read_text(encoding='utf-8'))[2])
+        trusted[0] = room.get('anonymized') is True
+        if trusted[0]:
+            used.update(LABEL.findall(json.dumps(room)))
+        layer = reflection_data(room.pop('reflections'))
+        room = report_data(room)
+        room['anonymized'] = True
+        room['reflections'] = layer
+        path.write_bytes(room3d.render(room))
+
+    if (out / 'index.html').exists() and 'driver_log' in documents:
+        findings.write_index(out / 'index.html', documents['driver_log']['recording'])
+    known = re.compile('|'.join(map(re.escape, names)) or r'(?!)', re.IGNORECASE)
+    for path in sorted((*out.glob('*.json'), *out.glob('*.html'))):
+        text = DATA_URI.sub('', path.read_text(encoding='utf-8'))
+        if known.search(text) or SERIAL.search(text):
+            raise RuntimeError(f'An identifier is still in {path.name}. The report was not anonymized.')
+
+
+def _render_pages(out, documents):
     renderers = {
         'body_roles': (body_roles.TITLE, body_roles.render),
         'driver_log': (driver_log.TITLE, driver_log.render),
@@ -148,18 +185,3 @@ def apply(out_dir, mapping, *, shared_recording=None):
         if path.exists() and stem in documents:
             data = documents[stem]
             path.write_text(html_page(title, data['recording'], render(data)), encoding='utf-8')
-    path = out / 'room3d.html'
-    if path.exists():
-        room = json.loads(ROOM_DATA.search(path.read_text(encoding='utf-8'))[2])
-        layer = reflection_data(room.pop('reflections'))
-        room = report_data(room)
-        room['reflections'] = layer
-        path.write_bytes(room3d.render(room))
-
-    if (out / 'index.html').exists() and 'driver_log' in documents:
-        findings.write_index(out / 'index.html', documents['driver_log']['recording'])
-    known = re.compile('|'.join(map(re.escape, names)) or r'(?!)', re.IGNORECASE)
-    for path in sorted((*out.glob('*.json'), *out.glob('*.html'))):
-        text = DATA_URI.sub('', path.read_text(encoding='utf-8'))
-        if known.search(text) or SERIAL.search(text):
-            raise RuntimeError(f'An identifier is still in {path.name}. The report was not anonymized.')

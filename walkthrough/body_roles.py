@@ -288,10 +288,13 @@ def analyze(info, a):
         if static[i] and m['class'] == 'hmd':
             name = 'Valve Index' if m['model'] == 'Utah MP' else 'spare'
             interpretation = f'Probably a stationary {name} headset.'
-        out['devices'][d] = {'guess': guess, 'confidence': round(confidence, 3),
+        out['devices'][d] = {'guess': guess, 'confirmed_role': m.get('confirmed_role'),
+                             'confidence': round(confidence, 3),
                              'score_type': 'heuristic', 'thirds': thirds, 'alternatives': scores[1:3],
                              'model': m['model'], 'hardware_class': m['class'], 'evidence': e,
                              'interpretation': interpretation}
+        if m.get('demo_control'):
+            out['devices'][d]['demo_control'] = True
     paired_sides(out['devices'], info, a['pos'], valid, yaw, yaw_valid)
     return out
 
@@ -319,7 +322,8 @@ def render(data):
             f'{escape(f["evidence"])} {escape(data["head_reason"])} '
             f'{escape(data["head_yaw"].get("method", ""))}</p>'
             + note + table(['Device', 'Hardware', 'Guess', 'Score', 'Pose s', 'Height m', 'Below head m',
-                     'Forward m', 'Right m', 'Swing m', 'Gyro °/s', 'Accel g', 'Step Hz', 'First / middle / last'], rows)
+                     'Forward m', 'Right m', 'Swing m', 'Gyro °/s', 'Accel g', 'Step Hz', 'First / middle / last'],
+                           rows, 'role')
             + ''.join(interpretations)
             + '</section><section><h2>What the numbers mean</h2><p>The recording supplies IMU motion and hardware '
             'identity. Openhouse supplies the pose estimates; the table uses medians of fresh pose bins. Negative right '
