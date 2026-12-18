@@ -131,29 +131,30 @@ def is_doorman(e):
     return e.vid == DOORMAN_VID and e.pid == DOORMAN_PID
 
 
-def read_records(path):
+def read_records(path, *, raw_endpoints=False):
     """Yields ('endpoint', Endpoint) and ('report', host_time, ep, last_in_batch, bytes)
     in file order, as RawCaptureReader::ReadAll. Raises ValueError on a malformed file
     (after yielding everything before the error). Unlike the C++, an endpoint of a kind
     newer than KIND_BUTTONS is yielded rather than refused (the record carries its own
-    lengths); Decoder skips it and its reports."""
+    lengths); Decoder skips it and its reports. With raw_endpoints, return every
+    endpoint as ('endpoint', number, original_record_bytes) for lossless cuts."""
     with open(path, 'rb') as f:
         prefix = f.read(len(MAGIC))
         if prefix.startswith(b'\x1f\x8b'):
             f.seek(0)
             try:
                 with io.BufferedReader(gzip.GzipFile(fileobj=f), 1 << 20) as stream:
-                    yield from _read_records(stream)
+                    yield from _read_records(stream, raw_endpoints)
             except (EOFError, gzip.BadGzipFile, zlib.error) as ex:
                 raise ValueError('invalid gzip capture: %s' % ex) from ex
             return
         if len(prefix) < len(MAGIC):
             raise ValueError('not an .lhraw file (too short)')
         with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as stream:
-            yield from _read_records(stream)
+            yield from _read_records(stream, raw_endpoints)
 
 
-def _read_records(stream):
+def _read_records(stream, raw_endpoints=False):
     read = stream.read
 
     def read_exact(size, field):
@@ -185,7 +186,9 @@ def _read_records(stream):
                 raise ValueError('invalid endpoint config length at byte %d' % stream.tell())
             config = read_exact(n, 'endpoint config')
             record = fields, serial, ranges, config
-            if seen.get(ep) != record:
+            if raw_endpoints:
+                yield ('endpoint', ep, rtype + b''.join(record))
+            elif seen.get(ep) != record:
                 seen[ep] = record
                 yield ('endpoint', Endpoint(ep, vid, pid, iface, kind, serial.decode('latin-1'), gyro, accel,
                                             config.decode('utf-8', 'replace')))
@@ -195,6 +198,10 @@ def _read_records(stream):
             _version_of(header, 'bad joined capture header at byte %d' % offset)
         else:
             raise ValueError('unknown record type %d at byte %d' % (rtype[0], stream.tell() - 1))
+
+
+def write_report_record(stream, host, ep, last, data):
+    stream.write(b'\x02' + _REPORT.pack(host, ep, last, len(data)) + data)
 
 
 class TickUnwrapper:

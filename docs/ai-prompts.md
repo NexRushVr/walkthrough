@@ -66,14 +66,14 @@ From copied zip listings, recording and room hashes, maps and log markers, draft
 Compare these baseline, change and repeat reports, mapping epochs, activity notes and unchanged controls. Match physical devices privately, never by anonymous label order. Match build, resource policy, room, activity and exposure. Show dated rates, absolute and control-relative changes, repeat spread, assignment confounds and an inconclusive verdict when warranted.
 ```
 
-### P05 Plan a short replay clip
+### P05 Choose which clip to review
 
-- **Inputs** — Symptom, capture limits and a loss timeline.
-- **Expected output** — A proposed range, companion files and validation steps.
-- **Status** — not in Walkthrough yet
+- **Inputs** — Your symptom and the suggested clips from a reviewed Timeline report.
+- **Expected output** — A choice of event to inspect and a reason.
+- **Status** — Covered by [`walkthrough trim`](timeline-and-trim.md). Choosing the event that best matches your symptom remains manual.
 
 ```text
-Given the loss timeline, capture bounds and my symptom, propose a minimal clip with lead-in for initialization and recovery after the event. Return capture offsets, clock conversion, required endpoints, map, dongle config and log companions and a validation checklist comparing event order and counts in the overlap. Plan only, no byte slicing.
+Which suggested clip best matches what I saw? Point to the evidence, flag any timing uncertainty and explain what I should look for when I review it.
 ```
 
 ### P06 Review what I plan to share

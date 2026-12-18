@@ -3,14 +3,15 @@
 from dataclasses import dataclass
 import json
 
-from imgui_bundle import imgui, implot
+from imgui_bundle import IM_COL32, imgui, implot
 import numpy as np
 
+from walkthrough import timeline, timeline_page
 from walkthrough.anonymize import ROOM_DATA
 from walkthrough.findings import CLOCKS, FINDING, PAGES, summarize
 from walkthrough.light_planes import LH2_REQUIRED
 from walkthrough.loss_map import UNMEASURED
-from walkthrough.report import check_report, load_reports, pct
+from walkthrough.report import check_report, load_report_set, pct
 
 from . import theme, view3d
 
@@ -23,11 +24,13 @@ class PanelData:
     room: dict
     timelines: dict
     summary: list
+    activity: dict
 
     @classmethod
     def load(cls, result):
         pages = ['index.html', *(name for name, _ in PAGES)]
-        body, radio, coverage, planes, driver = load_reports(result.out, pages=pages)
+        reports, activity = load_report_set(result.out, pages=pages)
+        body, radio, coverage, planes, driver = reports
         embedded = ROOM_DATA.search((result.out / 'room3d.html').read_text(encoding='utf-8'))
         if embedded is None:
             raise ValueError('The 3D report is missing its room data.')
@@ -40,7 +43,7 @@ class PanelData:
                              for _, received, missing in bins], dtype=float)
             timelines[serial] = seconds, loss
         summary = summarize(body, radio, coverage, planes, driver)
-        return cls(body, radio, coverage, room, timelines, summary)
+        return cls(body, radio, coverage, room, timelines, summary, activity)
 
 
 def _table(name, columns, rows):
@@ -259,6 +262,58 @@ def reflections(app):
         imgui.text_wrapped('Walkthrough displays a reflections JSON made by a separate analyzer. Load one on Overview before opening a recording.')
 
 
+def activity(app):
+    data = app.data.activity
+    if imgui.button('Open Timeline report'):
+        app.open_report('timeline.html')
+    colors = dict(zip(timeline.CLASSES, (IM_COL32(66, 78, 91, 255), IM_COL32(87, 191, 132, 255),
+                                       IM_COL32(110, 168, 255, 255), IM_COL32(255, 145, 60, 255),
+                                       IM_COL32(160, 160, 160, 255))))
+    imgui.text_wrapped('Still (slate), light (green), active (blue), fast (orange), unknown (gray)')
+    duration = data['duration_s'] or 1
+    for name, row in data['devices'].items():
+        imgui.text_unformatted(f"{name} ({row['kind']})")
+        start = imgui.get_cursor_screen_pos()
+        width = max(1, imgui.get_content_region_avail().x)
+        height = imgui.get_font_size() * .8
+        imgui.dummy((width, height))
+        draw = imgui.get_window_draw_list()
+        for i, b in enumerate(row['bins']):
+            left = start.x + width * i / duration
+            right = start.x + width * min(duration, i + 1) / duration
+            draw.add_rect_filled((left, start.y), (right, start.y + height), colors[b['activity']])
+        if imgui.is_item_hovered():
+            t = int((imgui.get_mouse_pos().x - start.x) / width * duration)
+            imgui.set_tooltip(f"{t} s, {row['bins'][min(t, len(row['bins'])-1)]['activity']}")
+    imgui.text_wrapped('Longest quiet stretches (seconds)')
+    imgui.text_wrapped(', '.join(f'{a:g} to {b:g}' for a, b in data['quiet'][:5]) or 'None')
+    pre, post = app.clip_roll
+    _, pre = imgui.slider_float('Pre-roll (s)', pre, 0., 120., '%.1f')
+    _, post = imgui.slider_float('Post-roll (s)', post, 0., 120., '%.1f')
+    app.clip_roll = pre, post
+    allowed = app.result.source is not None and not (app.anonymize or app.result.synthetic)
+    imgui.text_wrapped('Private ZIPs include extra replay warm-up, starting at 15 s and extending back to '
+                       'the recording start if needed. The entire displayed range must pass parity.'
+                       if allowed else 'Open the original in private mode to trim.')
+    number = 0
+    for field, title in [('clips', 'Problems'), ('highlights', 'Fast movement')]:
+        events = [e for clip in data[field] for e in clip['evidence']]
+        clips = timeline.suggestions(events, duration, pre, post)
+        if field == 'clips':
+            imgui.text_wrapped(timeline_page.summary(dict(data, clips=clips)))
+        imgui.separator_text(f'{title} ({len(clips)})')
+        for clip in clips:
+            number += 1
+            strongest = max(clip['evidence'], key=lambda e: e['severity'])
+            imgui.text_wrapped(f"#{number}  {clip['start_s']:.2f} to {clip['end_s']:.2f} s. "
+                               + timeline_page.evidence(strongest))
+            if allowed:
+                imgui.begin_disabled(app.busy or app.dialog is not None)
+                if imgui.button(f'Trim this clip##{number}'):
+                    app.pick_trim(clip, number)
+                imgui.end_disabled()
+
+
 def share(app):
     imgui.text_wrapped('Share creates a local HTML bundle and PNGs with tracker, base and receiver identifiers replaced.')
     imgui.text_wrapped('The pages still show room geometry and device paths. Review them before sharing.')
@@ -274,6 +329,7 @@ def share(app):
 
 TABS = {
     'Overview': overview,
+    'Timeline': activity,
     'Body': body,
     'Wireless loss': radio,
     'Base stations': base_stations,
@@ -284,7 +340,7 @@ TABS = {
 
 
 def draw(app):
-    if app.data is None and app.tab in {'Body', 'Wireless loss', 'Base stations', '3D room'}:
+    if app.data is None and app.tab in {'Timeline', 'Body', 'Wireless loss', 'Base stations', '3D room'}:
         imgui.text_disabled('Open a recording or bug report on Overview to see results.')
     else:
         TABS[app.tab](app)

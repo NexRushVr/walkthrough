@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import re
 
-from . import body_roles, driver_log, findings, light_planes, loss_map, occlusion_map, room3d
+from . import body_roles, driver_log, findings, light_planes, loss_map, occlusion_map, room3d, timeline_page
 from .report import html_page
 
 SERIAL = re.compile(r'LH[RB]-[0-9A-Z_-]+|OHDG-[0-9A-Z_-]*', re.IGNORECASE)
@@ -150,6 +150,8 @@ def apply(out_dir, mapping, *, shared_recording=None):
         path.write_text(json.dumps(data, allow_nan=False, separators=(',', ':')) + '\n', encoding='utf-8')
         documents[path.stem] = data
 
+    if (out / 'timeline.html').exists() and 'timeline' not in documents:
+        raise ValueError('Timeline data missing. Rebuild the report before sharing.')
     _render_pages(out, documents)
     path = out / 'room3d.html'
     if path.exists():
@@ -174,6 +176,7 @@ def apply(out_dir, mapping, *, shared_recording=None):
 
 def _render_pages(out, documents):
     renderers = {
+        'timeline': (timeline_page.TITLE, timeline_page.render),
         'body_roles': (body_roles.TITLE, body_roles.render),
         'driver_log': (driver_log.TITLE, driver_log.render),
         'light_planes': (light_planes.TITLE, light_planes.render),

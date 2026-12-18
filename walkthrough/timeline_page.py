@@ -1,0 +1,126 @@
+"""Self-contained Timeline report, rendered only from structured measurements."""
+
+from html import escape
+
+from .report import table
+from .timeline import CLASSES
+
+TITLE = 'Timeline'
+COLORS = dict(zip(CLASSES, ('var(--line)', 'var(--lit)', 'var(--blue)', 'var(--hot)', 'var(--visited)')))
+
+
+def clock(seconds):
+    minutes, remainder = divmod(round(seconds), 60)
+    return f'{minutes}:{remainder:02}'
+
+
+def summary(data):
+    clips = data['clips']
+    total = sum(c['end_s'] - c['start_s'] for c in clips)
+    unit = 'clip' if len(clips) == 1 else 'clips'
+    return (f'{data["quiet_pct"]:.0f}% of this session was quiet; '
+            f'{len(clips)} suggested {unit}, total {clock(total)}.')
+
+
+def evidence(row):
+    kind = row['kind']
+    if kind == 'loss':
+        detail = f'{row["end_s"] - row["start_s"]:.2f} s' + ('' if row['recovered'] else ' until disconnect or end')
+    elif kind == 'jump':
+        detail = f'{row["distance_m"]:.2f} m'
+    elif kind == 'sample gap':
+        detail = f'{row["missing"]} of {row["expected"]} missing'
+    elif kind == 'rejection':
+        detail = f'{row["frames"]} frames, {row["base"]}'
+    elif kind == 'split activity':
+        detail = (f'channel {row["channel"]}, {row["doubled"]}/{row["sweeps"]} doubled sweeps '
+                  f'in minute {row["minute"] + 1}')
+    else:
+        detail = f'{row["severity"]:.2f} times fast threshold'
+    return f'{row["device"]} at {row["start_s"]:.2f} s, {kind} ({detail})'
+
+
+def _bands(data):
+    duration = data['duration_s'] or 1
+    scale = 1000 / duration
+    parts = ['<div class="tracks"><span>Recording time</span><div class="ticks">']
+    parts.extend(f'<span>{clock(i * duration / 4)}</span>' for i in range(5))
+    parts.append('</div><b>Problems</b><div class="lane">')
+    for number, clip in enumerate(data['clips'], 1):
+        for row in clip['evidence']:
+            left = 100 * row['start_s'] / duration
+            width = 100 * (row['end_s'] - row['start_s']) / duration
+            title = escape(evidence(row))
+            parts.append(f'<a href="#clip-{number}" aria-label="{title}" title="{title}" '
+                         f'style="left:{left:.4f}%;width:{width:.4f}%"></a>')
+    parts.append('</div>')
+    for name, device in data['devices'].items():
+        parts.append(f'<span>{escape(name)}<br><small>{escape(device["kind"])}</small></span>'
+                     '<svg viewBox="0 0 1000 24" preserveAspectRatio="none">')
+        for i, b in enumerate(device['bins']):
+            level = b['activity']
+            details = [f'{i} s, {level}']
+            for field, unit in (('accel_g', 'g'), ('gyro_dps', 'deg/s gyro'),
+                                ('speed_mps', 'm/s'), ('angular_dps', 'deg/s replay')):
+                if b[field] is not None:
+                    details.append(f'{b[field]:.3f} {unit}')
+            parts.append(f'<rect x="{i * scale:.4f}" width="{scale + .05:.4f}" height="24" '
+                         f'fill="{COLORS[level]}"><title>{", ".join(details)}</title></rect>')
+        parts.append('</svg>')
+    return ''.join(parts) + '</div>'
+
+
+def _clips(data, clips, first):
+    parts = []
+    for number, clip in enumerate(clips, first):
+        start, end = clip['start_s'], clip['end_s']
+        rows = sorted(clip['evidence'], key=lambda e: -e['severity'])
+        command = (f'walkthrough trim report.zip --clip {number} --pre-roll {data["pre_roll_s"]} '
+                   f'--post-roll {data["post_roll_s"]} --out clip-{number}.zip')
+        parts.append(f'<article id="clip-{number}"><h3>#{number} &nbsp; {start:.3f} to {end:.3f} s</h3>'
+                     f'<p>{escape(evidence(rows[0]))}</p><code>{escape(command)}</code>')
+        if len(rows) > 1:
+            items = ''.join(f'<li>{escape(evidence(e))}</li>' for e in rows[1:])
+            parts.append(f'<details><summary>{len(rows)-1} more markers</summary><ul>{items}</ul></details>')
+        parts.append('</article>')
+    return ''.join(parts) or '<p>None found.</p>'
+
+
+def render(data):
+    key = ' '.join(f'<span class="key" style="background:{color}"></span> {level}'
+                   for level, color in COLORS.items())
+    shares = table(['Device', *(x.title() + ' %' for x in CLASSES)],
+                   ([name, *['-' if row['share_pct'][x] is None else f'{row["share_pct"][x]:.1f}'
+                             for x in CLASSES]] for name, row in data['devices'].items()))
+    fastest = table(['Device', 'Start (s)', 'End (s)', 'Times fast threshold'],
+                    ([r['device'], r['start_s'], f'{r["end_s"]:.2f}', f'{r["score"]:.2f}']
+                     for r in data['fastest']))
+    quiet = table(['Skip from (s)', 'To (s)', 'Length'],
+                  ([a, f'{b:.3f}', clock(b-a)] for a, b in data['quiet']))
+    return f"""<style>
+.tracks{{display:grid;grid-template-columns:minmax(7em,18%) 1fr;align-items:center;gap:6px 12px;
+font-size:.86rem;overflow-wrap:anywhere}}.tracks svg,.lane{{width:100%;height:24px}}
+.ticks{{display:flex;justify-content:space-between;font-variant-numeric:tabular-nums}}
+.lane{{position:relative;background:var(--bg)}}.lane a{{position:absolute;height:100%;min-width:4px;
+background:var(--block);border-radius:3px}}.lane a:hover,.lane a:focus{{outline:2px solid var(--ink)}}
+article{{padding:10px 0;border-top:1px solid var(--line)}}code{{display:block;user-select:all;
+overflow-wrap:anywhere;background:var(--bg);padding:10px}}a{{color:var(--blue)}}
+</style><p><strong>{summary(data)}</strong> <a href="#suggestions">Problems</a> &middot;
+<a href="#fast">Fast movement</a> &middot; <a href="#quiet">Skip quiet stretches</a></p>
+<section><h2>Motion by second</h2><p>{key}</p>{_bands(data)}
+<p class="sub">Hover for sensor and replay measurements. Select a purple marker to see its clip.
+Only events on the recording clock appear here. Split markers show peak doubled sweeps in a minute
+on a pair flagged by Laser planes.</p>
+<details><summary>Time in each class</summary>{shares}</details></section>
+<section id="suggestions"><h2>Suggested problem clips</h2>
+<p>Ranked by strongest evidence. Overlapping windows include {data['pre_roll_s']:g} s before
+and {data['post_roll_s']:g} s after events where available. Replace <b>report.zip</b> with the original input.
+Trim checks the entire displayed range. It adds 15 s of replay warm-up where available and extends it
+back to the recording start if needed. The command reports the warm-up saved in the private ZIP.
+This extra time does not change clip numbers or merge clips.</p>
+{_clips(data, data['clips'], 1)}</section>
+<section id="fast"><h2>Fast movement</h2><p>Highlights are ranked separately and can overlap problem clips.</p>
+<details><summary>Fastest one-second windows</summary>{fastest}</details>
+{_clips(data, data['highlights'], len(data['clips']) + 1)}</section>
+<section id="quiet"><h2>Longest quiet stretches</h2><p>All measured devices were still,
+allowing light headset motion. Check for tracking problems before skipping.</p>{quiet}</section>"""

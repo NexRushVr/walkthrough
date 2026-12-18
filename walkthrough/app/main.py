@@ -73,6 +73,7 @@ class App:
         self.cancel = Event()
         self.worker = None
         self.checks = []
+        self.clip_roll = (15., 10.)
 
     @property
     def busy(self):
@@ -94,11 +95,12 @@ class App:
             self.status, self.error = str(error), True
             return
         self.result, self.data = result, data
+        self.clip_roll = data.activity['pre_roll_s'], data.activity['post_roll_s']
         self.status, self.error = 'Reports ready', False
 
-    def _start(self, task, *, sharing=False):
+    def _start(self, task, *, sharing=False, keep_result=False):
         self.shared_path = None
-        if not sharing:
+        if not sharing and not keep_result:
             # A new analysis owns the whole view, even if it fails or is cancelled.
             self.tab = 'Overview'
             self.checks.clear()
@@ -160,6 +162,29 @@ class App:
             return 'loaded', (result, PanelData.load(result))
 
         self._start(analyze)
+
+    def pick_trim(self, clip, number):
+        from imgui_bundle import portable_file_dialogs
+        from walkthrough.trim import trim
+
+        if self.busy or not self.result or not self.result.source or self.anonymize or self.result.synthetic:
+            return
+        result, tool = self.result, self.lhtool
+        expected = self.data.body['inputs']['recording']['sha256']
+
+        def selected(folder):
+            def work(progress, cancel):
+                target = folder / f'clip-{number}.zip'
+                messages = []
+                trim(result.source, target, start=clip['start_s'], end=clip['end_s'],
+                     lhtool=tool, progress=progress, cancel=cancel, scratch_dir=self.scratch,
+                     expected_recording=expected, clip_number=number, announce=messages.append)
+                return 'trimmed', messages[0]
+
+            self._start(work, keep_result=True)
+
+        self.dialog = portable_file_dialogs.select_folder('Save private recording in a folder', str(self.reports))
+        self.dialog_action = selected
 
     def _start_share(self, parent):
         if self.result is None or self.busy:
@@ -252,6 +277,8 @@ class App:
                 self.load(*value)
                 if self.result and self.result.room_note:
                     self.status, self.error = self.result.room_note, False
+            elif event == 'trimmed':
+                self.status, self.fraction = value, 1.
             elif event == 'shared':
                 self.shared_path = value.out
                 self.status = value.note or f'Share bundle ready ({value.png_count} PNGs)'
@@ -318,7 +345,7 @@ class App:
             warning = self.result is not None and self.status == self.result.room_note
             color = theme.WARN if warning else theme.GOOD
             imgui.text_colored(theme.BAD if self.error else color, self.status.split('\n')[0])
-            if self.error or warning or self.status.startswith('PNG'):
+            if self.error or warning or self.status.startswith(('PNG', 'Clip ')):
                 if imgui.is_item_hovered():
                     imgui.set_tooltip(self.status)
         if about:

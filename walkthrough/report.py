@@ -27,16 +27,30 @@ def check_report(data):
     return data
 
 
+def load_timeline(folder):
+    path = folder / 'timeline.json'
+    return check_report(json.loads(path.read_bytes())) if path.is_file() else None
+
+
 def load_reports(folder, *, pages=()):
+    reports, _ = load_report_set(folder, pages=pages)
+    return reports
+
+
+def load_report_set(folder, *, pages=()):
     """Validate the report set, including any finished pages that will be reused."""
     reports = [check_report(json.loads((folder / f'{stem}.json').read_bytes())) for stem in REPORTS]
-    if len({(data.get('session_id'), data.get('recording')) for data in reports}) != 1:
+    activity = load_timeline(folder)
+    if activity is None and 'timeline.html' in pages:
+        raise OldReport()
+    checked = reports if activity is None else [*reports, activity]
+    if len({(data.get('session_id'), data.get('recording')) for data in checked}) != 1:
         raise OldReport('These report files come from different sessions. Run the report again.')
     for name in pages:
         with (folder / name).open('rb') as page:
             if SCHEMA_TAG.encode() not in page.read(512):
                 raise OldReport()
-    return reports
+    return reports, activity
 
 
 def lower_priority():

@@ -73,9 +73,26 @@ Check the motion and listen for voices before sharing. Remove `--preview` for th
 - [Compare stock and openhouse](docs/ab-test.md) using matched live pose measurements.
 - [Prompts for AI tools](docs/ai-prompts.md) covers session search, diagnosis, sharing and specialist checks. Try P09 for a loss or P10 for a possible plane split.
 
+## Trim to the interesting part
+
+Open **Timeline** to find tracking losses, fast movement and long stretches you can skip. Adjust
+the lead-in and tail in the desktop app, then choose **Trim this clip**. Or use the clip number
+from the report or a range in seconds from the start of the recording.
+
+```text
+walkthrough trim report.zip --clip 1 --out problem.zip
+walkthrough trim report.zip --from 45 --to 75 --pre-roll 15 --out movement.zip
+walkthrough trim report.zip --active-only --out active-clips
+```
+
+Each zip is a **private recording**. Walkthrough checks the whole selected range
+and adds earlier data for replay warm-up as needed, up to the recording start.
+See [Timeline and trim](docs/timeline-and-trim.md) for the thresholds, buffer options,
+what to do if parity fails and how to make a separate anonymized report.
+
 ## Use your own session
 
-Walkthrough also writes JSON for body roles (`body_roles.json`), wireless loss (`loss_map.json`), base-station coverage (`occlusion_map.json`), laser planes (`light_planes.json`) and tracking diagnostics (`driver_log.json`).
+Walkthrough also writes JSON for body roles (`body_roles.json`), wireless loss (`loss_map.json`), base-station coverage (`occlusion_map.json`), laser planes (`light_planes.json`), tracking diagnostics (`driver_log.json`) and activity (`timeline.json`).
 
 Choose the input that matches your files.
 
@@ -93,6 +110,7 @@ Preflight reads the release's `BUILD.json` beside the executable or above its `a
 
 | Page | Question it helps with | Evidence |
 | --- | --- | --- |
+| Timeline | Where did tracking fail or movement speed up? | One-second motion bands, recording-clock evidence and ranked clips. |
 | Body roles | Which tracker was on which body part? | Measured motion and replayed positions. The role and its score are estimates. |
 | Wireless loss | Which device lost motion samples, when, and where in the room? | Gaps in each device's own clock, plus receiver link logs when available. The map covers only gaps of 0.2 seconds or less with a known position. Receiver direction and high-loss areas are estimates and do not identify a cause. |
 | Base-station coverage | Which station reached each device, and what might be in the way? | Recorded light hits. Shadows and blockers are modeled for Lighthouse 2.0 stations. |

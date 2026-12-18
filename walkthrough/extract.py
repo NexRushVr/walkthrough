@@ -314,6 +314,7 @@ class AnalysisSink(lhraw.Sink):
         self.sensor_masks = {}
         self.device_endpoints = defaultdict(set)
         self.ranges = {}
+        self.elapsed = 0.
         self.last_bin = 0
         self.report_bin = 0
 
@@ -346,6 +347,7 @@ class AnalysisSink(lhraw.Sink):
         if self.t0 is None:
             return
         rt = host - self.t0
+        self.elapsed = max(self.elapsed, rt)
         # Capture endpoints are merged in write order. A few initial timestamps
         # can precede the first written report; keep them in the first time bin.
         self.report_bin = max(0, int(rt / BIN))
@@ -389,7 +391,7 @@ class AnalysisSink(lhraw.Sink):
         key = serial, channel
         if key not in self.planes:
             self.planes[key] = ChannelLight(channel, light_planes.Phases())
-        self.planes[key].beam(ticks * lhraw.TICK, 0)
+        self.planes[key].beam(ticks * lhraw.TICK, self.report_bin // 10)
         mask = self.sensor_masks.get(serial)
         if not mask or self.t0 is None or host < self.t0:
             return
@@ -404,7 +406,7 @@ class AnalysisSink(lhraw.Sink):
     def on_lh2_sensor(self, serial, ep, host, t, channel, sensor):
         raw = self.planes.get((serial, channel))
         if raw is not None:
-            raw.hit(t, sensor, 0)
+            raw.hit(t, sensor, self.report_bin // 10)
         sw = self.optical.get(serial, {}).get(channel)
         if sw is not None and host >= self.t0:
             sw.hit(t, sensor, self.report_bin)
@@ -595,9 +597,18 @@ def build_cache(recording, replay_result, out, wait=None):
             'bin_s': BIN, 'devices': devices, 'device_order': device_order, 'metadata': metadata, 'stations': bases,
             'channels': channels, 'documented_floor_y_m': floor, 'inputs': inputs}
     planes = light_planes.summarize(sink.planes, dict(zip(channels, bases)))
+    # Same sweep assignment and whole-session verdict as before. Keep the
+    # per-second counts for locating activity on confirmed split pairs only.
+    split_counts = []
+    for row in planes:
+        if row['verdict'] == 'plane_split':
+            light = sink.planes[row['device'], row['channel'] - 1]
+            split_counts.append(dict(device=row['device'], channel=row['channel'],
+                                     counts=[[s, c[1], c[7]] for s, c in sorted(light.bins.items()) if c[1]]))
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open('xb') as f:
         np.savez_compressed(f, info=json.dumps(info), light_planes=json.dumps(planes), states=json.dumps(changes),
+                            elapsed=sink.elapsed, split_counts=json.dumps(split_counts),
                             pos=pos, quat=quat, kind=kind, received=received,
                             missing=missing, unplaced=unplaced, motion=motion, points=pm, normals=nm,
                             seen=seen, beams=beams, base_pos=[s['pos'] for s in stations],

@@ -16,7 +16,7 @@ from time import monotonic, sleep
 import websocket
 
 from walkthrough import anonymize, cli, replay
-from walkthrough.report import load_reports
+from walkthrough.report import OldReport, load_report_set
 
 
 HTML = ('index.html', *(name for name, _ in cli.PAGES))
@@ -175,7 +175,7 @@ def _render_pngs(edge, staging, scratch, on_progress, cancel):
 
 
 def export(result, parent, scratch, on_progress=lambda *_: None, cancel=None):
-    load_reports(result.out, pages=HTML)
+    _, activity = load_report_set(result.out, pages=HTML)
     parent = replay._scratch_location(parent)
     scratch = replay._scratch_location(scratch)
     scratch.mkdir(parents=True, exist_ok=True)
@@ -194,6 +194,11 @@ def export(result, parent, scratch, on_progress=lambda *_: None, cancel=None):
                 if anonymize.SERIAL.search((staging / name).read_text(encoding='utf-8', errors='replace')):
                     raise ValueError(f'Share stopped: {name} still contains a device or receiver identifier. '
                                      'Run the report again with --anonymize.')
+        else:
+            # The demo has already been anonymized. Rebuild its Timeline from the checked data too.
+            if activity.get('anonymized') is not True:
+                raise OldReport()
+            anonymize._render_pages(staging, {'timeline': activity})
 
         images, note = [], ''
         if edge := find_edge():

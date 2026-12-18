@@ -14,12 +14,13 @@ from tempfile import TemporaryDirectory, gettempdir, mkdtemp
 import numpy as np
 
 from . import anonymize as privacy
-from . import ab, body_roles, driver_log, extract, light_planes, loss_map, occlusion_map, replay, room3d, video
+from . import (ab, body_roles, driver_log, extract, light_planes, loss_map,
+               occlusion_map, replay, room3d, timeline, timeline_page, trim, video)
 from .findings import PAGES, write_index as _write_index
-from .report import REPORTS, load, lower_priority
+from .report import REPORTS, load, lower_priority, write_report
 
 
-OUTPUT_FILES = ('body_roles.json', 'loss_map.json', 'occlusion_map.json', 'light_planes.json', 'driver_log.json',
+OUTPUT_FILES = (*(f'{stem}.json' for stem in REPORTS), 'timeline.json',
                 *(name for name, _ in PAGES), 'index.html')
 
 
@@ -32,6 +33,7 @@ class RunResult:
     synthetic: bool = False
     room_note: str | None = None
     anonymized: bool = False
+    source: Path | replay.Inputs | None = None
 
 
 def argument_parser(argv, **kwargs):
@@ -102,7 +104,7 @@ def _check_output(out):
 
 
 def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, stdout=None, current_log=None,
-                    anonymize=False, demo_route=None):
+                    anonymize=False, demo_route=None, pre_roll=timeline.PRE, post_roll=timeline.POST):
     stage('Analyzing body roles', 0.70)
     body_roles.run(cache, staged)
     stage('Analyzing wireless loss', 0.76)
@@ -119,11 +121,14 @@ def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, stdo
     stage('Checking laser planes and driver events', .92)
     light_planes.run(cache, staged, info['recording'], inputs.info if inputs else None)
     driver_log.run(cache, staged, info['recording'], inputs=inputs, stdout=stdout, current_log=current_log)
-    # Tie the five data files to this run with a digest of the tracked positions only: independent of device
+    section = json.loads((staged / 'driver_log.json').read_bytes())['replay']
+    activity = timeline.build(cache, section, pre_roll, post_roll)
+    write_report(staged, 'timeline', timeline_page.TITLE, activity, timeline_page.render(activity))
+    # Tie the data files to this run with a digest of the tracked positions only: independent of device
     # names, deterministic, and nothing beyond the paths a shared 3D room already shows.
     _, arrays = load(cache, 'pos')
     session = hashlib.sha256(np.ascontiguousarray(arrays['pos']).tobytes()).hexdigest()[:16]
-    for stem in REPORTS:
+    for stem in (*REPORTS, 'timeline'):
         path = staged / f'{stem}.json'
         data = json.loads(path.read_bytes())
         data['session_id'] = session
@@ -134,7 +139,8 @@ def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, stdo
 
 
 def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
-            lhtool=None, keep_scratch=False, reflections=None, scratch_dir=None, room=None) -> RunResult:
+            lhtool=None, keep_scratch=False, reflections=None, scratch_dir=None, room=None,
+            pre_roll=timeline.PRE, post_roll=timeline.POST) -> RunResult:
     """Build reports offline. Call on_progress(stage, fraction) from the caller's thread.
 
     A true result from cancel() stops replay or prevents publication at the next stage.
@@ -145,7 +151,9 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
             on_progress(label, fraction)
         replay.check_cancel(cancel)
 
+    timeline.check_buffer(pre_roll, post_roll)
     stage('Opening recording', 0.0)
+    source = inputs
     out = replay._scratch_location(out)
     _check_output(out)
     stage('New output folder selected' if anonymize else f'New output folder {out}', .005)
@@ -165,7 +173,7 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
             print(f'Wrote {cache}', flush=True)
         staged = scratch / 'pages'
         mapping = _render_reports(cache, staged, inputs.driver_log, reflections, stage, inputs=inputs,
-                                  stdout=result.stdout, anonymize=anonymize)
+                                  stdout=result.stdout, anonymize=anonymize, pre_roll=pre_roll, post_roll=post_roll)
         if anonymize:
             stage('Replacing identifiers', 0.95)
             shared_recording = 'Shared session'
@@ -176,12 +184,14 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
     if on_progress is not None:
         on_progress('Reports ready', 1.0)
     return RunResult(out, out / 'index.html', scratch if keep_scratch else None,
-                     mapping if not anonymize else None, room_note=inputs.room_note, anonymized=anonymize)
+                     mapping if not anonymize else None, room_note=inputs.room_note, anonymized=anonymize,
+                     source=None if anonymize else source)
 
 
 def main(argv=None):
     parser = argument_parser(argv, prog='walkthrough', description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
+    trim.add_command(commands)
     video.add_command(commands)
     ab.add_command(commands)
     demo = commands.add_parser('demo', help='build reports for a synthetic session without a recording or replay')
@@ -194,6 +204,8 @@ def main(argv=None):
     run.add_argument('--scratch-dir', type=Path, help='local folder for temporary replay files')
     for command in (demo, run):
         command.add_argument('--open-index', action='store_true', help='open the finished report on Windows')
+    run.add_argument('--pre-roll', type=float, default=timeline.PRE, metavar='S', help='clip lead-in seconds')
+    run.add_argument('--post-roll', type=float, default=timeline.POST, metavar='S', help='clip tail seconds')
     run.add_argument('--anonymize', action='store_true', help='replace device, base and receiver identifiers')
     run.add_argument('--keep-scratch', action='store_true', help='keep replay files and the cache in the temp folder')
     run.add_argument('--reflections', type=Path, metavar='JSON', help='optional reflections layer for the 3D viewer')
@@ -207,6 +219,11 @@ def main(argv=None):
         if args.command == 'ab':
             return args.action(args) or 0
         lower_priority()
+        if args.command == 'trim':
+            options = vars(args).copy()
+            options.pop('command')
+            trim.trim(**options, progress=progress)
+            return 0
         if args.command == 'video':
             return video.run(args) or 0
         if args.command == 'demo':
@@ -217,7 +234,8 @@ def main(argv=None):
             source_name = replay._capture_stem(args.source.name) or args.source.stem
             out = args.out or Path(f'{source_name}-walkthrough')
             result = run_all(args.source, out, args.anonymize, progress, lhtool=args.lhtool, room=args.room,
-                             keep_scratch=args.keep_scratch, reflections=args.reflections, scratch_dir=args.scratch_dir)
+                             keep_scratch=args.keep_scratch, reflections=args.reflections, scratch_dir=args.scratch_dir,
+                             pre_roll=args.pre_roll, post_roll=args.post_roll)
     except KeyboardInterrupt:
         print('walkthrough: Cancelled.', file=sys.stderr)
         return 130

@@ -4,12 +4,14 @@ from html import escape
 
 from .light_planes import LH2_REQUIRED, MIN_PAIRS, MIN_SWEEPS, base_name
 from .occlusion_map import MIN_EXPECTED, SHADOW_MAX
-from .report import SCHEMA_TAG, STYLE, load_reports
+from .report import SCHEMA_TAG, STYLE, load_report_set, load_reports
+from .timeline_page import summary as timeline_summary
 
 
 PAGES = (('body_roles.html', 'Body roles'), ('loss_map.html', 'Wireless loss'),
          ('occlusion_map.html', 'Base-station coverage'), ('room3d.html', '3D room viewer'),
-         ('light_planes.html', 'Laser planes'), ('driver_log.html', 'Driver log and tracking losses'))
+         ('light_planes.html', 'Laser planes'), ('driver_log.html', 'Driver log and tracking losses'),
+         ('timeline.html', 'Timeline'))
 
 FINDING = 'Finding'
 CLEAR = 'No finding'
@@ -218,10 +220,13 @@ def load_summary(folder):
 
 
 def write_index(path, recording, note=None):
-    links = ''.join(f'<li><a href="{name}">{title}</a></li>' for name, title in PAGES)
+    reports, timeline = load_report_set(path.parent)
+    line = f'<p>{timeline_summary(timeline)}</p>' if timeline else ''
+    links = ''.join(f'<li><a href="{name}">{title}</a></li>' for name, title in PAGES
+                    if timeline or name != 'timeline.html')
     warning = f'<p class="warn">{escape(note)}</p>\n' if note else ''
     rows = []
-    for finding, device, role_link in load_summary(path.parent):
+    for finding, device, role_link in summarize(*reports):
         who = f'<a href="{role_link}">{escape(device)}</a>' if role_link else escape(device)
         heading = f'{who} &middot; ' if who else ''
         rows.append(f'<article><strong>{heading}{escape(finding.source)}</strong>'
@@ -237,6 +242,6 @@ article p{{margin:0}}.status{{order:-1;font-weight:650;color:var(--muted);font-s
 article:first-child .status,.warn{{color:var(--hot)}}strong{{font-size:1.13rem}}
 </style></head><body><main><header><h1>What went wrong?</h1><p class="sub">{escape(recording)}</p></header>
 {warning}<p>{CLOCKS} Check guessed roles against what you wore.</p>
-<section>{rows[0]}</section><nav aria-label="Analysis pages"><ul>{links}</ul></nav>
+<section>{rows[0]}</section>{line}<nav aria-label="Analysis pages"><ul>{links}</ul></nav>
 <h2>Other checks</h2>{''.join(rows[1:])}</main></body></html>
 ''', encoding='utf-8')
