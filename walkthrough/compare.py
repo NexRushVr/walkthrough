@@ -8,11 +8,11 @@ import math
 from pathlib import Path
 import re
 import sys
-from tempfile import TemporaryDirectory
 
 import numpy as np
 
 from . import anonymize, catalog, extract, inventory, replay, report
+from .safe_tree import TemporaryFolder, make_dir
 
 
 MIN_POSE_S = 60
@@ -302,7 +302,8 @@ def load_session(source, linked, tool, stack, anonymous):
     elif linked:
         folder = replay.local_path(linked)
     else:
-        folder = Path(stack.enter_context(TemporaryDirectory(prefix='walkthrough-compare-'))) / 'report'
+        # Made and held now, like the run's own work folders, so it cannot be swapped before the run fills it.
+        folder = make_dir(Path(stack.enter_context(TemporaryFolder(prefix='walkthrough-compare-'))) / 'report')
         # Pair on private data in temporary storage. Never join generated aliases.
         with ExitStack() as output:
             if anonymous:
@@ -313,7 +314,7 @@ def load_session(source, linked, tool, stack, anonymous):
     if linked:
         # The linked report supplies the solved map and measured channels. Only
         # the recording needs to be identified here, even for a repacked ZIP.
-        with TemporaryDirectory(prefix='walkthrough-compare-') as scratch:
+        with TemporaryFolder(prefix='walkthrough-compare-') as scratch:
             try:
                 recording = replay.intake(source, scratch=Path(scratch)).recording
             except replay.MissingRoom:

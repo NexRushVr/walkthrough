@@ -4,10 +4,12 @@ import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import sys
-from tempfile import TemporaryDirectory, gettempdir, mkdtemp
+from tempfile import gettempdir, mkdtemp
 from threading import Event, Thread
 
 from walkthrough import cli, replay
+from walkthrough import safe_tree
+from walkthrough.safe_tree import TemporaryFolder
 from walkthrough.report import OldReport, check_report, lower_priority
 
 
@@ -29,7 +31,7 @@ def main(argv=None):
         if args.smoke:
             from .demo import make_result
 
-            with TemporaryDirectory(prefix='walkthrough-smoke-') as temporary:
+            with TemporaryFolder(prefix='walkthrough-smoke-', anonymize=args.anonymize) as temporary:
                 root = Path(temporary)
                 app = App(root, root, anonymize=args.anonymize)
                 app.load(make_result(root))
@@ -37,7 +39,13 @@ def main(argv=None):
         else:
             reports = replay._local_appdata() / 'Walkthrough' / 'Reports'
             scratch = replay._scratch_location(gettempdir())
-            _run_window(App(reports, scratch, anonymize=args.anonymize))
+            app = App(reports, scratch, anonymize=args.anonymize)
+            # No console in the installed app: temporary-folder cleanup notes go to the status line.
+            previous = safe_tree.set_reporter(app.cleanup_note)
+            try:
+                _run_window(app)
+            finally:
+                safe_tree.set_reporter(previous)
     except Exception as error:
         if not args.anonymize and not isinstance(error, (OSError, RuntimeError)):
             raise
@@ -70,6 +78,7 @@ class App:
         self.dialog = None
         self.dialog_action = None
         self.events = SimpleQueue()
+        self.note = None
         self.cancel = Event()
         self.worker = None
         self.checks = []
@@ -79,6 +88,9 @@ class App:
     @property
     def busy(self):
         return self.worker is not None
+
+    def cleanup_note(self, message):
+        self.events.put(('cleanup', message))  # from the worker thread; shown by poll()
 
     def load(self, result, data=None):
         from .panels import PanelData
@@ -271,6 +283,12 @@ class App:
                 event, value = self.events.get_nowait()
             except Empty:
                 return
+            if event == 'cleanup':
+                # Shown in place of the finished job's status (never its error), or at once when idle.
+                self.note = f'{self.note} {value}' if self.note else value
+                if self.worker is None:
+                    self.status, self.error, self.note = self.note, True, None
+                continue
             if event == 'progress':
                 if not self.cancel.is_set():
                     self.status, self.fraction = value
@@ -290,6 +308,9 @@ class App:
                 self.status = value.note or f'Share bundle ready ({value.png_count} PNGs)'
             else:
                 self.status, self.error = value, event == 'error'
+            if self.note and not self.error:
+                self.status, self.error = self.note, True
+            self.note = None
 
     def render(self, title_font):
         from imgui_bundle import imgui

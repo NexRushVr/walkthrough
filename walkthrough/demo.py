@@ -3,11 +3,13 @@
 import gzip
 import json
 from pathlib import Path
-from tempfile import TemporaryDirectory, gettempdir
+from tempfile import gettempdir
 
 import numpy as np
 
 from . import anonymize, cli, light_planes, occlusion_map, replay
+from . import safe_tree
+from .safe_tree import TemporaryFolder
 from .extract import ChannelLight, SOB_PERIOD_TICKS
 from .report import angle, quat_to_matrix, wrap, write_page
 
@@ -271,9 +273,10 @@ def run(out, on_progress=None, cancel=None, *, scratch_dir=None):
     parent = replay._scratch_location(gettempdir() if scratch_dir is None else scratch_dir)
     parent.mkdir(parents=True, exist_ok=True)
     stage('Generating synthetic tracking data', .05)
-    with TemporaryDirectory(prefix='walkthrough-demo-', dir=parent) as temporary:
+    # Also reached from the anonymous MCP server and the app: a cleanup note never names the folder.
+    with TemporaryFolder(prefix='walkthrough-demo-', dir=parent) as temporary:
         scratch = Path(temporary)
-        pages = scratch / 'pages'
+        pages = safe_tree.make_dir(scratch / 'pages')
         cache, radio, reflections, stdout, log, route = _make_inputs(scratch)
         mapping = cli._render_reports(cache, pages, radio, reflections, stage, stdout=stdout,
                                       current_log=log, demo_route=route)

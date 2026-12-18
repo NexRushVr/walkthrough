@@ -164,7 +164,7 @@ Reports can include device serials and your room layout. Add `--anonymize` to re
 - `--lhtool PATH` picks the replay tool. If omitted, Walkthrough checks the openhouse install folders, `PATH`, and extracted openhouse releases in Downloads.
 - `--out DIR` sets the report folder. The default is `<capture-name>-walkthrough`. Use a new folder for each run.
 - `--room PATH` selects a matching map for a loose recording. Zips always use their embedded map.
-- `--scratch-dir DIR` puts temporary copies and replay output on a local drive with enough space.
+- `--scratch-dir DIR` puts temporary copies and replay output on a local drive with enough space. Walkthrough makes its temporary folders private to your account and removes them without following links or junctions. A link found there is removed as a link only. Anything it cannot remove, such as a file another program holds open, stays in place. Either way the run still succeeds, with a note on standard error, or in the desktop app's status line.
 - `--open-index` opens the finished local report in your default browser on Windows.
 - `--keep-scratch` keeps the recording copy, replay trace, and cache in the temporary folder for debugging. Keep those files private.
 - `--reflections JSON` shows a precomputed reflections layer in the 3D room. Walkthrough does not include the analyzer that makes one.

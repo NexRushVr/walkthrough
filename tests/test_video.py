@@ -955,11 +955,11 @@ def test_cli_reports_tool_error_before_cleanup(tmp_path, monkeypatch, capsys):
 
     clear = video._clear_scratch
 
-    def observe_cleanup(folder):
+    def observe_cleanup(folder, temporary):
         assert folder.parent == tmp_path/'out'
         assert list(folder.glob('intake-*/roommap.json'))
         errors.append(capsys.readouterr().err)
-        clear(folder)
+        clear(folder, temporary)
         assert not folder.exists()
 
     def fail(*args, **kwargs):

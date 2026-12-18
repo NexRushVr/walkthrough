@@ -17,6 +17,7 @@ import tempfile
 import zipfile
 import zlib
 
+from . import safe_tree
 from .recording import open_lhraw
 
 
@@ -447,7 +448,8 @@ def _require_space(location, needed):
 
 def _new_scratch(parent, prefix):
     parent.mkdir(parents=True, exist_ok=True)
-    return Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
+    # Inside a held Walkthrough temporary folder, the new work folder is held too.
+    return Path(safe_tree.mkdtemp(prefix=prefix, dir=parent))
 
 
 def _offline_env(directory):
@@ -456,8 +458,7 @@ def _offline_env(directory):
                      ('TEMP', 'temp'), ('TMP', 'temp'), ('TMPDIR', 'temp'),
                      ('LH_STEAM_ROOT', 'steam'), ('LH_STEAM_CONFIG_DIR', 'steam/config'),
                      ('STEAMVR_PATH', 'no-steamvr')):
-        path = directory / sub
-        path.mkdir(parents=True, exist_ok=True)
+        path = safe_tree.make_dir(directory / sub)
         env[key] = str(path)
     env.update(LH_NO_STOCK_HMD='1', LH_TELEMETRY_PORT='0', LH_NO_BASESTATION_POWER='1')
     return env

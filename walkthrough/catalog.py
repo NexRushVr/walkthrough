@@ -9,12 +9,13 @@ import os
 from pathlib import Path
 import re
 import stat
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import NamedTemporaryFile
 import time
 from uuid import uuid4
 import zipfile
 
 from . import anonymize, extract, inventory, recording, replay, report
+from .safe_tree import TemporaryFolder
 
 
 def default_folder():
@@ -101,7 +102,7 @@ def map_reason(entry):
 def inspect(source, room=None, cancel=None):
     """Use the replay intake rules. Never replay a recording just to catalog it."""
     source = replay.local_path(source)
-    with TemporaryDirectory(prefix='walkthrough-catalog-') as scratch:
+    with TemporaryFolder(prefix='walkthrough-catalog-') as scratch:
         try:
             inputs = replay.intake(source, scratch=Path(scratch), room_override=room, cancel=cancel)
         except replay.MissingRoom:

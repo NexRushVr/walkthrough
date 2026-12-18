@@ -6,12 +6,11 @@ import json
 import math
 import os
 from pathlib import Path
-import stat
 import subprocess
 import sys
 import tempfile
 
-from . import replay, video_encode, video_sync, video_tracking
+from . import replay, safe_tree, video_encode, video_sync, video_tracking
 from .video_sync import FPS
 
 
@@ -125,24 +124,9 @@ def ranges(args, total):
     return start, end, first, last
 
 
-def _clear_scratch(folder):
-    """Only remove physical entries in this run's private directory."""
-    for parent in reversed(folder.parents):
-        if not replay._physical_entry(parent, stat.S_ISDIR):
-            raise ValueError('Output path changed. Check the private scratch folder.')
-    entries = [folder]
-    for path in entries:
-        if replay._physical_entry(path, stat.S_ISDIR):
-            entries.extend(path.iterdir())
-        elif not replay._physical_entry(path, stat.S_ISREG):
-            raise ValueError('Unexpected link or file in private scratch. Check the output folder.')
-    if folder.resolve(strict=True) != folder:
-        raise ValueError('Scratch path changed. Check the output folder.')
-    for path in reversed(entries):
-        if path.is_dir():
-            path.rmdir()
-        else:
-            path.unlink()
+def _clear_scratch(folder, temporary):
+    """Only remove this run's private directory, held until now, without following any link inside it."""
+    temporary.cleanup()
 
 
 @contextmanager
@@ -150,12 +134,15 @@ def scratch_folder(out, keep):
     # gettempdir() writes test files before it returns a candidate for validation.
     parent = replay._scratch_location(replay.local_path(out))
     parent.mkdir(parents=True, exist_ok=True)
-    folder = Path(tempfile.mkdtemp(prefix='.scratch-', dir=parent))
+    temporary = safe_tree.TemporaryFolder(prefix='.scratch-', dir=parent, delete=not keep)
+    folder = Path(temporary.name)
     try:
         yield folder
     finally:
-        if not keep:
-            _clear_scratch(folder)
+        if keep:
+            temporary.cleanup()  # releases the hold and keeps every file
+        else:
+            _clear_scratch(folder, temporary)
 
 
 INPUT_CHANGED = 'An input file changed during the export. Close any program editing it and run again.'

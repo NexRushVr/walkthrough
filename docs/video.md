@@ -221,7 +221,11 @@ coverage, not measurements of physical alignment.
 **Keep the output folder private.** During export, a private `.scratch-*`
 folder inside it holds the replay capture, room map, trace and temporary
 video files. Walkthrough tries to remove that folder on exit unless you choose
-`--keep-scratch`. The guide saves your clicks and tracker assignments in
+`--keep-scratch`. It never follows a link there: a link or junction found in
+it is removed as a link only, and anything it cannot remove stays in place.
+The export then still finishes and exits normally, with a note on standard
+error. Earlier versions stopped with an error when they found a link there.
+The guide saves your clicks and tracker assignments in
 `overlay-marks.json` (or `preview-marks.json`) in the output folder. This
 file stays there after the session. If another tab saves newer marks,
 choose **Reload** to load them and discard unsaved edits in this tab.

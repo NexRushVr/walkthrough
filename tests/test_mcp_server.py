@@ -315,7 +315,7 @@ def test_reject_before_open_or_staging(tmp_path, monkeypatch):
     for module, name in [(ab, 'load'), (adapter.inventory, 'report_set'), (adapter.inventory, 'inventory'),
                          (catalog, 'read'), (catalog, 'parse'), (adapter, '_read_plain'),
                          (catalog, 'add'), (adapter.cutting, 'trim'),
-                         (adapter.tempfile, 'TemporaryDirectory'), (adapter.shutil, 'copyfile')]:
+                         (adapter.safe_tree, 'TemporaryFolder'), (adapter.shutil, 'copyfile')]:
         monkeypatch.setattr(module, name, unexpected)
     asyncio.run(check())
     assert not calls

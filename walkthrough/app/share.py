@@ -10,12 +10,13 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-from tempfile import TemporaryDirectory, mkdtemp
+from tempfile import mkdtemp
 from time import monotonic, sleep
 
 import websocket
 
 from walkthrough import anonymize, cli, replay
+from walkthrough.safe_tree import TemporaryFolder
 from walkthrough.report import load_report_set
 
 
@@ -141,7 +142,7 @@ def _capture(devtools, source, target):
 
 
 def _render_pngs(edge, staging, scratch, on_progress, cancel):
-    with TemporaryDirectory(prefix='edge-png-', dir=scratch) as profile_name:
+    with TemporaryFolder(prefix='edge-png-', dir=scratch) as profile_name:
         profile = Path(profile_name)
         command = [str(edge), f'--user-data-dir={profile}', *EDGE_FLAGS, '--headless=new', '--remote-debugging-port=0',
                    '--enable-unsafe-swiftshader', '--use-angle=swiftshader', '--hide-scrollbars', 'about:blank']
@@ -181,7 +182,7 @@ def export(result, parent, scratch, on_progress=lambda *_: None, cancel=None):
     scratch.mkdir(parents=True, exist_ok=True)
     on_progress('Replacing identifiers', .15)
     replay.check_cancel(cancel)
-    with TemporaryDirectory(prefix='share-', dir=scratch) as temporary:
+    with TemporaryFolder(prefix='share-', dir=scratch) as temporary:
         staging = Path(temporary)
         for name in cli.OUTPUT_FILES:
             shutil.copyfile(result.out / name, staging / name)

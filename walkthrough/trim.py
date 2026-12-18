@@ -8,11 +8,12 @@ import json
 import math
 import os
 from pathlib import Path
-from tempfile import NamedTemporaryFile, TemporaryDirectory, gettempdir
+from tempfile import NamedTemporaryFile, gettempdir
 import zipfile
 import zlib
 
 from . import driver_log, extract, recording, replay, timeline
+from .safe_tree import TemporaryFolder
 
 WARMUPS = (15., 30., 60., 120.)
 POSITION_M = .05
@@ -215,7 +216,7 @@ def _stage(clip, inputs, digest, full, tool, scratch, cleanup, progress, fractio
         progress(detail, fraction)
         replay.check_cancel(cancel)
         # Release the previous replay, extracted input and sidecar on each retry.
-        with TemporaryDirectory(dir=scratch) as attempt:
+        with TemporaryFolder(dir=scratch) as attempt:
             folder = Path(attempt)
             packed = folder / 'clip.zip'
             origin = package(inputs, packed, first, clip.end, digest, cancel, unvalidated=full is None)
@@ -296,7 +297,7 @@ def trim(source, out, *, start=None, end=None, clip=None, active_only=False, pre
     replay.check_cancel(cancel)
     digest = extract.sha256(original)
     with ExitStack() as cleanup:
-        temporary = cleanup.enter_context(TemporaryDirectory(prefix='trim-', dir=parent))
+        temporary = cleanup.enter_context(TemporaryFolder(prefix='trim-', dir=parent))
         scratch = Path(temporary)
         full = cache = None
         if not no_validate or clip is not None or active_only:

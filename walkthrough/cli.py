@@ -9,13 +9,13 @@ import os
 from pathlib import Path
 import shutil
 import sys
-from tempfile import TemporaryDirectory, gettempdir, mkdtemp
+from tempfile import gettempdir
 
 import numpy as np
 
 from . import anonymize as privacy
 from . import (ab, body_roles, catalog, compare, driver_log, extract, inventory, light_planes, loss_map,
-               occlusion_map, replay, role_map, room3d, timeline, timeline_page, trim, video)
+               occlusion_map, replay, role_map, room3d, safe_tree, timeline, timeline_page, trim, video)
 from .findings import PAGES, write_index as _write_index
 from .report import DATA_STEMS, load, lower_priority, write_json, write_page, write_report
 
@@ -173,11 +173,11 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
     parent = replay._scratch_location(gettempdir() if scratch_dir is None else scratch_dir)
     parent.mkdir(parents=True, exist_ok=True)
     with ExitStack() as cleanup:
+        # Held for the whole run, as are the work folders made inside it, and removed without following links.
+        scratch = Path(cleanup.enter_context(safe_tree.TemporaryFolder(
+            prefix='walkthrough-', dir=parent, delete=not keep_scratch, anonymize=anonymize)))
         if keep_scratch:
-            scratch = Path(mkdtemp(prefix='walkthrough-', dir=parent))
             print('Scratch retained. Keep these files private.' if anonymize else f'Scratch kept at {scratch}')
-        else:
-            scratch = Path(cleanup.enter_context(TemporaryDirectory(prefix='walkthrough-', dir=parent)))
         inventory.start_scratch(scratch)
         inputs, tool, duration = replay.preflight(inputs, scratch, lhtool, stage, cancel, room, anonymize=anonymize)
         result = replay.run(inputs, scratch, lhtool=tool, cancel=cancel, duration=duration, progress=stage,
@@ -186,7 +186,7 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
         cache = extract.build(inputs.recording, result)
         if not anonymize:
             print(f'Wrote {cache}', flush=True)
-        staged = scratch / 'pages'
+        staged = safe_tree.make_dir(scratch / 'pages')
         mapping = _render_reports(cache, staged, inputs.driver_log, reflections, stage, inputs=inputs,
                                   stdout=result.stdout, anonymize=anonymize, pre_roll=pre_roll, post_roll=post_roll)
         if anonymize:

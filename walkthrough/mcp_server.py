@@ -28,7 +28,7 @@ from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, TextContent
 from pydantic import ConfigDict, Field, ValidationError, create_model
 
-from . import ab, anonymize, catalog, cli, compare, demo, findings, inventory, replay, report
+from . import ab, anonymize, catalog, cli, compare, demo, findings, inventory, replay, report, safe_tree
 from . import timeline as activity, trim as cutting
 from .report import REPORTS
 
@@ -57,40 +57,34 @@ if os.name == 'nt':
     import msvcrt
 
     _kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
-    _kernel32.CreateFileW.restype = wintypes.HANDLE
-    _kernel32.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
-                                      wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
-    _kernel32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
-    _kernel32.GetFinalPathNameByHandleW.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
-    _kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
     _kernel32.SetStdHandle.argtypes = (wintypes.DWORD, wintypes.HANDLE)
-    _INVALID = wintypes.HANDLE(-1).value
-    # FILE_LIST_DIRECTORY, shared for reading and writing but not for deletion. A handle with attribute
-    # access only would not block a rename. OPEN_EXISTING, backup semantics, and never follow a final link.
-    PIN = dict(access=0x1, share=0x1 | 0x2, disposition=3, flags=0x02000000 | 0x00200000)
 
 
 @contextmanager
 def _pinned(folder):
-    """On Windows, nothing can rename, remove or replace the folder or any of its parents while it is open."""
+    """On Windows, nothing can rename, remove or replace the folder or any of its parents while it is open.
+
+    The same held handle the temporary-folder remover uses: never a link, checked through the handle itself.
+    """
     if os.name != 'nt':
         yield None
         return
-    handle = _kernel32.CreateFileW(str(folder), PIN['access'], PIN['share'], None, PIN['disposition'],
-                                   PIN['flags'], None)
-    if handle in (None, _INVALID):
-        raise replay.InputError(MOVED)
     try:
-        yield handle
+        hold = safe_tree._Hold.at(folder)
+    except OSError:
+        raise replay.InputError(MOVED) from None
+    try:
+        yield hold.handle
     finally:
-        _kernel32.CloseHandle(handle)
+        hold.close()
 
 
 def _final(handle):
-    buffer = ctypes.create_unicode_buffer(32768)
-    size = _kernel32.GetFinalPathNameByHandleW(handle, buffer, len(buffer), 0)
-    text = buffer.value
-    if not size or size >= len(buffer) or not text.startswith('\\\\?\\') or text.startswith('\\\\?\\UNC\\'):
+    try:
+        text = safe_tree._final(handle)
+    except OSError:
+        raise replay.InputError(MOVED) from None
+    if not text.startswith('\\\\?\\') or text.startswith('\\\\?\\UNC\\'):
         raise replay.InputError(MOVED)
     return Path(text[4:])
 
@@ -251,7 +245,7 @@ class Paths:
     @contextmanager
     def work(self):
         """A private working folder under the held server scratch, checked for links below it."""
-        with tempfile.TemporaryDirectory(prefix='work-', dir=self.scratch) as name, self.hold(name) as verify:
+        with safe_tree.TemporaryFolder(prefix='work-', dir=self.scratch) as name, self.hold(name) as verify:
             folder = Path(name)
 
             def check():
@@ -361,7 +355,7 @@ class Snapshot:
 
 def _snapshot(directory, anonymous):
     """Copy the data files, then apply the report_set rules and, if anonymous, the CLI's file-mode anonymizer."""
-    with tempfile.TemporaryDirectory(prefix='walkthrough-mcp-') as work:
+    with safe_tree.TemporaryFolder(prefix='walkthrough-mcp-') as work:
         staging = Path(work)
         for name in sorted(inventory.DATA):
             source = directory / name
@@ -1031,7 +1025,7 @@ def serve(args):
     wire = _divert_stdout()
     try:
         with ExitStack() as stack:
-            scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=paths.out)))
+            scratch = Path(stack.enter_context(safe_tree.TemporaryFolder(dir=paths.out, anonymize=anonymous)))
             stack.enter_context(paths.hold(scratch))
             stack.enter_context(_isolated(scratch))
             # Snapshots and other temporary files go to the held scratch, and working folders below it.
