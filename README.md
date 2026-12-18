@@ -89,6 +89,22 @@ Check the motion and listen for voices before sharing. Remove `--preview` for th
 
 Show your trackers and base stations over your stream or recording. In the [desktop app](#desktop-app-optional), choose **Live overlay**. Try **Start demo** without trackers, or start SteamVR with openhouse and choose **Start (live)**. [Add the Browser source to OBS step by step](docs/live-overlay.md).
 
+## Radio over time (beta)
+
+Which Doorman receiver channels lose tracker updates, and at what time of day? openhouse keeps only its last two driver logs, so Walkthrough saves every Doorman channel, link, sync and repeater reading it sees into its own history, `%LOCALAPPDATA%\Walkthrough\radio\history.jsonl`. The desktop app does this each time it starts. Open Walkthrough at least every other SteamVR session, or turn on **Watch while playing**, to keep the history complete.
+
+In the [desktop app](#desktop-app-optional), choose **Radio over time**. It shows channel loss by hour of day and as a timeline, day and evening coverage and sync health per receiver, and a day/evening channel split when there is enough data. **Import logs or bug reports** adds saved `openhouse.txt` logs, bug-report zips or watch files; a reading seen twice counts once. The tab also has the commands' options: days shown, timeline bins, when the day and the evening start, which receivers and channels the split may use, a channel settings file, and for the watch a duration and an optional watch file. The startup update runs beside everything else, so you can open a recording at once. Every control has a command:
+
+```powershell
+walkthrough radio report --out radio-page  # update the history from openhouse's logs, then write the page
+walkthrough radio import openhouse-report-20000101-120000-12345.zip  # add saved logs, bug reports or watch files
+walkthrough radio suggest  # day and evening channel split, or why there is not enough data yet
+walkthrough radio watch  # save new readings until Ctrl+C
+walkthrough radio clear --yes  # remove the history
+```
+
+The history and the split settings contain receiver serials: keep them private. With `--anonymize` (or `walkthrough-app --anonymize`) pages and messages show receiver aliases and numbered days (day 1, day 2, each split into day and evening) instead of serials, dates and times, and the settings to paste are withheld. Logs from older or stock openhouse have no channel rows; the page says so. Loss is a proxy: these logs cannot identify the cause, and a suggested split is not a measurement of the new split. The history is kept below 32 MB (about two months of daily play with three receivers) and 400 days, oldest readings first. Logs larger than 32 MB, also inside a bug-report zip, are read from their newest part; Walkthrough unpacks at most 256 MB from one bug-report zip. Walkthrough reads openhouse's logs folder even when you moved it to another drive with a junction, and only ever reads there; its own radio folder must be a plain folder, never a link. A damaged history is left unchanged until you clear it.
+
 ## Real examples
 
 - **[A dance, replayed](docs/dance-example.md):** a VRChat dance with its tracking, the recording to download, and how the video and tracking were lined up. [Watch the video on X](https://x.com/i/status/2131858299486380403).

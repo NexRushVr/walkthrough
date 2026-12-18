@@ -15,7 +15,7 @@ import numpy as np
 
 from . import anonymize as privacy
 from . import (ab, body_roles, catalog, compare, driver_log, extract, inventory, light_planes, loss_map,
-               occlusion_map, replay, role_map, room3d, safe_tree, timeline, timeline_page, trim, video)
+               occlusion_map, radio_cli, replay, role_map, room3d, safe_tree, timeline, timeline_page, trim, video)
 from .findings import PAGES, write_index as _write_index
 from .report import DATA_STEMS, load, lower_priority, write_json, write_page, write_report
 
@@ -237,6 +237,7 @@ def main(argv=None):
     ab.add_command(commands)
     catalog.add_command(commands)
     compare.add_command(commands)
+    radio_cli.add_command(commands)
     demo = commands.add_parser('demo', help='build reports for a synthetic session without a recording or replay')
     demo.add_argument('--out', required=True, type=Path, metavar='DIR', help='report directory')
     run = commands.add_parser('run', help='build offline room and tracking reports')
@@ -253,7 +254,7 @@ def main(argv=None):
     run.add_argument('--keep-scratch', action='store_true', help='keep replay files and the cache in the temp folder')
     run.add_argument('--reflections', type=Path, metavar='JSON', help='optional reflections layer for the 3D viewer')
     args = parser.parse_args(argv)
-    anonymous = args.command in ('catalog', 'compare', 'run') and getattr(args, 'anonymize', False)
+    anonymous = args.command in ('catalog', 'compare', 'radio', 'run') and getattr(args, 'anonymize', False)
 
     def progress(stage, fraction):
         print(stage, file=sys.stderr, flush=True)
@@ -277,7 +278,7 @@ def main(argv=None):
             options.pop('command')
             trim.trim(**options, progress=progress)
             return 0
-        if args.command in ('catalog', 'compare'):
+        if args.command in ('catalog', 'compare', 'radio'):
             return args.action(args) or 0
         if args.command == 'video':
             return video.run(args) or 0

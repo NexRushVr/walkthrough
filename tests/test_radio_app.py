@@ -1,0 +1,556 @@
+"""Radio over time tab: every control, the worker, the watch thread and anonymous text."""
+
+import json
+from pathlib import Path
+import re
+from threading import Event, current_thread
+from time import monotonic, sleep
+import zipfile
+
+import pytest
+
+from radio_fixture import A, B, C, TELEMETRY
+
+pytest.importorskip('imgui_bundle')
+
+LINES = TELEMETRY.splitlines(keepends=True)
+PRIVATE = re.compile(r'OHDG-|DEADBEEF|20\d\d-\d\d-\d\d|\d\d:\d\d:\d\d|[A-Za-z]:\\|pytest-of')
+
+
+@pytest.fixture
+def app(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    from walkthrough.app.main import App
+
+    monkeypatch.setenv('APPDATA', str(tmp_path / 'roaming'))
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path / 'local'))
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path / 'home'))
+    (tmp_path / 'local').mkdir()
+    (tmp_path / 'scratch').mkdir()
+    app = App(tmp_path / 'reports', tmp_path / 'scratch')
+    app.tab = 'Radio over time'
+    yield app
+    from walkthrough.app import radio
+
+    radio.stop_watch(app)
+
+
+def openhouse_log(tmp_path, text=TELEMETRY):
+    folder = tmp_path / 'local' / 'openhouse' / 'logs'
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / 'openhouse.txt').write_text(text)
+    return folder / 'openhouse.txt'
+
+
+def busy_rows(count=25):
+    """Enough day and evening readings for a suggestion: A measured on its own and one other channel."""
+    row = LINES[1].replace('2449=off', '2429=0')
+    return ''.join(row.replace('19:59:45', f'{hour}:{minute:02}:11') for hour in (12, 21) for minute in range(count))
+
+
+def wait(app):
+    deadline = monotonic() + 30
+    while app.busy and monotonic() < deadline:
+        app.poll()
+        sleep(.01)
+    assert not app.busy, 'the radio job did not finish'
+
+
+def test_update_runs_on_the_worker_and_keeps_the_tab(tmp_path, app, monkeypatch):
+    from walkthrough import radio_history
+
+    openhouse_log(tmp_path)
+    threads = []
+    update = radio_history.update_history
+
+    def record(*args, **kwargs):
+        threads.append(current_thread().name)
+        return update(*args, **kwargs)
+
+    monkeypatch.setattr(radio_history, 'update_history', record)
+    app.start_radio_update()
+    assert app.busy
+    wait(app)
+    assert threads == ['walkthrough-worker']
+    assert app.tab == 'Radio over time' and not app.error and app.status == 'Radio history ready'
+    view = app.radio.view
+    assert sorted(view.clock) == [A, B, C] and sorted(view.timeline) == [A, B, C]
+    assert view.lines[0].startswith('Added 10 readings')
+    assert radio_history.history_path().is_file()
+    assert view.summary['receivers'][B]['sync_windows'] == 1
+
+
+def test_update_failure_is_status_text_not_a_crash(tmp_path, app):
+    from walkthrough import radio_history
+
+    history = radio_history.history_path()
+    history.parent.mkdir(parents=True)
+    history.write_text('damaged\n')
+    app.start_radio_update()
+    wait(app)
+    assert (app.status, app.error) == (radio_history.DAMAGED, True)
+    assert app.radio.error == radio_history.DAMAGED and app.radio.view is None
+    assert history.read_text() == 'damaged\n'
+
+
+class Dialog:
+    def __init__(self, paths):
+        self.paths = paths
+
+    def ready(self, _):
+        return True
+
+    def result(self):
+        return [str(path) for path in self.paths]
+
+
+def test_import_picks_several_logs_zips_and_watch_files(tmp_path, app, monkeypatch):
+    from imgui_bundle import portable_file_dialogs
+    from walkthrough import radio_history
+    from walkthrough.app import radio
+
+    report = tmp_path / 'report.zip'
+    with zipfile.ZipFile(report, 'w') as archive:
+        archive.writestr('logs/openhouse.txt', TELEMETRY)
+    watch = tmp_path / 'watch.jsonl'
+    with watch.open('w') as output:
+        radio_history.write_header(output, 'room', radio_history.parse_line(LINES[0])['time'],
+                                   radio_history.parse_line(LINES[-1])['time'], 'log')
+        radio_history.write_row(output, radio_history.parse_line(LINES[1]))
+    opened = []
+
+    def open_file(title, folder, filters, options):
+        opened.append((folder, filters, options))
+        return Dialog([report, watch])
+
+    monkeypatch.setattr(portable_file_dialogs, 'open_file', open_file)
+    radio.pick_import(app)
+    assert opened[0][1] == ['Logs, bug reports and watch files', '*.txt *.zip *.jsonl']
+    assert opened[0][2] == portable_file_dialogs.opt.multiselect
+    app.poll()  # the dialog answers: the import starts on the worker
+    wait(app)
+    assert app.radio.view.lines[0] == 'Imported 2 files.'
+    assert len(radio_history.load_history()) == len(LINES)
+    radio.pick_import(app)
+    app.poll()
+    wait(app)
+    assert app.radio.view.lines[1].startswith('Added 0 readings')
+
+
+def test_bad_import_is_a_status_message(tmp_path, app, monkeypatch):
+    from imgui_bundle import portable_file_dialogs
+    from walkthrough import radio_history
+    from walkthrough.app import radio
+
+    bad = tmp_path / 'private-name.zip'
+    bad.write_bytes(b'not a zip')
+    monkeypatch.setattr(portable_file_dialogs, 'open_file', lambda *args: Dialog([bad]))
+    radio.pick_import(app)
+    app.poll()
+    wait(app)
+    assert (app.status, app.error) == (radio_history.BAD_ZIP, True)
+
+
+def test_watch_toggle_saves_rows_and_stops(tmp_path, app, monkeypatch):
+    from walkthrough import radio_history
+    from walkthrough.app import radio
+
+    log = openhouse_log(tmp_path, '')
+    monkeypatch.setattr(radio, 'FLUSH_SECONDS', 0)
+    monkeypatch.setattr(radio_history, '_now', lambda: radio_history.parse_line(LINES[0])['time'])
+    primed = []
+    tail = radio_history.LogTail
+
+    class Primed(tail):
+        def __init__(self, active):
+            super().__init__(active)
+            primed.append(True)
+
+    monkeypatch.setattr(radio_history, 'LogTail', Primed)
+    radio.toggle_watch(app)
+    thread = app.radio.watch
+    assert thread.is_alive() and thread.name == 'walkthrough-radio-watch' and not app.busy
+    deadline = monotonic() + 10
+    while not primed and monotonic() < deadline:
+        sleep(.01)
+    log.write_text(TELEMETRY)
+    while app.radio.watch_added < len(LINES) and monotonic() < deadline:
+        app.poll()
+        sleep(.02)
+    assert app.radio.watch_added == len(LINES) and 'saved so far' in app.radio.watch_note
+    radio.toggle_watch(app)
+    thread.join(5)
+    assert not thread.is_alive()
+    app.poll()
+    assert app.radio.watch is None and app.radio.watch_note.startswith('Watch stopped.')
+    assert len(radio_history.load_history()) == len(LINES)
+
+
+def test_closing_the_app_stops_the_watch(tmp_path, app):
+    pytest.importorskip('glfw')
+    from walkthrough.app import radio
+    from walkthrough.app.main import _run_window
+
+    openhouse_log(tmp_path, '')
+    radio.toggle_watch(app)
+    thread = app.radio.watch
+    _run_window(app, smoke=True)
+    assert not thread.is_alive()
+
+
+def test_report_button_writes_and_opens_the_page(tmp_path, app, monkeypatch):
+    from walkthrough.app import radio, share
+
+    openhouse_log(tmp_path)
+    app.start_radio_update()
+    wait(app)
+    opened = []
+    monkeypatch.setattr(share, 'open_page', lambda page, scratch, anchor='': opened.append(page))
+    radio.open_report(app)
+    wait(app)
+    page, = opened
+    assert page.name == 'radio_history.html' and page.is_relative_to(tmp_path / 'reports')
+    assert A in page.read_text(encoding='utf-8') and app.status == 'Radio report opened'
+
+
+def test_options_rebuild_the_charts(tmp_path, app):
+    from walkthrough.app import radio
+
+    openhouse_log(tmp_path)
+    app.start_radio_update()
+    wait(app)
+    assert app.radio.view.timeline[B].data['bin_minutes'] == 5
+    app.radio.bins = radio.BIN_LABELS.index('30 min')
+    radio.rebuild(app)
+    wait(app)
+    assert app.radio.view.timeline[B].data['bin_minutes'] == 30
+    app.radio.morning, app.radio.evening = 21, 20
+    radio.rebuild(app)
+    assert not app.busy and app.error and 'morning must come before the evening' in app.status
+    app.radio.morning, app.radio.evening = 5, 22
+    radio.rebuild(app)
+    wait(app)
+    assert not app.error and app.radio.view.summary['receivers'][B]['evening_readings'] == 0
+
+
+def test_suggestion_and_copy_settings(tmp_path, app):
+    from walkthrough.app import radio
+
+    openhouse_log(tmp_path, busy_rows(3))
+    app.start_radio_update()
+    wait(app)
+    reasons = app.radio.view.split['reasons']
+    assert reasons['day'].startswith('Too little data') and reasons['evening'].startswith('Too little data')
+    assert app.radio.view.settings == {}
+    copied = []
+    radio.copy_settings(app, 'day', copied.append)
+    assert copied == []
+    openhouse_log(tmp_path, busy_rows())
+    radio.update(app)
+    wait(app)
+    assert set(app.radio.view.settings) == {'day', 'evening'}
+    radio.copy_settings(app, 'day', copied.append)
+    assert A in json.loads(copied[0])['doormanChannels']['dongles']
+    assert 'keep them private' in app.status
+
+
+def test_clear_needs_the_in_app_confirmation(tmp_path, app):
+    from walkthrough import radio_history
+    from walkthrough.app import radio
+
+    openhouse_log(tmp_path)
+    app.start_radio_update()
+    wait(app)
+    radio.request_clear(app)
+    assert app.radio.confirm_clear and radio_history.history_path().exists() and not app.busy
+    radio.clear(app)
+    wait(app)
+    assert not radio_history.history_path().exists() and app.radio.view is None
+    assert app.status == 'Radio history cleared.' and not app.radio.confirm_clear
+
+
+def _render(app, monkeypatch):
+    """Render every tab offscreen and return the text the Radio over time tab drew."""
+    pytest.importorskip('glfw')
+    from imgui_bundle import imgui
+    from walkthrough.app.main import _run_window
+
+    texts = []
+    for name in ('text_wrapped', 'text_unformatted', 'text_colored', 'text_disabled', 'set_tooltip',
+                 'separator_text', 'button', 'radio_button'):
+        original = getattr(imgui, name)
+
+        def record(*args, _original=original, **kwargs):
+            if app.tab == 'Radio over time':
+                texts.extend(str(arg) for arg in args if isinstance(arg, str))
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(imgui, name, record)
+    combo = imgui.combo
+
+    def record_combo(label, current, items, *args):
+        if app.tab == 'Radio over time':
+            texts.extend(items)
+        return combo(label, current, items, *args)
+
+    monkeypatch.setattr(imgui, 'combo', record_combo)
+    _run_window(app, smoke=True)
+    return '\n'.join(texts)
+
+
+@pytest.mark.parametrize('anonymous', [False, True])
+@pytest.mark.parametrize('timeline', [False, True])
+def test_tab_draws_charts_health_and_suggestions(tmp_path, app, monkeypatch, anonymous, timeline):
+    openhouse_log(tmp_path, busy_rows() + LINES[3])
+    app.anonymize = anonymous
+    app.start_radio_update()
+    wait(app)
+    app.radio.timeline = timeline
+    text = _render(app, monkeypatch)
+    assert 'Coverage and sync health' in text and 'Suggested channels' in text and 'Watch while playing' in text
+    if anonymous:
+        assert not PRIVATE.search(text), PRIVATE.search(text)
+        assert 'Receiver A' in text and 'hidden in anonymous mode' in text
+        assert 'Day 1 evening' in app.radio.view.timeline['Receiver A'].data['columns']
+    else:
+        assert A in text and 'Copy day settings' in text and '2026-01-05' in text
+
+
+def test_tab_without_history_or_channel_rows(tmp_path, app, monkeypatch):
+    text = _render(app, monkeypatch)
+    assert 'Use Update from openhouse logs' in text and 'openhouse keeps only its last two logs' in text
+    openhouse_log(tmp_path, LINES[0] + LINES[3])  # link and sync rows only: an older openhouse
+    app.start_radio_update()
+    wait(app)
+    text = _render(app, monkeypatch)
+    assert 'No Doorman channel rows in these logs' in text and 'Older and stock openhouse logs have none' in text
+    assert 'No suggestion' in text
+
+
+def test_desktop_launch_updates_the_history_on_its_own_thread(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    from walkthrough import radio_history
+    from walkthrough.app import main as desktop
+
+    monkeypatch.setenv('APPDATA', str(tmp_path / 'roaming'))
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path / 'local'))
+    monkeypatch.setenv('TEMP', str(tmp_path))
+    monkeypatch.setenv('TMP', str(tmp_path))
+    monkeypatch.setattr(desktop.App, 'refresh_tool', lambda self: None)
+    openhouse_log(tmp_path)
+    release, threads, seen = Event(), [], []
+    update = radio_history.update_history
+
+    def slow(*args, **kwargs):
+        threads.append(current_thread().name)
+        release.wait(10)
+        return update(*args, **kwargs)
+
+    monkeypatch.setattr(radio_history, 'update_history', slow)
+
+    def window(app):
+        # While the startup update runs, the worker is free: a recording or the demo can start at once.
+        assert app.radio.loading is not None and not app.busy
+        release.set()
+        deadline = monotonic() + 30
+        while app.radio.loading is not None and monotonic() < deadline:
+            app.poll()
+            sleep(.01)
+        seen.append(app.radio.view)
+
+    monkeypatch.setattr(desktop, '_run_window', window)
+    assert desktop.main([]) == 0
+    view, = seen
+    assert sorted(view.clock) == [A, B, C] and threads == ['walkthrough-radio-startup']
+
+
+def test_a_drop_while_busy_waits_and_opens_next(tmp_path, app, monkeypatch):
+    release = Event()
+    started = []
+    app._start(lambda progress, cancel: (release.wait(10), ('trimmed', 'done'))[1], keep_result=True)
+    monkeypatch.setattr(app, 'start_recording', lambda paths: started.append(paths))
+    app.drop(['recording.lhraw'])
+    assert app.queued == ['recording.lhraw'] and started == []
+    release.set()
+    wait(app)
+    assert started == [['recording.lhraw']] and app.queued is None
+    app.dialog = object()
+    app.drop(['other.lhraw'])
+    assert app.error and 'Close the open file dialog' in app.status and started == [['recording.lhraw']]
+    app.dialog = None
+
+
+def test_update_refuses_morning_after_evening_and_headings_follow_the_data(tmp_path, app):
+    from datetime import time
+
+    openhouse_log(tmp_path, busy_rows())
+    app.radio.morning, app.radio.evening = 7, 19
+    app.start_radio_update()
+    wait(app)
+    assert (app.radio.view.morning, app.radio.view.evening) == (time(7), time(19))
+    app.radio.morning, app.radio.evening = 20, 8  # sliders moved, nothing rebuilt yet
+    app.start_radio_update()
+    assert not app.busy and app.error and 'morning must come before the evening' in app.status
+    assert (app.radio.view.morning, app.radio.view.evening) == (time(7), time(19))
+
+
+def test_days_shown_matches_since(tmp_path, app):
+    from walkthrough import radio_history
+
+    old = LINES[1].replace('2026-01-05', '2025-10-01')
+    openhouse_log(tmp_path, old + TELEMETRY)
+    app.start_radio_update()
+    wait(app)
+    assert app.radio.view.limited and len(app.radio.view.events) == len(LINES)
+    app.radio.days = radio_history.KEEP_DAYS
+    from walkthrough.app import radio
+    radio.rebuild(app)
+    wait(app)
+    assert not app.radio.view.limited and len(app.radio.view.events) == len(LINES) + 1
+    app.radio.days = 1
+    radio.rebuild(app)
+    wait(app)
+    assert [event['time'].date().day for event in app.radio.view.events if event['type'] == 'channels'][0] == 5
+
+
+def test_suggestion_options_receivers_exclude_and_settings(tmp_path, app, monkeypatch):
+    from imgui_bundle import portable_file_dialogs
+    from walkthrough.app import radio
+
+    openhouse_log(tmp_path, busy_rows() + LINES[2])
+    app.start_radio_update()
+    wait(app)
+    assert set(app.radio.view.split['day']) == {A, C}
+    app.radio.receivers = {A}  # suggest --dongle
+    radio.rebuild(app)
+    wait(app)
+    assert set(app.radio.view.split['day']) == {A}
+    app.radio.exclude = {2429}  # suggest --exclude
+    radio.rebuild(app)
+    wait(app)
+    assert 2429 in app.radio.view.split['excluded'] and 2429 not in app.radio.view.split['day'][A]['proposed']
+    settings = tmp_path / 'chosen.json'
+    settings.write_text(json.dumps({'doormanChannels': {'blacklist': [2479]}}))
+    monkeypatch.setattr(portable_file_dialogs, 'open_file', lambda *args: Dialog([settings]))
+    radio.pick_settings(app)  # suggest --settings
+    app.poll()
+    wait(app)
+    assert app.radio.settings == settings and 2479 in app.radio.view.split['excluded']
+    assert settings.read_text() == json.dumps({'doormanChannels': {'blacklist': [2479]}})
+    radio.use_openhouse_settings(app)
+    wait(app)
+    assert app.radio.settings is None and 2479 not in app.radio.view.split['excluded']
+
+
+def test_watch_duration_and_watch_file(tmp_path, app, monkeypatch):
+    from imgui_bundle import portable_file_dialogs
+    from walkthrough import radio_history
+    from walkthrough.app import radio
+
+    openhouse_log(tmp_path, '')
+    calls = []
+
+    def watch_history(**kwargs):
+        calls.append(kwargs)
+        return 0
+
+    monkeypatch.setattr(radio_history, 'watch_history', watch_history)
+    target = tmp_path / 'reports' / 'tonight'
+    monkeypatch.setattr(portable_file_dialogs, 'save_file', lambda *args: Dialog([target]))
+    radio.pick_watch_file(app)  # watch -o
+    app.poll()
+    assert app.radio.watch_file == target.with_name('tonight.jsonl')
+    app.radio.watch_minutes = 90  # watch --minutes
+    radio.toggle_watch(app)
+    app.radio.watch.join(5)
+    app.poll()
+    assert calls[0]['seconds'] == 5400 and calls[0]['output'] == target.with_name('tonight.jsonl')
+    assert app.radio.watch_file is None  # one file per watch
+
+
+def test_watch_history_writes_the_watch_file_too(tmp_path, monkeypatch):
+    from threading import Event as Stop
+    from walkthrough import radio_history
+
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path / 'local'))
+    (tmp_path / 'local').mkdir()
+    log = openhouse_log(tmp_path, '')
+    monkeypatch.setattr(radio_history, '_now', lambda: radio_history.parse_line(LINES[0])['time'])
+    reads = iter([[radio_history.parse_line(LINES[1])], [radio_history.parse_line(LINES[2])]])
+    monkeypatch.setattr(radio_history.LogTail, 'read', lambda self, prime=False: [] if prime else next(reads, []))
+    stop = Stop()
+    output = tmp_path / 'tonight.jsonl'
+    assert radio_history.watch_history(log, stop=stop, seconds=.6, flush_seconds=3600, output=output) == 2
+    assert [event['dongle'] for event in radio_history.read_session(output).events] == [A, C]
+    with pytest.raises(FileExistsError):
+        radio_history.watch_history(log, stop=stop, seconds=1, output=output)
+
+
+def test_suggestion_options_draw(tmp_path, app, monkeypatch):
+    from imgui_bundle import imgui
+
+    openhouse_log(tmp_path, busy_rows())
+    app.start_radio_update()
+    wait(app)
+    monkeypatch.setattr(imgui, 'collapsing_header', lambda *args: True)
+    text = _render(app, monkeypatch)
+    assert 'Channels to leave out (MHz):' in text and 'Choose channel settings file' in text
+    assert 'Also save a watch file' in text
+
+
+def test_cancel_is_reported_as_cancelled_not_as_a_failure(tmp_path, app, monkeypatch):
+    from walkthrough import radio_history
+
+    openhouse_log(tmp_path)
+    for anonymous in (False, True):
+        app.anonymize = anonymous
+        app.start_radio_update()
+        app.cancel.set()
+        wait(app)
+        assert (app.status, app.error) == ('Cancelled', False)
+        assert app.radio.error is None
+
+
+@pytest.mark.parametrize('anonymous', [False, True])
+def test_too_many_receivers_shows_why_there_is_no_split(tmp_path, app, anonymous):
+    serials = ('OHDG-00000000', 'OHDG-11223344', 'OHDG-1A2B3C4D', 'OHDG-ABCDEF01')
+    openhouse_log(tmp_path, ''.join(LINES[1].replace(A, serial) for serial in serials))
+    app.anonymize = anonymous
+    app.start_radio_update()
+    wait(app)
+    assert app.radio.view.split is None and not app.error
+    assert app.radio.view.split_error.startswith('4 receivers need 20 separate channels for a split')
+
+
+def test_clear_confirmation_popup_draws(tmp_path, app, monkeypatch):
+    openhouse_log(tmp_path)
+    app.start_radio_update()
+    wait(app)
+    app.radio.confirm_clear = True
+    text = _render(app, monkeypatch)
+    assert 'Remove every saved radio reading? This cannot be undone.' in text and 'Keep it' in text
+
+
+def test_a_failing_startup_update_is_status_text_and_frees_the_tab(tmp_path, app, monkeypatch):
+    from walkthrough import radio_history
+    from walkthrough.app import radio
+
+    def broken(*args, **kwargs):
+        raise KeyError('unexpected')
+
+    monkeypatch.setattr(radio_history, 'update_history', broken)
+    radio.update_in_background(app)
+    app.radio.loading.join(10)
+    app.poll()
+    assert app.radio.loading is None and app.error and app.radio.error == app.status
+    radio.update(app)  # the tab works again
+    assert app.busy
+    wait(app)
+
+
+def test_app_split_shows_measured_channel_counts(tmp_path, app, monkeypatch):
+    openhouse_log(tmp_path, busy_rows())
+    app.start_radio_update()
+    wait(app)
+    text = _render(app, monkeypatch)
+    assert 'of 5 channels measured)' in text

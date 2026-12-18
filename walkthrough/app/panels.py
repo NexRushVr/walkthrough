@@ -13,7 +13,7 @@ from walkthrough.light_planes import LH2_REQUIRED
 from walkthrough.loss_map import UNMEASURED
 from walkthrough.report import check_report, load_optional, load_report_set, pct
 
-from . import live, sessions, theme, view3d
+from . import live, radio as radio_over_time, sessions, theme, view3d
 
 
 @dataclass
@@ -368,6 +368,7 @@ TABS = {
     'Body': body,
     'Body map': body_map,
     'Wireless loss': radio,
+    'Radio over time': radio_over_time.draw,
     'Base stations': base_stations,
     '3D room': view3d.draw,
     'Reflections': reflections,

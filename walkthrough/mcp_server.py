@@ -29,6 +29,7 @@ from mcp.types import CallToolResult, TextContent
 from pydantic import ConfigDict, Field, ValidationError, create_model
 
 from . import ab, anonymize, catalog, cli, compare, demo, findings, inventory, replay, report, safe_tree
+from . import radio_history, radio_page
 from . import timeline as activity, trim as cutting
 from .report import REPORTS
 
@@ -167,6 +168,9 @@ class Paths:
         if any(not p.is_dir() for p in self.roots[1:]):
             raise replay.InputError('Choose existing input directories.')
         self.tool = _physical(args.lhtool.absolute()) if args.lhtool else None
+        # Read before serving: the server then points LOCALAPPDATA at its own scratch.
+        self.radio_history = radio_history.history_path()
+        self.radio_settings = radio_history.settings_path()  # openhouse's channel settings, read only
         protected = [replay._real_room(), replay._local_appdata() / 'openhouse', replay._local_appdata() / 'openvr']
         protected.extend(Path(os.environ[k]) / suffix for k, suffix in (
             ('LH_STEAM_ROOT', 'config'), ('LH_STEAM_CONFIG_DIR', ''), ('STEAMVR_PATH', 'config'),
@@ -974,6 +978,29 @@ def _server(paths, anonymous, jobs, wire=None):
                 if metrics is not None:
                     metrics.update(rate)
         return rows
+
+    @tool
+    def radio_summary(cursor: str | None = None):
+        """Read Walkthrough's saved radio history the way its app and page show it (the newest 90 days): readings, days with readings, per receiver the day and evening channel readings and sync health, and per period whether a channel split can be suggested, with the reason when not. Read only: never reads openhouse logs or changes the history."""
+        events, limited = radio_history.view_events(paths.radio_history)
+        data = radio_history.summary(events)
+        names = radio_page.names_for(events, anonymous)
+        data['receivers'] = {names[serial]: row for serial, row in data['receivers'].items()}
+        # The same call as radio suggest, the app and the page. Settings problems are fixed text, never the file.
+        split, error = radio_page.suggestion(events, paths.radio_settings)
+        if error is None and split is None:
+            error = 'No channel-loss readings yet, so there is no suggestion.'
+        reasons = split['reasons'] if split is not None else dict.fromkeys(('day', 'evening'), error)
+        data['enough_for_split'] = {period: reason is None for period, reason in reasons.items()}
+        data['split_reasons'] = reasons
+        data['split'] = radio_page.split_details(split, names) if split is not None else None
+        data['limited_to_days'] = radio_history.VIEW_DAYS if limited else None
+        data['note'] = (radio_page.NO_ROWS + '. ' + radio_page.NO_ROWS_HELP) if not data['channel_readings'] else None
+        if not anonymous and events:
+            data['first'], data['last'] = (radio_history.stamp(events[i]['time']) for i in (0, -1))
+        if anonymous and anonymize.SERIAL.search(_json(data)):
+            raise RuntimeError('An identifier remains in the radio summary.')
+        return data
 
     _prompts(server)
     return server

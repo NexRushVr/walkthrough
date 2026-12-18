@@ -45,6 +45,8 @@ def main(argv=None):
             scratch = replay._scratch_location(gettempdir())
             app = App(reports, scratch, anonymize=args.anonymize, settings=settings_path())
             app.refresh_tool()
+            # openhouse keeps only two logs, so save them at every start. On its own thread: the worker stays free.
+            app.start_radio_update(background=True)
             # No console in the installed app: temporary-folder cleanup notes go to the status line.
             previous = safe_tree.set_reporter(app.cleanup_note)
             try:
@@ -173,6 +175,34 @@ class App:
         self.clip_roll = (15., 10.)
         self.sessions = None
         self.overlay = Overlay()
+        self._radio = None
+        self.queued = None  # a drop that waits for the running job
+
+    @property
+    def radio(self):
+        """State of the Radio over time tab, made when first used."""
+        if self._radio is None:
+            from .radio import RadioState
+
+            self._radio = RadioState()
+        return self._radio
+
+    def start_radio_update(self, imports=None, *, background=False):
+        from . import radio
+
+        if background:
+            radio.update_in_background(self)
+        else:
+            radio.update(self, imports)
+
+    def drop(self, paths):
+        """A file dropped on the window. Busy: it waits for the current job and the status line says so."""
+        if self.dialog is not None:
+            self.status, self.error = 'Close the open file dialog, then drop the file again.', True
+        elif self.busy:
+            self.queued = paths  # shown beside the progress bar and opened by poll() when the job ends
+        else:
+            self.start_recording(paths)
 
     @property
     def busy(self):
@@ -433,7 +463,10 @@ class App:
             self.dialog = self.dialog_action = None
             if path:
                 try:
-                    action(Path(path[0] if isinstance(path, list) else path))
+                    if getattr(action, 'multiple', False):
+                        action([Path(item) for item in (path if isinstance(path, list) else [path])])
+                    else:
+                        action(Path(path[0] if isinstance(path, list) else path))
                 except (OSError, ValueError) as error:
                     self.status, self.error = cli.error_message(error, self.anonymize), True
         while True:
@@ -446,6 +479,11 @@ class App:
                 self.note = f'{self.note} {value}' if self.note else value
                 if self.worker is None:
                     self.status, self.error, self.note = self.note, True, None
+                continue
+            if event == 'radio_background' or event.startswith('radio_watch'):
+                from . import radio
+
+                radio.handle(self, event, value)  # from the startup or watch thread, not the worker
                 continue
             if event == 'progress':
                 if not self.cancel.is_set():
@@ -462,6 +500,10 @@ class App:
                     self.status, self.error = self.result.room_note, False
             elif event == 'trimmed':
                 self.status, self.fraction = value, 1.
+            elif event.startswith('radio'):
+                from . import radio
+
+                radio.handle(self, event, value)
             elif event == 'shared':
                 self.shared_path = value.out
                 self.status = value.note or f'Share bundle ready ({value.png_count} PNGs)'
@@ -470,6 +512,9 @@ class App:
             if self.note and not self.error:
                 self.status, self.error = self.note, True
             self.note = None
+            if self.queued is not None and not self.busy:
+                paths, self.queued = self.queued, None
+                self.start_recording(paths)
 
     def render(self, title_font):
         from imgui_bundle import imgui
@@ -510,7 +555,7 @@ class App:
         imgui.pop_style_color()
         theme.heading(self.tab, title_font)
         imgui.spacing()
-        if self.tab != 'Live overlay' and self.result is not None and self.result.synthetic:
+        if self.tab not in ('Live overlay', 'Radio over time') and self.result is not None and self.result.synthetic:
             from walkthrough.demo import LABEL
 
             imgui.text_colored(theme.ACCENT, LABEL)
@@ -520,7 +565,8 @@ class App:
         imgui.separator()
         if self.busy:
             width = max(1, imgui.get_content_region_avail().x - imgui.get_font_size() * 10)
-            imgui.progress_bar(self.fraction, (width, 0), self.status)
+            queued = ' - the dropped file opens next' if self.queued is not None else ''
+            imgui.progress_bar(self.fraction, (width, 0), self.status + queued)
             imgui.same_line()
             imgui.begin_disabled(self.cancel.is_set())
             if imgui.button('Cancel'):
@@ -595,8 +641,7 @@ def _run_window(app, screenshots=None, *, smoke=False, capture_scale=1, capture_
         renderer = GlfwRenderer(window)
 
         def drop(_window, paths):
-            if not app.busy and app.dialog is None:
-                app.start_recording(paths)
+            app.drop(paths)
 
         glfw.set_drop_callback(window, drop)
 
@@ -635,6 +680,10 @@ def _run_window(app, screenshots=None, *, smoke=False, capture_scale=1, capture_
                     frame()
     finally:
         app.overlay.stop()
+        if app._radio is not None:
+            from . import radio
+
+            radio.stop(app)
         if app.worker is not None:
             app.cancel.set()
             app.worker.join()

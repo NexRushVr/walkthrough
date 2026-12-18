@@ -244,6 +244,7 @@ def test_tool_input_boundaries(tmp_path):
         'compare_sessions': (dict(a='inputs', b='inputs', out='cmp'), ['a', 'b', 'out']),
         'disk_inventory': ({}, ['folders']),
         'ab_compare': ({}, ['files']),
+        'radio_summary': ({}, ['cursor']),
     }
     invalid = ['../outside', str(outside), *links, *(link + '/child' for link in links),
                r'\\invalid.invalid\share', r'\\?\C:\invalid',
@@ -334,7 +335,8 @@ def test_protocol_demo_and_paging(tmp_path, monkeypatch):
             tools = {item.name: item.input_schema for item in (await session.list_tools()).tools}
             assert set(tools) == set('preflight run_report job_status cancel_job get_findings get_section '
                                      'catalog_list catalog_show catalog_add '
-                                     'compare_sessions disk_inventory timeline suggest_clips trim ab_compare'.split())
+                                     'compare_sessions disk_inventory timeline suggest_clips trim ab_compare '
+                                     'radio_summary'.split())
             # The documented table lists exactly the served tools.
             table = (DOCS / 'mcp.md').read_text(encoding='utf8').split('## Tools', 1)[1].split('\n### ', 1)[0]
             documented = {name for row in table.splitlines() if row.startswith('| `')
@@ -853,3 +855,61 @@ def test_error_rule_keeps_fixed_text_and_hides_the_rest():
         'Location conflict with a recording folder (report ZIP). Choose a separate catalog or comparison folder.'),
         True, 'catalog_add')
     assert adapter._message(replay.LHToolError('lhtool failed on LHR-1234: D:\\x', recovery='Retry.'), True) == 'Retry.'
+
+
+@pytest.mark.parametrize('private', [False, True])
+def test_radio_summary_reads_the_saved_history_only(tmp_path, private):
+    from radio_fixture import A, TELEMETRY
+    from walkthrough import radio_history
+
+    root = tmp_path / 'out'
+    local = tmp_path  # the client points LOCALAPPDATA at the output root's parent
+    logs = local / 'openhouse' / 'logs'
+    logs.mkdir(parents=True)
+    (logs / 'openhouse.txt').write_text(TELEMETRY.replace('OHDG-00000000', 'OHDG-DEADBEEF'))
+    history = local / 'Walkthrough' / 'radio' / 'history.jsonl'
+    extra = ('--show-identifiers',) if private else ()
+
+    async def exercise():
+        async with client(root, *extra) as (_, call):
+            empty = await call('radio_summary')
+            assert empty['readings'] == 0 and 'No Doorman channel rows' in empty['note']
+            assert not history.exists()  # openhouse's logs are never read by the server
+            radio_history.update_history(history, [logs / 'openhouse.txt'])
+            old = logs / 'old.txt'  # a receiver last seen four months earlier: outside the 90 days shown
+            old.write_text(TELEMETRY.splitlines(keepends=True)[1].replace('2026-01-05', '2025-09-05')
+                           .replace('OHDG-00000000', 'OHDG-12345678'))
+            radio_history.update_history(history, [old])
+            before = history.read_bytes()
+            data = await call('radio_summary')
+            assert data['readings'] == 10 and data['days_with_readings'] == 2 and data['note'] is None
+            assert data['limited_to_days'] == radio_history.VIEW_DAYS and 'OHDG-12345678' not in json.dumps(data)
+            # The same answer as radio suggest, the app and the page, on the same 90-day view.
+            events, _ = radio_history.view_events(history)
+            status = radio_history.split_status(events)
+            assert data['enough_for_split'] == {period: row['suggestion'] for period, row in status.items()}
+            assert data['split_reasons'] == {period: row['reason'] for period, row in status.items()}
+            assert data['split_reasons']['day'].startswith('Too little data')
+            assert 'of 5 channels measured)' in next(iter(data['split']['day']['receivers'].values()))['current_estimate']
+            # Channel settings that cannot be read: the reason says so, and the rest of the summary still comes back.
+            settings = tmp_path / 'lh' / 'settings.json'
+            settings.parent.mkdir()
+            settings.mkdir()  # a folder where the file should be: opening it fails like a permission error
+            unreadable = await call('radio_summary')
+            assert unreadable['split_reasons']['day'] == "openhouse's channel settings could not be read, so there is no suggestion."
+            assert unreadable['readings'] == 10
+            settings.rmdir()
+            receivers = data['receivers']
+            if private:
+                assert 'OHDG-DEADBEEF' in receivers and data['first'].startswith('2026-01-05')
+            else:
+                assert sorted(receivers) == ['Receiver A', 'Receiver B', 'Receiver C'] and 'first' not in data
+                from walkthrough import radio_page
+                assert sorted(radio_page.names_for(events, True).values()) == sorted(receivers)
+                text = json.dumps(data)
+                assert '2026' not in text and A not in text
+            assert history.read_bytes() == before
+            history.write_text('damaged\n')
+            assert await call('radio_summary', error=True) == radio_history.DAMAGED
+
+    asyncio.run(exercise())
