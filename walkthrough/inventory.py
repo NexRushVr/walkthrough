@@ -43,7 +43,7 @@ def files(roots):
                     yield path, info.st_size
 
 
-def member_hash(path):
+def member_hash(path, cancel=None):
     """Hash only a unique recording member. Do not unpack archives to disk."""
     try:
         with zipfile.ZipFile(path) as archive:
@@ -53,8 +53,11 @@ def member_hash(path):
                 digest = hashlib.sha256()
                 with archive.open(captures[0]) as handle:
                     for chunk in iter(lambda: handle.read(1 << 20), b''):
+                        replay.check_cancel(cancel)
                         digest.update(chunk)
                 return digest.hexdigest()
+    except replay.RunCancelled:
+        raise
     except (zipfile.BadZipFile, RuntimeError, EOFError, OSError, ValueError, zlib.error):
         pass
     return None

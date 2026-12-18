@@ -307,6 +307,7 @@ def test_stop_click_in_live_and_next_frame(overlay, tmp_path, monkeypatch, missi
         render()
         io.add_mouse_button_event(0, False)
         render()
+        wait(app.overlay, "Stopped")
         child.wait.assert_called_once()
         assert app.overlay.child is None and app.overlay.status == {"state": "Stopped"}
         centers.clear()

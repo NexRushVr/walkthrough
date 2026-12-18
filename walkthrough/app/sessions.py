@@ -2,7 +2,10 @@
 
 from imgui_bundle import imgui, portable_file_dialogs
 
-from walkthrough import catalog, compare, report
+from walkthrough import catalog, compare, replay, report
+
+from . import safety
+from .output import staged_output
 
 
 def shown(value):
@@ -17,22 +20,26 @@ class Sessions:
         self.selection = 0
         self.states = {}
         self.bindings = {}
-        self.error = None
         self.links = []
         self.devices = {}
         self.reports = [0, 0]
         self.trackers = [0, 0]
         self.output = None
+        self.notice = None
 
     def refresh(self, folder=None):
-        self.__init__(folder or self.folder)
-        try:
-            self.entries = catalog.read(self.folder)
-        except (OSError, ValueError) as error:
-            self.error = str(error)
-            return
-        for key, entry in self.entries.items():
-            state = self.states[key] = catalog.status(key, entry)
+        # Publish a complete snapshot. A bad entry must not leave half a catalog in details().
+        fresh = Sessions(folder or self.folder)
+        fresh._read()
+        self.__dict__.update(vars(fresh))
+
+    def _read(self, progress=None, cancel=None):
+        self.entries = catalog.read(self.folder)
+        for index, (key, entry) in enumerate(self.entries.items()):
+            replay.check_cancel(cancel)
+            if progress:
+                progress('Verifying catalog links', .1 + .8 * index / len(self.entries))
+            self.states[key] = state = catalog.status(key, entry, cancel)
             for item in entry['copies']:
                 path = item.get('report')
                 if path and path not in state['unverifiable_reports']:
@@ -42,6 +49,9 @@ class Sessions:
             self.select(0)
         if len(self.links) > 1:
             self.reports[1] = 1
+            for path in self.links[:2]:
+                replay.check_cancel(cancel)
+                self.devices[path] = self._devices(path)
 
     def select(self, index):
         self.selection = index
@@ -81,19 +91,34 @@ class Sessions:
             raise report.OldReport('Report link unverifiable. Refresh the catalog or select another report.')
         return reports
 
-    def choose_device(self, side):
+    def _devices(self, path):
+        rows = catalog.report_devices(self.load_link(path)[0])
+        if not rows:
+            raise report.OldReport('No devices in this linked report.')
+        return {key: compare.role(row) for key, row in rows.items()}
+
+    def _select_report(self, side, index, devices):
+        self.devices[self.links[index]] = devices
+        self.reports[side], self.trackers[side] = index, 0
+        self.output = self.notice = None
+
+    def choose_device(self, app, side):
         label = 'AB'[side]
-        changed, self.reports[side] = imgui.combo('Report ' + label, self.reports[side], [shown(link) for link in self.links])
-        if changed:
-            self.trackers[side] = 0
-            self.output = None
+        changed, index = imgui.combo('Report ' + label, self.reports[side], [shown(link) for link in self.links])
+        if changed and not app.busy:
+            path = self.links[index]
+            if path in self.devices:
+                self._select_report(side, index, self.devices[path])
+            else:
+                # Commit the selection only after this link has been read successfully.
+                def load(progress, cancel):
+                    progress('Checking linked report', .2)
+                    devices = self._devices(path)
+                    replay.check_cancel(cancel)
+                    return 'sessions_devices', (side, index, devices)
+
+                _start(app, load)
         folder = self.links[self.reports[side]]
-        if folder not in self.devices:
-            body = self.load_link(folder)[0]
-            rows = catalog.report_devices(body)
-            if not rows:
-                raise report.OldReport('No devices in this linked report. Choose another report.')
-            self.devices[folder] = {key: compare.role(row) for key, row in rows.items()}
         devices = self.devices[folder]
         labels = [shown(f'{name} ({role})') for name, role in devices.items()]
         changed, self.trackers[side] = imgui.combo('Device ' + label, self.trackers[side], labels)
@@ -105,27 +130,92 @@ class Sessions:
         imgui.separator()
         imgui.text_unformatted('Compare two linked reports')
         imgui.text_wrapped('Check both devices against what you wore. Roles can be guesses.')
-        a, x = self.choose_device(0)
-        b, y = self.choose_device(1)
+        a, x = self.choose_device(app, 0)
+        b, y = self.choose_device(app, 1)
         imgui.begin_disabled(a == b)
         try:
             confirmed = imgui.button('Confirm pair and compare')
         finally:
             imgui.end_disabled()
-        if confirmed:
+        if confirmed and not app.busy:
             self.output = None
-            try:
-                result = compare.analyze(self.load_link(a), self.load_link(b), [f'A:{x}=B:{y}'])
-            except (AttributeError, TypeError, KeyError, IndexError, ArithmeticError) as error:
-                raise report.OldReport('Malformed linked report. Check both reports and try again.') from error
-            output = app._report_output('comparison-')
-            compare.write(result, output)
-            self.output = output
-            app.status, app.error = 'Comparison ready - ' + result['verdict'], False
+
+            def compare_pair(progress, cancel):
+                progress('Checking linked reports', .1)
+                first = self.load_link(a)
+                replay.check_cancel(cancel)
+                second = self.load_link(b)
+                replay.check_cancel(cancel)
+                progress('Comparing reports', .5)
+                try:
+                    result = compare.analyze(first, second, [f'A:{x}=B:{y}'])
+                except (AttributeError, TypeError, KeyError, IndexError, ArithmeticError) as error:
+                    raise report.OldReport('Malformed linked report. Check both reports and try again.') from error
+                replay.check_cancel(cancel)
+                progress('Writing comparison', .9)
+                output = catalog.check_location(app._report_output('comparison-'), forbid_catalog=True)
+                with staged_output(output, cancel) as staged:
+                    compare.write(result, staged)
+                return 'sessions_compared', (output, result['verdict'])
+
+            _start(app, compare_pair)
         if self.output:
             imgui.same_line()
             if imgui.button('Open comparison folder'):
                 app.open_folder(self.output)
+
+
+def _start(app, task):
+    def work(progress, cancel):
+        try:
+            return task(progress, cancel)
+        except report.OldReport as error:
+            message = safety.failure('sessions', error)
+            if message == safety.MESSAGES['sessions']:
+                message = 'Linked report unavailable. Refresh the catalog or choose another report.'
+            return 'sessions_unavailable', message
+
+    if not app.busy:
+        app._start(work, keep_result=True, area='sessions')
+
+
+def handle(app, event, value):
+    """Publish complete results. Failed selections keep both previous devices."""
+    panel = app.sessions
+    if event == 'sessions_unavailable':
+        panel.notice = value
+        app.show_error(value)
+        return
+    if event == 'sessions_loaded':
+        app.sessions = value
+        message = 'Catalog ready'
+    elif event == 'sessions_devices':
+        panel._select_report(*value)
+        message = 'Linked report ready'
+    else:
+        panel.output, verdict = value
+        panel.notice = None
+        message = 'Comparison ready - ' + verdict
+    app.status, app.fraction, app.error = message, 1., False
+
+
+@safety.action('sessions')
+def _refresh(app, folder=None):
+    fresh = Sessions(folder or app.sessions.folder)
+
+    def read(progress, cancel):
+        progress('Reading catalog', .08)
+        fresh._read(progress, cancel)
+        replay.check_cancel(cancel)
+        return 'sessions_loaded', fresh
+
+    _start(app, read)
+
+
+@safety.action('picker')
+def _pick_catalog(app):
+    app.dialog = portable_file_dialogs.select_folder('Choose a local catalog folder', str(app.sessions.folder))
+    app.dialog_action = lambda folder: _refresh(app, folder)
 
 
 def draw(app):
@@ -139,19 +229,20 @@ def draw(app):
     imgui.text_unformatted(shown(panel.folder))
     imgui.begin_disabled(app.busy or app.dialog is not None)
     try:
-        if imgui.button('Load or refresh catalog'):
-            panel.refresh()
-        imgui.same_line()
-        if imgui.button('Choose catalog folder'):
-            app.dialog = portable_file_dialogs.select_folder('Choose a local catalog folder', str(panel.folder))
-            app.dialog_action = panel.refresh
-        if panel.error:
-            imgui.text_wrapped(shown(panel.error))
+        compact = imgui.get_content_region_avail().x < 29 * imgui.get_font_size()
+        if imgui.button('Refresh' if compact else 'Load or refresh catalog'):
+            _refresh(app)
+        if not compact:
+            imgui.same_line()
+        if imgui.button('Choose folder' if compact else 'Choose catalog folder'):
+            _pick_catalog(app)
+        if compact and imgui.is_item_hovered():
+            imgui.set_tooltip('Choose catalog folder')
+        if panel.notice:
+            imgui.text_wrapped(panel.notice)
         if panel.entries:
             panel.details()
             if len(panel.links) > 1:
                 panel.comparison(app)
-    except (OSError, ValueError, RuntimeError, KeyError, IndexError) as error:
-        app.status, app.error = str(error), True
     finally:
         imgui.end_disabled()

@@ -190,7 +190,7 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
         result = replay.run(inputs, scratch, lhtool=tool, cancel=cancel, duration=duration, progress=stage,
                             keep_scratch=keep_scratch, anonymize=anonymize)
         stage('Extracting tracking data', 0.55)
-        cache = extract.build(inputs.recording, result)
+        cache = extract.build(inputs.recording, result, cancel)
         if not anonymize:
             print(f'Wrote {cache}', flush=True)
         staged = safe_tree.make_dir(scratch / 'pages')
@@ -297,7 +297,12 @@ def main(argv=None):
         return 130
     except Exception as error:
         if args.command == 'live':
-            print('Walkthrough could not run the live overlay. Check the port and local settings.', file=sys.stderr)
+            if args.app_child:
+                from .app import safety
+
+                safety.record('overlay child', error)
+            else:
+                print('Walkthrough could not run the live overlay. Check the port and local settings.', file=sys.stderr)
             return 1
         if not anonymous and not isinstance(error, (OSError, ValueError, RuntimeError)):
             raise

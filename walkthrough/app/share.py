@@ -19,6 +19,9 @@ from walkthrough import anonymize, cli, replay
 from walkthrough.safe_tree import TemporaryFolder
 from walkthrough.report import load_report_set
 
+from . import safety
+from .output import destination, staged_output
+
 
 HTML = ('index.html', *(name for name, _ in cli.PAGES))
 EDGE_FLAGS = ('--no-first-run', '--no-default-browser-check', '--disable-background-networking',
@@ -185,6 +188,7 @@ def export(result, parent, scratch, on_progress=lambda *_: None, cancel=None):
     with TemporaryFolder(prefix='share-', dir=scratch) as temporary:
         staging = Path(temporary)
         for name in cli.OUTPUT_FILES:
+            replay.check_cancel(cancel)
             shutil.copyfile(result.out / name, staging / name)
         # Validate the snapshot we actually export, including changes after the app loaded it.
         # The Timeline is part of the set: its data must be present and from the same session.
@@ -209,25 +213,18 @@ def export(result, parent, scratch, on_progress=lambda *_: None, cancel=None):
                 images = _render_pngs(edge, staging, scratch, on_progress, cancel)
             except replay.RunCancelled:
                 raise
-            except (OSError, RuntimeError, websocket.WebSocketException):
+            except (OSError, RuntimeError, websocket.WebSocketException) as error:
+                safety.record('share PNG', error)
                 note = 'PNG export unavailable. Open the HTML pages in the share bundle.'
         else:
             note = 'PNGs skipped because Microsoft Edge is unavailable.'
 
         on_progress('Writing share bundle', .98)
-        replay.check_cancel(cancel)
-        parent.mkdir(parents=True, exist_ok=True)
-        out = Path(mkdtemp(prefix='Walkthrough-share-', dir=parent))
-        files = [*(staging / name for name in HTML), *images]
-        created = []
-        try:
-            for source in files:
-                destination = out / source.name
-                with source.open('rb') as reader, destination.open('xb') as writer:
-                    created.append(destination)
-                    shutil.copyfileobj(reader, writer)
-        except OSError:
-            for path in created:
-                path.unlink(missing_ok=True)
-            raise
+        out = destination(parent, 'Walkthrough-share-')
+        with staged_output(out, cancel) as bundle:
+            bundle.mkdir()
+            for source in [*(staging / name for name in HTML), *images]:
+                replay.check_cancel(cancel)
+                with source.open('rb') as reader, (bundle / source.name).open('xb') as writer:
+                    replay._copy(reader, writer, cancel)
     return ShareResult(out, len(images), note)

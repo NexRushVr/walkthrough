@@ -1,23 +1,47 @@
 """Walkthrough desktop controller, frame loop and Windows entry point."""
 
+from contextlib import suppress
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
+import re
 import stat
 import sys
-from tempfile import gettempdir, mkdtemp
+from tempfile import gettempdir
 from threading import Event, Thread
 
-from walkthrough import cli, replay
-from walkthrough import safe_tree
-from walkthrough.safe_tree import TemporaryFolder
-from walkthrough.report import OldReport, check_report, lower_priority
-
-from .live import Overlay
+from . import safety
 
 
 def main(argv=None):
+    hooks = safety.Hooks()
+    with hooks.installed():
+        try:
+            from . import jobs
+
+            try:
+                jobs.start()
+            except OSError as error:
+                # Windows may refuse the job (for example inside a restricted parent job). Keep the app usable;
+                # each worker still stops its own child processes.
+                safety.record('process-job', error)
+            return _launch(argv, hooks)
+        except (KeyboardInterrupt, SystemExit):
+            if hooks.app is not None:
+                with suppress(Exception):
+                    hooks.app.shutdown()
+            raise
+        except Exception:
+            sys.excepthook(*sys.exc_info())
+            return 1
+
+
+def _launch(argv, hooks):
+    from walkthrough import cli, replay, safe_tree
+    from walkthrough.report import lower_priority
+
     parser = cli.argument_parser(argv, prog='walkthrough-app', description=__doc__)
     parser.add_argument('--anonymize', action='store_true', help='replace identifiers and hide local paths')
     parser.add_argument('--smoke', action='store_true', help='render each tab offscreen using a synthetic room')
@@ -25,43 +49,28 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.screenshots and not args.smoke:
         parser.error('--screenshots requires --smoke')
-    try:
-        from imgui_bundle import portable_file_dialogs
-    except ImportError as error:
-        detail = '' if args.anonymize else f': {error}'
-        parser.exit(1, f'Install walkthrough[app] for the desktop app{detail}\n')
-    try:
-        lower_priority()
-        if args.smoke:
-            from .demo import make_result
+    lower_priority()
+    if args.smoke:
+        from .demo import make_result
 
-            with TemporaryFolder(prefix='walkthrough-smoke-', anonymize=args.anonymize) as temporary:
-                root = Path(temporary)
-                app = App(root, root, anonymize=args.anonymize)
-                app.load(make_result(root))
-                _run_window(app, args.screenshots, smoke=True)
-        else:
-            reports = replay._local_appdata() / 'Walkthrough' / 'Reports'
-            scratch = replay._scratch_location(gettempdir())
-            app = App(reports, scratch, anonymize=args.anonymize, settings=settings_path())
-            app.refresh_tool()
-            # openhouse keeps only two logs, so save them at every start. On its own thread: the worker stays free.
+        with safe_tree.TemporaryFolder(prefix='walkthrough-smoke-', anonymize=args.anonymize) as temporary:
+            root = Path(temporary)
+            app = hooks.app = App(root, root, anonymize=args.anonymize)
+            app.load(make_result(root))
+            _run_window(app, args.screenshots, smoke=True)
+    else:
+        reports = replay._local_appdata() / 'Walkthrough' / 'Reports'
+        scratch = replay._scratch_location(gettempdir())
+        app = hooks.app = App(reports, scratch, anonymize=args.anonymize, settings=settings_path())
+        safety.guard(app, 'tool', app.refresh_tool)
+        previous = safe_tree.set_reporter(app.cleanup_note)
+        try:
+            # Keep the recording worker free while collecting the two most recent logs.
             app.start_radio_update(background=True)
-            # No console in the installed app: temporary-folder cleanup notes go to the status line.
-            previous = safe_tree.set_reporter(app.cleanup_note)
-            try:
-                _run_window(app)
-            finally:
-                safe_tree.set_reporter(previous)
-    except Exception as error:
-        if not args.anonymize and not isinstance(error, (OSError, RuntimeError)):
-            raise
-        message = cli.error_message(error, args.anonymize)
-        if sys.stderr is not None:
-            print(f'Walkthrough: {message}', file=sys.stderr)
-        elif not args.smoke:
-            portable_file_dialogs.message('Walkthrough', message).result()
-        return 1
+            _run_window(app)
+            app.shutdown()
+        finally:
+            safe_tree.set_reporter(previous)
     return 0
 
 
@@ -74,6 +83,8 @@ ZIP_PICK = ('A bug-report zip prefers an exact build match, then the newest unmo
 
 def settings_path():
     """Walkthrough's own settings, beside its Reports folder."""
+    from walkthrough import replay
+
     return replay._local_appdata() / 'Walkthrough' / 'settings.json'
 
 
@@ -91,6 +102,8 @@ def _linked(path):
 
 def stored_lhtool(value):
     """A remembered lhtool path, only if it is still a regular local file named lhtool.exe reached without links."""
+    from walkthrough import replay
+
     if not isinstance(value, str) or not 0 < len(value) < 32768 or '\0' in value:
         return None
     path = Path(value)
@@ -106,6 +119,8 @@ def stored_lhtool(value):
 
 
 def load_settings(path):
+    from walkthrough import replay
+
     if not (replay._physical_entry(path.parent, stat.S_ISDIR) and replay._physical_entry(path, stat.S_ISREG)):
         return {}
     try:
@@ -119,6 +134,8 @@ def load_settings(path):
 
 def save_settings(path, data):
     """Replace the settings file in one step. Refuse a linked folder or file rather than write through it."""
+    from walkthrough import replay
+
     path.parent.mkdir(parents=True, exist_ok=True)
     if not replay._physical_entry(path.parent, stat.S_ISDIR):
         raise OSError('The settings folder is not a plain local folder.')
@@ -137,6 +154,9 @@ def save_settings(path, data):
 
 class App:
     def __init__(self, reports, scratch, *, anonymize=False, settings=None):
+        from walkthrough import replay
+        from .live import Overlay
+
         self.anonymize = anonymize
         self.reports = reports
         self.scratch = scratch
@@ -150,6 +170,7 @@ class App:
         self.tool_info = None
         self.driver_info = None  # the live SteamVR driver's build and whether the tool matches it
         self.tool_note = None
+        self.tool_warning = None
         if settings is not None:
             remembered = load_settings(settings).get('lhtool')
             self.lhtool = stored_lhtool(remembered)
@@ -175,9 +196,39 @@ class App:
         self.checks = []
         self.clip_roll = (15., 10.)
         self.sessions = None
-        self.overlay = Overlay()
+        self.draw_failures = {}
+        self._paused_scrolled = None
+        self._staged_names = None
+        self.pending_draw = {}
+        self.draw_notice = None
+        self.overlay = Overlay(self.show_error)
         self._radio = None
+        self.previous_failure = None
         self.queued = None  # a drop that waits for the running job
+        self.room_check = None  # hold the queued recording until the user continues
+
+    def show_error(self, message):
+        self.status, self.error = message, True
+        if self.busy:
+            # Keep a concurrent failure visible after the next progress update.
+            self.note = message
+        else:
+            self.fraction = 0.
+
+    def shutdown(self, *, fatal=False):
+        # Replay checks for cancellation at least once per second while its child runs.
+        self.cancel.set()
+        safety.guard(self, 'overlay', self.overlay.stop)
+        if self._radio is not None:
+            from . import radio
+
+            safety.guard(self, 'radio', radio.stop, self, timeout=.5 if fatal else 10)
+        if self.worker is not None:
+            safety.guard(self, 'background', self.worker.join, timeout=1.5 if fatal else 10)
+            if fatal and self.worker.is_alive():
+                # The fatal log and dialog are complete. Avoid interpreter teardown
+                # racing a stalled native read or a worker holding an I/O lock.
+                os._exit(1)
 
     @property
     def radio(self):
@@ -188,6 +239,7 @@ class App:
             self._radio = RadioState()
         return self._radio
 
+    @safety.action('radio')
     def start_radio_update(self, imports=None, *, background=False):
         from . import radio
 
@@ -196,42 +248,56 @@ class App:
         else:
             radio.update(self, imports)
 
+    @safety.action('drop')
     def drop(self, paths):
         """A file dropped on the window. Busy: it waits for the current job and the status line says so."""
         if self.dialog is not None:
             self.status, self.error = 'Close the open file dialog, then drop the file again.', True
-        elif self.busy:
-            self.queued = paths  # shown beside the progress bar and opened by poll() when the job ends
+        elif self.busy or self.room_check:
+            self.queued = paths
         else:
             self.start_recording(paths)
+
+    def _start_queued(self):
+        paths, self.queued = self.queued, None
+        self.room_check = None
+        self.start_recording(paths)
 
     @property
     def busy(self):
         return self.worker is not None
 
     def cleanup_note(self, message):
-        self.events.put(('cleanup', message))  # from the worker thread; shown by poll()
+        from walkthrough import safe_tree
 
+        # The CLI can include a private folder path. Rebuild its notice without that path.
+        if message not in (safe_tree.LINK_REMOVED, safe_tree.REPLACED):
+            safety.record('temporary folder', OSError(message))
+            count = re.match(r'Could not remove (\d{1,12}) temporary items?\.', message)
+            message = safe_tree.left_message(int(count[1])) if count else 'Could not clean up temporary files.'
+        self.events.put(('cleanup', message))
+
+    @safety.action('report')
     def load(self, result, data=None):
+        from walkthrough.report import check_report
         from .panels import PanelData
 
         self.radio_device = 0
         self.shared_path = None
         self.tab = 'Overview'
-        try:
-            if data is None:
-                data = PanelData.load(result)
-            else:
-                check_report(data.radio)
-        except OldReport as error:
-            self.result = self.data = None
-            self.status, self.error = str(error), True
-            return
-        self.result, self.data = result, data
+        self.result = self.data = None
+        if data is None:
+            data = PanelData.load(result)
+        else:
+            check_report(data.radio)
         self.clip_roll = data.activity['pre_roll_s'], data.activity['post_roll_s']
+        self.result, self.data = result, data
         self.status, self.error = 'Reports ready', False
 
-    def _start(self, task, *, sharing=False, keep_result=False):
+    @safety.action('background')
+    def _start(self, task, *, sharing=False, keep_result=False, area='replay'):
+        from walkthrough import replay
+
         self.shared_path = None
         if not sharing and not keep_result:
             # A new analysis owns the whole view, even if it fails or is cancelled.
@@ -239,36 +305,56 @@ class App:
             self.checks.clear()
             self.result = self.data = None
             self.radio_device = 0
+        self.previous_failure = None
         self.cancel.clear()
         self.error = False
         self.fraction = 0.
         self.status = 'Starting'
 
         def progress(stage, fraction):
+            if area == 'clip':
+                stage = 'Preparing the clip'
             self.events.put(('progress', (stage, fraction)))
 
         def work():
             try:
-                self.events.put(task(progress, self.cancel.is_set))
+                event, result = task(progress, self.cancel.is_set)
+                self.events.put((event, result))
             except replay.RunCancelled:
                 self.events.put(('cancelled', 'Cancelled'))
-            except Exception as error:
-                self.events.put(('error', cli.error_message(error, self.anonymize, sharing=sharing)))
+            except replay.RoomChanged as error:
+                self.events.put(('room_changed', safety.failure(area, error)))
+            except BaseException as error:  # every worker exit must release the controls
+                self.events.put(('error', safety.failure(area, error)))
 
-        self.worker = Thread(target=work, name='walkthrough-worker')
-        self.worker.start()
+        # Publish only started threads. A failed start must not strand the Cancel button.
+        worker = Thread(target=work, name='walkthrough-worker', daemon=True)
+        worker.start()
+        self.worker = worker
 
     def _report_output(self, prefix):
-        if prefix == 'comparison-':
-            from uuid import uuid4
+        from .output import destination
 
-            # compare.write checks and creates this folder. A refusal leaves nothing behind.
-            return replay._scratch_location(self.reports) / (prefix + uuid4().hex)
-        reports = replay._scratch_location(self.reports)
-        reports.mkdir(parents=True, exist_ok=True)
-        return Path(mkdtemp(prefix=prefix, dir=reports)) / 'report'
+        return destination(self.reports, prefix)
 
-    def start_recording(self, source: Path | replay.Inputs | list[str]):
+    def _build_report(self, prefix, cancel, build):
+        from .output import staged_output
+        from .panels import PanelData
+
+        target = self._report_output(prefix)
+        with staged_output(target, cancel) as staged:
+            # Progress text names the final folder, not the private staging folder that disappears on publish.
+            self._staged_names = (str(staged), str(target))
+            try:
+                result = build(staged / 'report')
+            finally:
+                self._staged_names = None
+            data = PanelData.load(result)
+        out = target / 'report'
+        return 'loaded', (replace(result, out=out, index=out / 'index.html'), data)
+
+    @safety.action('replay')
+    def start_recording(self, source):
         if self.busy:
             return
         self._keep_tool_current()  # a release extracted since the last look is named before the run
@@ -276,36 +362,40 @@ class App:
         remembered = lhtool is not None and self.lhtool_remembered
 
         def analyze(progress, cancel):
-            from .panels import PanelData
+            from walkthrough import cli, replay
 
             recording = replay.pair_dropped([Path(path) for path in source]) if isinstance(source, list) else source
             if (isinstance(recording, Path) and replay._capture_stem(recording.name) is None
                     and recording.suffix.lower() != '.zip'):
                 raise replay.InputError('Select an .lhraw, .lhraw.gz or bug-report .zip.')
-            out = self._report_output('session-')
-            result = cli.run_all(recording, out, self.anonymize, progress, cancel, lhtool=lhtool,
-                                 reflections=reflections, scratch_dir=self.scratch, remembered_lhtool=remembered)
-            return 'loaded', (result, PanelData.load(result))
+
+            def build(out):
+                return cli.run_all(recording, out, self.anonymize, progress, cancel, lhtool=lhtool,
+                                   reflections=reflections, scratch_dir=self.scratch, remembered_lhtool=remembered)
+
+            return self._build_report('session-', cancel, build)
 
         self._start(analyze)
 
+    @safety.action('demo')
     def start_demo(self):
         if self.busy:
             return
 
         def analyze(progress, cancel):
             from walkthrough.demo import run
-            from .panels import PanelData
 
-            out = self._report_output('demo-')
-            result = run(out, progress, cancel, scratch_dir=self.scratch)
-            return 'loaded', (result, PanelData.load(result))
+            return self._build_report('demo-', cancel,
+                                      lambda out: run(out, progress, cancel, scratch_dir=self.scratch))
 
-        self._start(analyze)
+        self._start(analyze, area='demo')
 
+    @safety.action('picker')
     def pick_trim(self, clip, number):
         from imgui_bundle import portable_file_dialogs
+        from walkthrough import replay
         from walkthrough.trim import trim
+        from .output import staged_output
 
         if self.busy or not self.result or not self.result.source or self.anonymize or self.result.synthetic:
             return
@@ -314,30 +404,34 @@ class App:
 
         def selected(folder):
             def work(progress, cancel):
-                target = folder / f'clip-{number}.zip'
+                target = replay._scratch_location(replay.local_path(folder)) / f'clip-{number}.zip'
                 messages = []
-                trim(result.source, target, start=clip['start_s'], end=clip['end_s'],
-                     lhtool=tool, progress=progress, cancel=cancel, scratch_dir=self.scratch,
-                     expected_recording=expected, clip_number=number, announce=messages.append)
-                return 'trimmed', messages[0]
+                with staged_output(target, cancel) as staged:
+                    trim(result.source, staged, start=clip['start_s'], end=clip['end_s'],
+                         lhtool=tool, progress=progress, cancel=cancel, scratch_dir=self.scratch,
+                         expected_recording=expected, clip_number=number, announce=messages.append)
+                # The CLI announcement's second line names the private output.
+                return 'trimmed', messages[0].splitlines()[0]
 
-            self._start(work, keep_result=True)
+            self._start(work, keep_result=True, area='clip')
 
         self.dialog = portable_file_dialogs.select_folder('Save private recording in a folder', str(self.reports))
         self.dialog_action = selected
 
+    @safety.action('share')
     def _start_share(self, parent):
         if self.result is None or self.busy:
             return
         result = self.result
 
         def write_share(progress, cancel):
+            from walkthrough import replay
             from .share import export
 
             replay._scratch_location(self.reports)
             return 'shared', export(result, parent, self.scratch, progress, cancel)
 
-        self._start(write_share, sharing=True)
+        self._start(write_share, sharing=True, area='share')
 
     def _pick_file(self, title, folder, filters, action):
         from imgui_bundle import portable_file_dialogs
@@ -345,6 +439,7 @@ class App:
         self.dialog = portable_file_dialogs.open_file(title, str(folder), filters)
         self.dialog_action = action
 
+    @safety.action('picker')
     def pick_recording(self):
         folder = self.bug_reports
         if not folder.is_dir():
@@ -352,9 +447,11 @@ class App:
         self._pick_file('Open an openhouse recording', folder,
                         ['Recordings and bug reports', '*.lhraw *.lhraw.gz *.zip'], self.start_recording)
 
+    @safety.action('picker')
     def pick_lhtool(self):
         self._pick_file('Choose lhtool.exe', Path.home(), ['Replay tool', 'lhtool.exe'], self.choose_lhtool)
 
+    @safety.action('tool')
     def choose_lhtool(self, path):
         """Use a browsed tool now, and remember it when it is a plain lhtool.exe."""
         self.lhtool = path
@@ -366,10 +463,12 @@ class App:
                 self.tool_note = 'Using this tool until Walkthrough closes. Only a plain lhtool.exe is remembered.'
             try:
                 save_settings(self.settings, {'lhtool': str(stored)} if stored else {})
-            except OSError:
+            except OSError as error:
+                self.show_error(safety.failure('tool', error))
                 self.tool_note = 'Using this tool until Walkthrough closes. Could not save the choice.'
         self.refresh_tool()
 
+    @safety.action('tool')
     def forget_lhtool(self):
         """Go back to the automatic search and forget the remembered tool."""
         self.lhtool = None
@@ -378,7 +477,8 @@ class App:
         if self.settings is not None:
             try:
                 save_settings(self.settings, {})
-            except OSError:
+            except OSError as error:
+                self.show_error(safety.failure('tool', error))
                 self.tool_note = 'Could not clear the remembered lhtool.exe.'
         self.refresh_tool()
 
@@ -388,12 +488,22 @@ class App:
         The automatic pick comes from the same function as preflight, for a recording of unknown version:
         the live SteamVR driver's build is the guess when it is an openhouse driver.
         """
+        try:
+            self.tool_path, self.tool_info, self.driver_info = self._tool_display()
+        except (Exception, SystemExit) as error:
+            self.tool_path = self.tool_info = self.driver_info = None
+            self.tool_warning = safety.failure('tool', error)
+            self.show_error(self.tool_warning)
+        else:
+            self.tool_warning = None
+
+    def _tool_display(self):
+        from walkthrough import replay
+
         private = not self.anonymize
-        self.tool_path = None
         # The live SteamVR driver, shown beside the tool. It is also the guessed build for a recording
         # without a version, so the automatic pick here is the one preflight makes for such a recording.
         driver = replay.live_driver_build()
-        self.driver_info = None
         if self.lhtool is not None:
             kind = 'remembered' if self.lhtool_remembered else 'selected'
             try:
@@ -401,88 +511,92 @@ class App:
                 name = replay.lhtool_build(replay.local_path(self.lhtool)).name(anonymize=not private)
             except (OSError, ValueError, RuntimeError):
                 name = replay.Build().name()
-            self.tool_path = self.lhtool
-            self.tool_info = f'Replay tool ({kind}): {name}' + (f' at {self.lhtool}' if private else '')
-            self.driver_info = replay.driver_note(self.lhtool, driver, anonymize=not private, origin=kind)
-            return
+            info = f'Replay tool ({kind}): {name}' + (f' at {self.lhtool}' if private else '')
+            return self.lhtool, info, replay.driver_note(self.lhtool, driver, anonymize=not private, origin=kind)
         try:
             count = len(replay._lhtool_candidates())
             tool = replay.find_lhtool(anonymize=True, driver=driver)
         except FileNotFoundError:
-            self.tool_info = 'Replay tool: no lhtool.exe found. Browse for lhtool.exe from an openhouse release.'
-            self.driver_info = replay.driver_note(None, driver, anonymize=not private)
-            return
-        except (OSError, ValueError, RuntimeError):
-            self.tool_info = 'Replay tool: the search failed. Browse for lhtool.exe from an openhouse release.'
-            return
-        self.tool_path = tool
-        self.driver_info = replay.driver_note(tool, driver, anonymize=not private)
+            info = 'Replay tool: no lhtool.exe found. Browse for lhtool.exe from an openhouse release.'
+            return None, info, replay.driver_note(None, driver, anonymize=not private)
         name = replay.lhtool_build(tool).name(anonymize=not private)
         found = 'found' if count == 1 else f'1 of {count} found'
-        self.tool_info = (f'Replay tool ({found}): {name}' + (f' at {tool}' if private else '') +
-                          f'. {ZIP_PICK}')
+        info = f'Replay tool ({found}): {name}' + (f' at {tool}' if private else '') + f'. {ZIP_PICK}'
+        return tool, info, replay.driver_note(tool, driver, anonymize=not private)
 
+    @safety.action('tool')
     def _keep_tool_current(self):
         """Refresh the Overview line once it is shown, when a recording opens and when a job ends.
 
         Reads release metadata only, a few small files, and never launches a tool.
         """
-        if self.tool_info is not None:
+        if self.tool_info is not None or self.tool_warning:
             self.refresh_tool()
 
+    @safety.action('picker')
     def pick_reflections(self):
         self._pick_file('Choose reflections JSON', Path.home(), ['Reflections report', '*.json'],
                         lambda path: setattr(self, 'reflections', path))
 
+    @safety.action('picker')
     def pick_scratch(self):
+        from walkthrough import replay
         from imgui_bundle import portable_file_dialogs
 
         self.dialog = portable_file_dialogs.select_folder('Choose a local folder for temporary files', str(self.scratch))
         self.dialog_action = lambda path: setattr(self, 'scratch', replay._scratch_location(path))
 
+    @safety.action('picker')
     def pick_share_folder(self):
         from imgui_bundle import portable_file_dialogs
 
         self.dialog = portable_file_dialogs.select_folder('Choose a folder for the share bundle', str(Path.home()))
         self.dialog_action = self._start_share
 
+    @safety.action('folder')
     def open_folder(self, folder):
-        try:
-            if not folder.is_dir():
-                raise FileNotFoundError(f'Folder unavailable: {folder}')
-            os.startfile(folder)
-        except OSError as error:
-            private = self.anonymize or folder == self.shared_path
-            self.status, self.error = cli.error_message(error, private), True
+        if not folder.is_dir():
+            raise FileNotFoundError(f'Folder unavailable: {folder}')
+        os.startfile(folder)
 
+    @safety.action('folder')
+    def open_details(self):
+        self.open_folder(safety.folder())
+
+    @safety.action('report')
     def open_report(self, name):
         from .share import open_page
 
-        try:
-            page, _, anchor = name.partition('#')
-            open_page(self.result.out / page, self.scratch, anchor)
-        except OSError as error:
-            self.status, self.error = cli.error_message(error, self.anonymize), True
+        page, _, anchor = name.partition('#')
+        open_page(self.result.out / page, self.scratch, anchor)
 
+    @safety.action('picker')
+    def _poll_dialog(self):
+        if self.dialog is None:
+            return
+        # Detach before calling native code. Only a healthy, pending dialog is retained.
+        dialog, action = self.dialog, self.dialog_action
+        self.dialog = self.dialog_action = None
+        if not dialog.ready(0):
+            self.dialog, self.dialog_action = dialog, action
+            return
+        path = dialog.result()
+        if path:
+            paths = path if isinstance(path, list) else [path]
+            action([Path(item) for item in paths] if getattr(action, 'multiple', False) else Path(paths[0]))
+
+    @safety.action('background')
     def poll(self):
-        self.overlay.poll()
-        if self.dialog is not None and self.dialog.ready(0):
-            path = self.dialog.result()
-            action = self.dialog_action
-            self.dialog = self.dialog_action = None
-            if path:
-                try:
-                    if getattr(action, 'multiple', False):
-                        action([Path(item) for item in (path if isinstance(path, list) else [path])])
-                    else:
-                        action(Path(path[0] if isinstance(path, list) else path))
-                except (OSError, ValueError) as error:
-                    self.status, self.error = cli.error_message(error, self.anonymize), True
+        safety.guard(self, 'overlay', self.overlay.poll)
+        self._poll_dialog()
         while True:
             try:
                 event, value = self.events.get_nowait()
             except Empty:
                 return
+            if event == 'background':
+                self.show_error(value)
+                continue
             if event == 'cleanup':
                 # Shown in place of the finished job's status (never its error), or at once when idle.
                 self.note = f'{self.note} {value}' if self.note else value
@@ -492,43 +606,63 @@ class App:
             if event == 'radio_background' or event.startswith('radio_watch'):
                 from . import radio
 
-                radio.handle(self, event, value)  # from the startup or watch thread, not the worker
+                safety.guard(self, 'radio', radio.handle, self, event, value)
                 continue
             if event == 'progress':
                 if not self.cancel.is_set():
-                    self.status, self.fraction = value
-                    if 0 < self.fraction < .08 and not self.status.startswith('Generating'):
-                        self.checks.append(self.status)
+                    stage, self.fraction = value
+                    names = self._staged_names
+                    if names:
+                        stage = stage.replace(*names)
+                    if 0 < self.fraction < .08 and not stage.startswith('Generating'):
+                        self.checks.append(stage)
+                        stage = 'Checking the recording and replay tool'
+                    self.status = stage
                 continue
-            self.worker.join()
-            self.worker = None
+            worker, self.worker = self.worker, None
+            if event == 'cancelled':
+                self.fraction = 0.
+            worker.join(timeout=0)  # terminal event published, never wait in a frame
             self._keep_tool_current()
             if event == 'loaded':
                 self.load(*value)
                 if self.result and self.result.room_note:
                     self.status, self.error = self.result.room_note, False
             elif event == 'trimmed':
-                self.status, self.fraction = value, 1.
+                self.status, self.fraction, self.error = value, 1., False
+            elif event.startswith('sessions_'):
+                from . import sessions
+
+                sessions.handle(self, event, value)
             elif event.startswith('radio'):
                 from . import radio
 
                 radio.handle(self, event, value)
             elif event == 'shared':
-                self.shared_path = value.out
+                self.shared_path, self.error = value.out, False
                 self.status = value.note or f'Share bundle ready ({value.png_count} PNGs)'
             else:
-                self.status, self.error = value, event == 'error'
-            if self.note and not self.error:
-                self.status, self.error = self.note, True
+                self.status, self.error = value, event in ('error', 'room_changed')
+            failure = self.status if self.error else None
+            self.draw_notice = None if self.note or self.error else next(iter(self.pending_draw), None)
+            notice = self.note or self.pending_draw.get(self.draw_notice)
+            self.pending_draw.clear()
+            if notice and not self.error:
+                self.status, self.error = notice, True
+            if self.error:
+                self.fraction = 0.
             self.note = None
             if self.queued is not None and not self.busy:
-                paths, self.queued = self.queued, None
-                self.start_recording(paths)
+                if event == 'room_changed':
+                    self.room_check = value
+                elif not self.room_check:
+                    self._start_queued()
+                    if failure:
+                        # Even a very short queued job can finish in this same poll.
+                        self.previous_failure = f'The previous job failed. {failure}'
 
     def render(self, title_font):
         from imgui_bundle import imgui
-
-        from . import panels, theme
 
         self.poll()
         viewport = imgui.get_main_viewport()
@@ -536,7 +670,26 @@ class App:
         imgui.set_next_window_size(viewport.work_size)
         imgui.begin('##walkthrough', flags=(imgui.WindowFlags_.no_decoration | imgui.WindowFlags_.no_move |
                                             imgui.WindowFlags_.no_saved_settings | imgui.WindowFlags_.no_scrollbar))
+        try:
+            self._layout(title_font)
+        except (Exception, SystemExit) as error:
+            self._draw_error('window layout', 'window layout', error)
+            imgui.internal.error_check_end_frame_recover(lambda message: None)
+        else:
+            self._recovered('window layout', 'window layout')
+            imgui.end()
+
+    def _layout(self, title_font):
+        from imgui_bundle import imgui
+
         style = imgui.get_style()
+        if self.room_check or self.previous_failure:
+            imgui.push_text_wrap_pos(0.)
+            imgui.text_unformatted(self.room_check or self.previous_failure)
+            imgui.pop_text_wrap_pos()
+        if self.room_check and not self.busy and self.dialog is None:
+            if imgui.button('Start next recording'):
+                self._start_queued()
         height = imgui.get_content_region_avail().y - imgui.get_frame_height_with_spacing() - 6
         mark_size = imgui.get_font_size() * 2
         imgui.push_font(title_font)
@@ -544,7 +697,150 @@ class App:
         imgui.pop_font()
         sidebar_width = max(imgui.get_font_size() * 15,
                             mark_size + title_width + style.item_spacing.x + 2 * style.window_padding.x + 4)
+        if self.draw_failures.get('sidebar', 0) >= 2:
+            imgui.set_next_window_scroll((0, 0))
         imgui.begin_child('sidebar', (sidebar_width, height), imgui.ChildFlags_.border)
+        about = self._region('sidebar', self._sidebar, title_font, mark_size, height)
+        imgui.end_child()
+        imgui.same_line()
+        flags = imgui.ChildFlags_.always_use_window_padding
+        if self.draw_failures.get(self.tab, 0) >= 2:
+            flags |= imgui.ChildFlags_.border
+            if self._paused_scrolled != self.tab:
+                # Start the paused page at the top once, then let the wheel reach Retry and Details.
+                imgui.set_next_window_scroll((0, 0))
+                self._paused_scrolled = self.tab
+        elif self._paused_scrolled == self.tab:
+            self._paused_scrolled = None
+        imgui.begin_child('page', (0, height), flags, imgui.WindowFlags_.no_background)
+        self._region('tab', self._page, title_font)
+        imgui.end_child()
+        self._region('status', self._status)
+        self._region('about', self._modal, about, title_font)
+
+    def _modal(self, requested, title_font):
+        from imgui_bundle import imgui
+
+        if requested:
+            imgui.open_popup('About Walkthrough')
+        elif not imgui.is_popup_open('About Walkthrough'):
+            return False
+        visible, _ = imgui.begin_popup_modal('About Walkthrough', flags=imgui.WindowFlags_.always_auto_resize)
+        if visible:
+            self._about(title_font)
+            if imgui.button('Close'):
+                imgui.close_current_popup()
+            imgui.end_popup()
+        return visible
+
+    def _draw_error(self, area, key, error):
+        # A retry is still part of this streak until a draw succeeds.
+        if key not in self.draw_failures:
+            safety.record(key, error)
+        self.draw_failures[key] = self.draw_failures.get(key, 0) + 1
+        message = safety.MESSAGES[area]
+        self.draw_notice = key
+        self.status, self.error = message, True
+        if self.busy:
+            self.pending_draw[key] = message
+        else:
+            self.fraction = 0.
+
+    def _recovered(self, area, key):
+        if key not in self.draw_failures:
+            return
+        del self.draw_failures[key]
+        self.pending_draw.pop(key, None)
+        if self.draw_notice == key and self.status == safety.MESSAGES[area]:
+            self.draw_notice = None
+            self.status, self.error = 'Ready', False
+
+    def _region(self, area, draw, *args):
+        from imgui_bundle import imgui
+
+        key = self.tab if area == 'tab' else area
+        context = imgui.get_current_context()
+        depth = len(context.current_window_stack)
+        try:
+            if area != 'about' and self.draw_failures.get(key, 0) >= 2:
+                self._paused(area, key)
+                return
+            result = draw(*args)
+        except (Exception, SystemExit) as error:
+            self._draw_error(area, key, error)
+            safety.recover(depth)
+            # Opening may have succeeded without entering the modal window.
+            if area == 'about' and imgui.is_popup_open('About Walkthrough'):
+                imgui.internal.close_popup_to_level(len(context.begin_popup_stack), False)
+        else:
+            if area != 'about' or result:
+                self._recovered(area, key)
+            return result
+
+    def _paused(self, area, key):
+        """Use the page's own border and plain draw commands, independent of the panel and status renderers."""
+        from imgui_bundle import imgui
+
+        def line(text):
+            pos = imgui.get_cursor_screen_pos()
+            size = imgui.calc_text_size(text)
+            imgui.get_window_draw_list().add_text(pos, imgui.get_color_u32(imgui.Col_.text), text)
+            imgui.dummy(size)
+
+        def button(label, tip=None):
+            try:
+                pressed = imgui.button(label)
+            except (Exception, SystemExit):
+                # The regular button binding can itself be what failed.
+                pressed = imgui.small_button(label)
+            if tip and imgui.is_item_hovered():
+                imgui.set_tooltip(tip)
+            return pressed
+
+        inline = area == 'status'
+        narrow = imgui.get_content_region_avail().x < 32 * imgui.get_font_size()
+        if inline:
+            line('Status paused.')
+            imgui.same_line()
+        elif area == 'tab':
+            line('Tab paused.\nDetails saved.' if narrow else
+                 'This tab hit a problem and was paused. Details were saved.')
+            if key == 'Live overlay':
+                overlay = self.overlay
+                state = overlay.status.get('state')
+                if state == 'Waiting for openhouse':
+                    state = 'Waiting'
+                line(state if state in ('LIVE', 'Demo', 'Paused', 'Starting', 'Stopping...', 'Stopped',
+                                        'Waiting', 'Stop failed') else 'Unknown')
+                if overlay.child and overlay.stopper is None and button('Stop overlay'):
+                    overlay.request_stop()
+            elif key == 'Radio over time':
+                state = self._radio
+                running = state is not None and state.watch is not None
+                stopping = running and state.watch_stop.is_set()
+                line('Stopping...' if stopping else 'Watching' if running else 'Watch stopped')
+                if running and not stopping and button('Stop watch'):
+                    state.watch_stop.set()
+        else:
+            line('Sidebar paused.')
+        if button('Retry', 'Try again'):
+            self.draw_failures[key] = 0
+            # Poll can consume a job completion before this region draws again.
+            self.pending_draw.pop(key, None)
+        if inline or not narrow:
+            imgui.same_line()
+        if button('Details', 'Open details folder'):
+            self.open_details()
+        if inline and self.busy and not self.cancel.is_set():
+            imgui.same_line()
+            if button('Cancel'):
+                self.cancel.set()
+
+    def _sidebar(self, title_font, mark_size, height):
+        from imgui_bundle import imgui
+        from . import panels, theme
+
+        style = imgui.get_style()
         theme.mark(mark_size)
         theme.heading('Walkthrough', title_font)
         imgui.spacing()
@@ -556,12 +852,12 @@ class App:
                 self.tab = tab
         imgui.pop_style_var()
         imgui.set_cursor_pos_y(max(imgui.get_cursor_pos_y(), height - imgui.get_frame_height_with_spacing() - 9))
-        about = imgui.button('About')
-        imgui.end_child()
-        imgui.same_line()
-        imgui.push_style_color(imgui.Col_.child_bg, (0, 0, 0, 0))
-        imgui.begin_child('page', (0, height), imgui.ChildFlags_.always_use_window_padding)
-        imgui.pop_style_color()
+        return imgui.button('About')
+
+    def _page(self, title_font):
+        from imgui_bundle import imgui
+        from . import panels, theme
+
         theme.heading(self.tab, title_font)
         imgui.spacing()
         if self.tab not in ('Live overlay', 'Radio over time') and self.result is not None and self.result.synthetic:
@@ -570,11 +866,15 @@ class App:
             imgui.text_colored(theme.ACCENT, LABEL)
             imgui.spacing()
         panels.draw(self)
-        imgui.end_child()
+
+    def _status(self):
+        from imgui_bundle import imgui
+        from . import theme
+
         imgui.separator()
         if self.busy:
             width = max(1, imgui.get_content_region_avail().x - imgui.get_font_size() * 10)
-            queued = ' - the dropped file opens next' if self.queued is not None else ''
+            queued = ' - the dropped file opens next' if self.queued is not None and not self.room_check else ''
             imgui.progress_bar(self.fraction, (width, 0), self.status + queued)
             imgui.same_line()
             imgui.begin_disabled(self.cancel.is_set())
@@ -589,17 +889,16 @@ class App:
             if self.error or warning or self.status.startswith(('PNG', 'Clip ')):
                 if imgui.is_item_hovered():
                     imgui.set_tooltip(self.status)
-        if about:
-            imgui.open_popup('About Walkthrough')
-        visible, _ = imgui.begin_popup_modal('About Walkthrough', flags=imgui.WindowFlags_.always_auto_resize)
-        if visible:
-            theme.heading('Walkthrough', title_font)
-            imgui.text_unformatted('A walkthrough of your openhouse sessions.')
-            imgui.text_unformatted('for openhouse, not affiliated')
-            if imgui.button('Close'):
-                imgui.close_current_popup()
-            imgui.end_popup()
-        imgui.end()
+
+    def _about(self, title_font):
+        from imgui_bundle import imgui
+        from . import theme
+
+        theme.heading('Walkthrough', title_font)
+        imgui.text_unformatted('A walkthrough of your openhouse sessions.')
+        imgui.text_unformatted('for openhouse, not affiliated')
+        if imgui.button('Open details folder'):
+            self.open_details()
 
 
 def _save_frame(path, width, height):
@@ -650,7 +949,7 @@ def _run_window(app, screenshots=None, *, smoke=False, capture_scale=1, capture_
         renderer = GlfwRenderer(window)
 
         def drop(_window, paths):
-            app.drop(paths)
+            safety.guard(app, 'drop', app.drop, paths)
 
         glfw.set_drop_callback(window, drop)
 
@@ -685,17 +984,14 @@ def _run_window(app, screenshots=None, *, smoke=False, capture_scale=1, capture_
         else:
             while not glfw.window_should_close(window):
                 glfw.wait_events_timeout(1 / (30 if app.busy else 60))
+                if glfw.window_should_close(window):
+                    break  # Don't let a final poll start the next queued job.
                 if not glfw.get_window_attrib(window, glfw.ICONIFIED):
                     frame()
+            app.cancel.set()  # Signal before graphics teardown, even for a slow window close.
     finally:
-        app.overlay.stop()
-        if app._radio is not None:
-            from . import radio
-
-            radio.stop(app)
-        if app.worker is not None:
-            app.cancel.set()
-            app.worker.join()
+        if smoke and sys.exc_info()[0] is None:
+            app.shutdown()
         if renderer is not None:
             renderer.shutdown()
         if plot_context is not None:

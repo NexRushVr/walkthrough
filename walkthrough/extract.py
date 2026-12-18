@@ -14,7 +14,7 @@ import numpy as np
 
 from . import gaps, light_planes, recording as lhraw
 from .report import lower_priority, quat_to_matrix
-from .replay import ReplayResult, open_text
+from .replay import ReplayResult, check_cancel, open_text
 
 BIN = 0.1
 SOB_PERIOD_TICKS = [959000, 957000, 953000, 949000, 947000, 943000, 941000, 939000, 937000, 929000, 919000,
@@ -412,13 +412,15 @@ class AnalysisSink(lhraw.Sink):
             sw.hit(t, sensor, self.report_bin)
 
 
-def read_poses(trace, t0, devices, n, *, changes=None):
+def read_poses(trace, t0, devices, n, *, changes=None, cancel=None):
     """Sample light-fresh poses every 25 ms, optionally collecting all trace state transitions."""
     rows = {d: (array.array('d'), array.array('f'), array.array('f')) for d in devices}
     last = {}
     states = {}
     with open_text(trace) as f:
-        for line in f:
+        for index, line in enumerate(f):
+            if index % 4096 == 0:
+                check_cancel(cancel)
             if '"state"' not in line:
                 continue
             j = json.loads(line)
@@ -515,26 +517,28 @@ def replay_completion(pid):
         k.CloseHandle(handle)
 
 
-def sha256(path):
+def sha256(path, cancel=None):
     h = hashlib.sha256()
     with open(path, 'rb') as f:
         for chunk in iter(lambda: f.read(1 << 20), b''):
+            check_cancel(cancel)
             h.update(chunk)
     return h.hexdigest()
 
 
-def build(recording, replay_result):
+def build(recording, replay_result, cancel=None):
     """Build cache.npz next to a completed replay trace and return its path."""
-    return build_cache(recording, replay_result, replay_result.trace.with_name('cache.npz'))
+    return build_cache(recording, replay_result, replay_result.trace.with_name('cache.npz'), cancel=cancel)
 
 
-def build_cache(recording, replay_result, out, wait=None):
+def build_cache(recording, replay_result, out, wait=None, *, cancel=None):
     recording, out = Path(recording), Path(out)
     trace = replay_result.trace
     if out.exists():
         raise FileExistsError(out)
+    check_cancel(cancel)
     sink = AnalysisSink()
-    start, error = lhraw.decode_file(recording, sink)
+    start, error = lhraw.decode_file(recording, sink, checkpoint=lambda: check_cancel(cancel))
     if start is None or error:
         if error and error.startswith('unsupported recording version'):
             raise lhraw.UnsupportedRecording(error)
@@ -556,10 +560,11 @@ def build_cache(recording, replay_result, out, wait=None):
     seen = np.zeros((*shape, len(bases)), np.uint16)
     beams = seen.copy()
     changes = []
-    pos, quat, kind = read_poses(trace, sink.t0, devices, n, changes=changes)
+    pos, quat, kind = read_poses(trace, sink.t0, devices, n, changes=changes, cancel=cancel)
     metadata = []
     points, normals = [], []
     for i, d in enumerate(devices):
+        check_cancel(cancel)
         cfg = sink.cfg.get(d, '{}')
         fields = model_fields(cfg)
         fields['endpoints'] = sorted(sink.device_endpoints[d])
@@ -590,7 +595,7 @@ def build_cache(recording, replay_result, out, wait=None):
     nm = np.zeros_like(pm)
     for i, (p, normal) in enumerate(zip(points, normals)):
         pm[i, :len(p)], nm[i, :len(p)] = p, normal
-    inputs = {k: {'file': p.name, 'sha256': sha256(p)} for k, p in
+    inputs = {k: {'file': p.name, 'sha256': sha256(p, cancel)} for k, p in
               (('recording', recording), ('trace', trace), ('room', replay_result.roommap),
                ('replay_events', replay_result.stdout))}
     info = {'recording': recording.name.removesuffix('.lhraw'), 'capture_start': sink.t0,
@@ -605,6 +610,7 @@ def build_cache(recording, replay_result, out, wait=None):
             light = sink.planes[row['device'], row['channel'] - 1]
             split_counts.append(dict(device=row['device'], channel=row['channel'],
                                      counts=[[s, c[1], c[7]] for s, c in sorted(light.bins.items()) if c[1]]))
+    check_cancel(cancel)
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open('xb') as f:
         np.savez_compressed(f, info=json.dumps(info), light_planes=json.dumps(planes), states=json.dumps(changes),

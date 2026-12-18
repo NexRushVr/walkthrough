@@ -15,9 +15,9 @@ from threading import Event, Thread
 from imgui_bundle import imgui, implot
 import numpy as np
 
-from walkthrough import cli, radio_cli, radio_history, radio_page, replay
+from walkthrough import radio_cli, radio_history, radio_page, replay
 
-from . import theme
+from . import safety, theme
 
 
 BIN_LABELS = ('Automatic', *(f'{minutes} min' for minutes in radio_page.BIN_CHOICES))
@@ -149,8 +149,11 @@ class RadioView:
                 if not anonymous:
                     settings = {period: json.dumps(radio_history.settings_block(policy, split, period), indent=2)
                                 for period, reason in split['reasons'].items() if reason is None}
+            except radio_history.NoSplit as error:
+                split, split_error = None, str(error)  # expected guidance about the available readings
             except (OSError, ValueError) as error:
-                split, split_error = None, cli.error_message(error, anonymous)
+                safety.record('radio settings', error)
+                split, split_error = None, 'Could not read the channel settings. Check the selected file.'
         return cls(events, lines, limited, names, clock, timeline, summary, split, split_error, settings, options)
 
 
@@ -190,6 +193,17 @@ class RadioState:
                        None if self.receivers is None else tuple(sorted(self.receivers)), self.settings)
 
 
+def _failure(error):
+    message = safety.failure('radio', error)
+    if isinstance(error, replay.InputError):
+        for text in (radio_history.DAMAGED, radio_history.BAD_ZIP, radio_history.BUSY, radio_history.IN_USE,
+                     radio_history.LINKED, radio_history.LINKED_FOLDER, radio_history.LINKED_LOCK,
+                     radio_history.BAD_WATCH, radio_history.TOO_LARGE, radio_history.NOT_CLEARED):
+            if error.args == (text,):
+                return text
+    return message
+
+
 def _view_task(app, options, imports, update_logs):
     """Update the history (optional), read the chosen days and build the view. Returns a finished event."""
     anonymous = app.anonymize
@@ -212,8 +226,8 @@ def _view_task(app, options, imports, update_logs):
                                             cancel=cancel)
         except replay.RunCancelled:
             raise  # the worker reports Cancelled
-        except (OSError, ValueError, RuntimeError) as error:
-            return 'radio_failed', cli.error_message(error, anonymous)
+        except Exception as error:
+            return 'radio_failed', _failure(error)
 
     return task
 
@@ -225,13 +239,15 @@ def _valid(app):
     return True
 
 
+@safety.action('radio')
 def update(app, imports=None):
     """Read openhouse's logs (and any imports) into the history, then rebuild the view. On the worker."""
     if app.busy or app.radio.loading is not None or not _valid(app):
         return
-    app._start(_view_task(app, app.radio.options(), imports, update_logs=True), keep_result=True)
+    app._start(_view_task(app, app.radio.options(), imports, update_logs=True), keep_result=True, area='radio')
 
 
+@safety.action('radio')
 def update_in_background(app):
     """The desktop launch: the same update on its own thread, so opening a recording never waits for it."""
     state = app.radio
@@ -245,21 +261,24 @@ def update_in_background(app):
             event = task(lambda *_: None, stop.is_set)
         except replay.RunCancelled:
             event = None
-        except Exception as error:  # never leave the tab waiting for a thread that died: a status line instead
-            event = 'radio_failed', cli.error_message(error, app.anonymize)
+        except (Exception, SystemExit) as error:
+            event = 'radio_failed', _failure(error)
         app.events.put(('radio_background', event))
 
-    state.loading = Thread(target=run, name='walkthrough-radio-startup', daemon=True)
-    state.loading.start()
+    loading = Thread(target=run, name='walkthrough-radio-startup', daemon=True)
+    loading.start()
+    state.loading = loading
 
 
+@safety.action('radio')
 def rebuild(app):
     """Apply changed options: read the history again (openhouse's logs are not read) and rebuild the view."""
     if app.radio.view is None or app.busy or app.radio.loading is not None or not _valid(app):
         return
-    app._start(_view_task(app, app.radio.options(), None, update_logs=False), keep_result=True)
+    app._start(_view_task(app, app.radio.options(), None, update_logs=False), keep_result=True, area='radio')
 
 
+@safety.action('picker')
 def pick_import(app):
     from imgui_bundle import portable_file_dialogs
 
@@ -271,6 +290,7 @@ def pick_import(app):
     app.dialog_action.multiple = True
 
 
+@safety.action('picker')
 def pick_settings(app):
     """suggest --settings: choose a copy of openhouse's settings to read the channel rules from (read only)."""
     from imgui_bundle import portable_file_dialogs
@@ -285,11 +305,13 @@ def pick_settings(app):
     app.dialog_action = chosen
 
 
+@safety.action('radio')
 def use_openhouse_settings(app):
     app.radio.settings = None
     rebuild(app)
 
 
+@safety.action('picker')
 def pick_watch_file(app):
     """watch -o: also save the watched readings to a new watch file."""
     from imgui_bundle import portable_file_dialogs
@@ -305,6 +327,7 @@ def pick_watch_file(app):
     app.dialog_action = chosen
 
 
+@safety.action('watch')
 def toggle_watch(app):
     state = app.radio
     if state.watch is not None:
@@ -314,20 +337,21 @@ def toggle_watch(app):
     state.watch_added = 0
     seconds = state.watch_minutes * 60 or None
     output = state.watch_file
-    state.watch_note = ('Watching openhouse\'s log' + (f' for {state.watch_minutes} min' if seconds else '')
-                        + '. New readings are saved every minute and when you stop.')
 
     def run():
         try:
             added = radio_history.watch_history(stop=stop, seconds=seconds, flush_seconds=FLUSH_SECONDS, output=output,
                                                 on_flush=lambda result: app.events.put(('radio_watch', result)))
             app.events.put(('radio_watch_end', f'Watch stopped. Saved {added:,} new readings.'))
-        except Exception as error:  # a watch failure is a status line, never a crash
-            app.events.put(('radio_watch_end', 'Watch stopped: ' + cli.error_message(error, app.anonymize)))
+        except (Exception, SystemExit) as error:
+            app.events.put(('radio_watch_failed', safety.failure('watch', error)))
 
+    watch = Thread(target=run, name='walkthrough-radio-watch', daemon=True)
+    watch.start()
     state.watch_file = None  # one file per watch: watch files are never overwritten
-    state.watch = Thread(target=run, name='walkthrough-radio-watch', daemon=True)
-    state.watch.start()
+    state.watch = watch
+    state.watch_note = ("Watching openhouse's log" + (f' for {state.watch_minutes} min' if seconds else '')
+                        + '. New readings are saved every minute and when you stop.')
 
 
 def stop_watch(app, wait=True):
@@ -337,19 +361,20 @@ def stop_watch(app, wait=True):
         state.watch.join(10)
 
 
-def stop(app):
+def stop(app, *, timeout=10):
     """When the app closes: stop the watch and the startup update and wait for them to save what they have."""
     stop_watch(app, wait=False)
     app.radio.loading_stop.set()
     for thread in (app.radio.watch, app.radio.loading):
         if thread is not None:
-            thread.join(10)
+            thread.join(timeout=timeout)
 
 
 def request_clear(app):
     app.radio.confirm_clear = True
 
 
+@safety.action('radio')
 def clear(app):
     """Remove the history after the in-app confirmation. On the worker."""
     app.radio.confirm_clear = False
@@ -362,14 +387,17 @@ def clear(app):
             return 'radio_cleared', 'Radio history cleared.' if removed else 'There was no radio history.'
         except replay.RunCancelled:
             raise  # the worker reports Cancelled
-        except (OSError, ValueError, RuntimeError) as error:
-            return 'radio_failed', cli.error_message(error, app.anonymize)
+        except Exception as error:
+            return 'radio_failed', _failure(error)
 
-    app._start(task, keep_result=True)
+    app._start(task, keep_result=True, area='radio')
 
 
+@safety.action('radio')
 def open_report(app):
     """Write the radio page into a new reports folder, then open it. Anonymous mode writes the anonymous page."""
+    from .output import staged_output
+
     view = app.radio.view
     if view is None or app.busy:
         return
@@ -379,19 +407,21 @@ def open_report(app):
         progress('Writing radio report', .5)
         try:
             out = app._report_output('radio-')
-            page = radio_page.write(view.events, out, bin_minutes=options.bin_minutes, anonymous=app.anonymize,
-                                    limited=view.limited, notes=view.lines[1:], morning=options.morning,
-                                    evening=options.evening, split=view.split, split_error=view.split_error,
-                                    cancel=cancel)
-            return 'radio_report', page
+            with staged_output(out, cancel) as staged:
+                page = radio_page.write(view.events, staged / 'report', bin_minutes=options.bin_minutes,
+                                        anonymous=app.anonymize, limited=view.limited, notes=view.lines[1:],
+                                        morning=options.morning, evening=options.evening, split=view.split,
+                                        split_error=view.split_error, cancel=cancel)
+            return 'radio_report', out / 'report' / page.name
         except replay.RunCancelled:
             raise  # the worker reports Cancelled
-        except (OSError, ValueError, RuntimeError) as error:
-            return 'radio_failed', cli.error_message(error, app.anonymize)
+        except Exception as error:
+            return 'radio_failed', _failure(error)
 
-    app._start(task, keep_result=True)
+    app._start(task, keep_result=True, area='radio')
 
 
+@safety.action('radio')
 def copy_settings(app, period, clipboard=None):
     text = app.radio.view.settings.get(period) if app.radio.view else None
     if text:
@@ -406,7 +436,7 @@ def handle(app, event, value):
     if event == 'radio_background':
         state.loading = None
         if value is not None:
-            quiet = app.busy  # a recording started meanwhile: keep its progress in the status line
+            quiet = (app.busy or app.error) and value[0] == 'radio'
             status = app.status, app.error
             handle(app, *value)
             if quiet:
@@ -421,7 +451,7 @@ def handle(app, event, value):
         app.status, app.error = ('Radio history ready' if value.clock else 'No channel readings found'), False
     elif event == 'radio_failed':
         state.error = value
-        app.status, app.error = value, True
+        app.show_error(value)
     elif event == 'radio_cleared':
         state.view, state.error, state.receiver = None, None, 0
         app.status, app.error = value, False
@@ -432,12 +462,14 @@ def handle(app, event, value):
             open_page(value, app.scratch)
             app.status, app.error = 'Radio report opened', False
         except OSError as error:
-            app.status, app.error = cli.error_message(error, app.anonymize), True
+            app.show_error(safety.failure('report', error))
     elif event == 'radio_watch':
         state.watch_added += value.added
         state.watch_note = f'Watching openhouse\'s log. {state.watch_added:,} new readings saved so far.'
-    elif event == 'radio_watch_end':
+    elif event in ('radio_watch_end', 'radio_watch_failed'):
         state.watch, state.watch_note = None, value
+        if event == 'radio_watch_failed':
+            app.show_error(value)
     else:
         return False
     return True
@@ -454,30 +486,36 @@ def _heatmap(chart):
     if implot.get_colormap_index(name) == -1:
         implot.add_colormap(name, _PALETTE)
     implot.push_colormap(name)
-    flags = implot.Flags_.canvas_only | implot.Flags_.no_menus | implot.Flags_.no_box_select
-    # Keep the last date label inside the panel even when its bin is very narrow.
-    implot.push_style_var(implot.StyleVar_.plot_padding, (font * (3.2 if dated else 1), font * .75))
-    if implot.begin_plot('##channel-loss', (-1, font * 23), flags):
-        axes = implot.AxisFlags_.no_grid_lines | implot.AxisFlags_.no_tick_marks
-        implot.setup_axes('', 'MHz', axes, axes)
-        implot.setup_axes_limits(0, width, 0, rows, implot.Cond_.always)
-        implot.setup_axis_ticks(implot.ImAxis_.y1, .5, rows - .5, rows,
-                                [str(freq) for freq in reversed(data['frequencies'])], False)
-        step = max(1, (width + 2) // 4) if dated else max(1, width // 12)
-        labels = [when[5:] if dated else (when[:2] if len(when) == 5 else when) for when in columns[::step]]
-        if len(labels) == 1:
-            # ImPlot's range overload requires two ticks. Put the spare outside the plot.
-            labels.append('')
-        implot.setup_axis_ticks(implot.ImAxis_.x1, .5, .5 + (len(labels) - 1) * step, len(labels), labels, False)
-        implot.plot_heatmap('##loss', chart.colors, 0, len(_PALETTE) - 1, '',
-                            implot.Point(0, 0), implot.Point(width, rows))
-        if implot.is_plot_hovered():
-            pos = implot.get_plot_mouse_pos()
-            if 0 <= pos.x < width and 0 <= pos.y < rows:
-                imgui.set_tooltip(chart.tooltip(rows - 1 - int(pos.y), int(pos.x)))
-        implot.end_plot()
-    implot.pop_style_var()
-    implot.pop_colormap()
+    try:
+        flags = implot.Flags_.canvas_only | implot.Flags_.no_menus | implot.Flags_.no_box_select
+        # Keep the last date label inside the panel even when its bin is very narrow.
+        implot.push_style_var(implot.StyleVar_.plot_padding, (font * (3.2 if dated else 1), font * .75))
+        try:
+            if implot.begin_plot('##channel-loss', (-1, font * 23), flags):
+                try:
+                    axes = implot.AxisFlags_.no_grid_lines | implot.AxisFlags_.no_tick_marks
+                    implot.setup_axes('', 'MHz', axes, axes)
+                    implot.setup_axes_limits(0, width, 0, rows, implot.Cond_.always)
+                    implot.setup_axis_ticks(implot.ImAxis_.y1, .5, rows - .5, rows,
+                                            [str(freq) for freq in reversed(data['frequencies'])], False)
+                    step = max(1, (width + 2) // 4) if dated else max(1, width // 12)
+                    labels = [when[5:] if dated else (when[:2] if len(when) == 5 else when) for when in columns[::step]]
+                    if len(labels) == 1:
+                        # ImPlot's range overload requires two ticks. Put the spare outside the plot.
+                        labels.append('')
+                    implot.setup_axis_ticks(implot.ImAxis_.x1, .5, .5 + (len(labels) - 1) * step, len(labels), labels, False)
+                    implot.plot_heatmap('##loss', chart.colors, 0, len(_PALETTE) - 1, '',
+                                        implot.Point(0, 0), implot.Point(width, rows))
+                    if implot.is_plot_hovered():
+                        pos = implot.get_plot_mouse_pos()
+                        if 0 <= pos.x < width and 0 <= pos.y < rows:
+                            imgui.set_tooltip(chart.tooltip(rows - 1 - int(pos.y), int(pos.x)))
+                finally:
+                    implot.end_plot()
+        finally:
+            implot.pop_style_var()
+    finally:
+        implot.pop_colormap()
 
     high = radio_page.MAX_LOSS
     for index, text in ((_shade(0), '0% loss'), (_shade(high / 2), f'{high // 2}%'),

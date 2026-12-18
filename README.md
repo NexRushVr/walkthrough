@@ -243,6 +243,10 @@ walkthrough-app
 
 Choose **Try the demo**, or open a recording or bug-report zip. The app needs OpenGL 3.3 and uses Microsoft Edge to open reports and create optional PNGs. **Overview** shows which lhtool and version the next replay will use, and, with an openhouse SteamVR driver, the driver's version and whether the tool is from that build. Without a selected tool, it shows the tool the search picks for a recording without a version, and it checks again when you open a recording and when a job ends. A bug-report zip prefers an exact build match, then the newest unmodified and then the newest modified tool at least as new as its recording, then a tool of unknown version, and stops only if every found tool is older. Choose **Browse for lhtool.exe** to select one. Walkthrough remembers a browsed `lhtool.exe` in `%LOCALAPPDATA%\Walkthrough\settings.json` and checks it again at each start. Choose **Search for lhtool automatically** to go back to the search. With `--anonymize`, the app shows versions but not paths. **Advanced** lets you choose a scratch folder or supply a reflections file. After replay, check **Overview** or select **Open index**.
 
+### If something goes wrong
+
+Check the status line in the desktop app. On a paused tab, choose **Retry** or **Details**. You can also choose **Open details folder** in **About**. Walkthrough saves details in `%LOCALAPPDATA%\Walkthrough\logs\errors.log`. If the app closed unexpectedly, also check `errors-fatal.log` in the same folder. If saving failed, the closing message says so and there may be no new entry. Read the logs for anything private, even in anonymous mode, before attaching them to an issue.
+
 ## Demo pages
 
 | [Body roles](docs/images/body-roles.png) | [Wireless loss](docs/images/wireless-loss.png) |
@@ -257,6 +261,10 @@ Choose **Try the demo**, or open a recording or bug-report zip. The app needs Op
 - Pick an `lhtool.exe` at least as new as the recording when several are found, name the version used in every check and failure, and remember the tool you choose in the app. Versions ending in `-dirty` are read as modified builds.
 - Keep console windows hidden when the desktop app runs lhtool and other tools.
 - Make temporary folders private to your account and remove them without following links or junctions.
+
+### Changes since beta 4
+
+- Keep the desktop app open when a tab or a job fails, with a short status message and local details for troubleshooting.
 
 ## Beta 3 (0.2.0b3)
 

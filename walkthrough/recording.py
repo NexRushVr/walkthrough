@@ -848,13 +848,15 @@ class Decoder:
         st['parser'].parse(host, data, last)
 
 
-def decode_file(path, sink):
+def decode_file(path, sink, *, checkpoint=None):
     """Decodes a whole recording into `sink`. Returns (capture_start_host_time, error or None)."""
     dec = Decoder(sink)
     start = None
     error = None
     try:
-        for rec in read_records(path):
+        for index, rec in enumerate(read_records(path)):
+            if checkpoint is not None and index % 4096 == 0:
+                checkpoint()
             if rec[0] == 'report':
                 _, host, ep, last, data = rec
                 if start is None and host > 0:

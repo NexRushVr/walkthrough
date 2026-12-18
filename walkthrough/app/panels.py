@@ -109,10 +109,11 @@ def overview(app):
                 imgui.pop_style_color()
     elif app.lhtool:
         imgui.text_wrapped('Replay tool selected' if app.anonymize else f'Replay tool: {app.lhtool}')
-    if app.tool_note:
-        imgui.push_style_color(imgui.Col_.text, theme.WARN)
-        imgui.text_wrapped(app.tool_note)
-        imgui.pop_style_color()
+    for note in (app.tool_note, app.tool_warning):
+        if note:
+            imgui.push_style_color(imgui.Col_.text, theme.WARN)
+            imgui.text_wrapped(note)
+            imgui.pop_style_color()
     if app.reflections:
         imgui.text_wrapped('Reflections selected' if app.anonymize else f'Reflections for next run: {app.reflections.name}')
     if app.error:
@@ -236,13 +237,15 @@ def radio(app):
         observed = loss[np.isfinite(loss)]
         if observed.size and implot.begin_plot('##wireless-timeline', (-1, imgui.get_font_size() * 15),
                                                implot.Flags_.no_legend):
-            implot.setup_axes('Session time (s)', 'Missing (%)')
-            implot.setup_axes_limits(0, max(seconds[-1], app.data.radio['time_bin_s']),
-                                     0, max(1, observed.max() * 1.2))
-            implot.set_next_line_style(theme.ACCENT, 2)
-            implot.set_next_marker_style(implot.Marker_.circle, 2)
-            implot.plot_line('Missing motion samples', seconds, loss)
-            implot.end_plot()
+            try:
+                implot.setup_axes('Session time (s)', 'Missing (%)')
+                implot.setup_axes_limits(0, max(seconds[-1], app.data.radio['time_bin_s']),
+                                         0, max(1, observed.max() * 1.2))
+                implot.set_next_line_style(theme.ACCENT, 2)
+                implot.set_next_marker_style(implot.Marker_.circle, 2)
+                implot.plot_line('Missing motion samples', seconds, loss)
+            finally:
+                implot.end_plot()
         if not row.get('motion_measured', True):
             imgui.text_wrapped(UNMEASURED)
         elif not observed.size:

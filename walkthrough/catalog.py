@@ -546,19 +546,20 @@ def linked_report(key, item):
     return None
 
 
-def copy_status(key, entry):
+def copy_status(key, entry, cancel=None):
     """Count distinct physical copies with matching recording bytes."""
     verified, stale = set(), []
     for path in sorted({Path(item['source']) for item in entry['copies']}):
+        replay.check_cancel(cancel)
         try:
             if local_entry(path, stat.S_ISREG):
                 file_id = inventory.identity(path)
                 if file_id in verified:
                     continue
                 if path.suffix.lower() == '.zip':
-                    digest = inventory.member_hash(path)
+                    digest = inventory.member_hash(path, cancel)
                 elif replay._capture_stem(path.name):
-                    digest = extract.sha256(path)
+                    digest = extract.sha256(path, cancel)
                 else:
                     digest = None
                 if digest == key:
@@ -570,11 +571,12 @@ def copy_status(key, entry):
     return len(verified), stale
 
 
-def status(key, entry):
-    count, stale = copy_status(key, entry)
+def status(key, entry, cancel=None):
+    count, stale = copy_status(key, entry, cancel)
     reports = {}
     for item in entry['copies']:
         if 'report' in item:
+            replay.check_cancel(cancel)
             reports[item['report']] = linked_report(key, item) is not None
     return dict(copies=count, stale_sources=stale,
                 unverifiable_reports=[path for path, valid in reports.items() if not valid])

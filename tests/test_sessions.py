@@ -1101,8 +1101,8 @@ def test_desktop_skips_unverifiable_link(run_cli, tmp_path, devices):
 @pytest.mark.parametrize('failure', ['choose', 'write', 'malformed'])
 def test_desktop_comparison_error_balances_disabled_scopes(run_cli, tmp_path, monkeypatch, failure):
     pytest.importorskip('imgui_bundle')
-    from imgui_bundle import imgui
-    from walkthrough.app.main import App, _run_window
+    from test_app_safety import frames, press, wait
+    from walkthrough.app.main import App
     from walkthrough.app.sessions import Sessions
 
     run, source, scratch = run_cli
@@ -1113,12 +1113,12 @@ def test_desktop_comparison_error_balances_disabled_scopes(run_cli, tmp_path, mo
         assert run(folder) == 0
         catalog.add(app.sessions.folder, source, report_dir=folder)
     app.sessions.refresh()
-    button = imgui.button
+    app.tab = 'Sessions'
 
     def denied(*args):
         raise PermissionError('comparison output denied')
 
-    message = 'comparison output denied'
+    message = 'Could not read the catalog or compare the reports.'
     if failure == 'choose':
         monkeypatch.setattr(app, '_report_output', denied)
     elif failure == 'write':
@@ -1129,10 +1129,17 @@ def test_desktop_comparison_error_balances_disabled_scopes(run_cli, tmp_path, mo
         radio['devices'] = None
         path.write_text(json.dumps(radio))
         message = 'Malformed linked report'
-    monkeypatch.setattr(imgui, 'button',
-                        lambda label, *args: label == 'Confirm pair and compare' or button(label, *args))
-    _run_window(app, smoke=True)
+    with frames(app) as render:
+        press(render, 'Confirm pair and compare')
+        wait(app)
+        render()
+        assert not app.draw_failures
     assert app.error and message in app.status and app.sessions.output is None
+    assert 'comparison output denied' not in app.status
+    if failure != 'malformed':
+        from walkthrough.app.safety import folder
+
+        assert 'comparison output denied' in (folder() / 'errors.log').read_text(encoding='utf-8')
 
 
 def test_shared_channel_bases_keep_distinct_anonymous_labels():
@@ -1211,3 +1218,80 @@ def test_anonymized_summary_never_reuses_tracker_numbers(run_cli, tmp_path):
     alone, = json.loads(catalog.summary(entries, 2))
     assert alone['session'] == 2
     assert {r['device_ref'] for r in alone['worst_intervals']} == {'session 2 device A', 'session 2 device B'}
+
+
+def test_sessions_stale_third_link_and_responsive_jobs(run_cli, tmp_path, monkeypatch):
+    pytest.importorskip('imgui_bundle')
+    from threading import Event, current_thread, main_thread
+    from imgui_bundle import imgui
+    from test_app_safety import frames, press, wait
+    from walkthrough.app import sessions
+    from walkthrough.app.main import App
+
+    run, source, scratch = run_cli
+    app = App(tmp_path / 'reports', scratch)
+    app.tab = 'Sessions'
+    library = app.reports / 'catalog'
+    for name in ('first', 'second', 'third'):
+        folder = tmp_path / name
+        assert run(folder) == 0
+        catalog.add(library, source, report_dir=folder)
+
+    with frames(app) as render:
+        def during(owner, method, label, cancel=False):
+            started, release = Event(), Event()
+            original = getattr(owner, method)
+
+            def blocked(*args, **kwargs):
+                assert current_thread() is not main_thread()
+                started.set()
+                assert release.wait(5)
+                return original(*args, **kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(owner, method, blocked)
+                try:
+                    press(render, label)
+                    assert started.wait(3)
+                    for _ in range(3):
+                        render()
+                        assert app.busy and app.fraction > 0 and not app.draw_failures
+                    if cancel:
+                        press(render, 'Cancel')
+                finally:
+                    release.set()
+                wait(app)
+                assert not app.draw_failures
+
+        refresh = 'Load or refresh catalog'
+        compare_pair = 'Confirm pair and compare'
+        during(catalog, 'status', refresh)
+        panel = app.sessions
+        assert len(panel.links) == 3 and panel.links[2] not in panel.devices
+        during(catalog.extract, 'sha256', refresh, cancel=True)
+        assert app.sessions is panel and app.status == 'Cancelled'
+        during(catalog, 'linked_report', compare_pair, cancel=True)
+        assert panel.output is None and app.status == 'Cancelled'
+        during(compare, 'write', compare_pair)
+        assert panel.output.is_dir() and not app.error
+
+        combo = imgui.combo
+        linked = catalog.linked_report
+        with monkeypatch.context() as patch:
+            patch.setattr(catalog, 'linked_report', lambda key, item:
+                          None if item.get('report') == panel.links[2] else linked(key, item))
+            patch.setattr(imgui, 'combo', lambda label, *args:
+                          (True, 2) if label == 'Report A' else combo(label, *args))
+            render()
+            wait(app)
+        assert app.error and 'unavailable' in panel.notice and panel.reports == [0, 1]
+        for _ in range(4):
+            render()
+        assert not app.draw_failures and not app.busy
+        choose = []
+        monkeypatch.setattr(sessions, '_pick_catalog', choose.append)
+        press(render, 'Choose catalog folder')
+        assert choose == [app]
+        press(render, refresh)
+        wait(app)
+        assert not app.error and not app.sessions.notice

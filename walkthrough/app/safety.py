@@ -1,0 +1,276 @@
+"""Desktop exception boundaries. Only fixed messages cross into the UI."""
+
+from contextlib import contextmanager, suppress
+from datetime import datetime
+from functools import wraps
+import errno
+import os
+from pathlib import Path
+import stat
+import sys
+import threading
+import traceback
+
+
+VERSION = '0.2.0b4'
+FATAL = ('Walkthrough hit a problem and has to close. Details were saved to the Walkthrough folder '
+         'in your local app data.')
+UNSAVED = 'Walkthrough hit a problem and has to close. Details could NOT be saved.'
+MESSAGES = {
+    'window layout': 'The window layout hit a problem.',
+    'tab': 'This tab hit a problem. Details were saved.',
+    'sidebar': 'The sidebar hit a problem.',
+    'status': 'The status line hit a problem.',
+    'about': 'About could not be displayed.',
+    'picker': 'Could not complete the file selection.',
+    'drop': 'Could not open the dropped files.',
+    'folder': 'Could not open the folder. Check access and try again.',
+    'report': 'Could not open the report.',
+    'replay': 'Could not analyze the recording. Check the recording and room map.',
+    'demo': 'Could not build the demo.',
+    'share': 'Could not save the share bundle. Check the destination folder.',
+    'clip': 'Could not save the clip.',
+    'sessions': 'Could not read the catalog or compare the reports.',
+    'radio': 'Could not update radio history.',
+    'watch': 'Radio watch stopped unexpectedly.',
+    'overlay': 'The live overlay hit a problem. Try starting it again.',
+    'tool': 'Could not update the replay tool selection.',
+    'background': 'A background task stopped unexpectedly.',
+}
+# Preserve known input guidance without trusting arbitrary exception arguments.
+_INPUT_HINTS = (
+    'Select an .lhraw, .lhraw.gz or bug-report .zip.',
+    'Drop one bug-report zip, or one recording together with its roommap.json.',
+    'Select a closed recording.',
+    'Choose a scratch folder outside the live openhouse and SteamVR data folders.',
+    'Incompatible Walkthrough report. Run the report again.',
+    'Malformed linked report. Check both reports and try again.',
+)
+_LIMIT = 1024 * 1024 // 3
+_lock = threading.Lock()
+
+
+def _plain(path, directory):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if (getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1)):
+        raise OSError('Invalid details location')
+    return True
+
+
+def _private_directory(path):
+    """Create the log directory with inheritable private permissions even during failed imports."""
+    if os.name != 'nt':
+        path.mkdir(mode=0o700)
+        return
+
+    import ctypes
+    from ctypes import wintypes
+
+    class SecurityAttributes(ctypes.Structure):
+        _fields_ = [('length', wintypes.DWORD), ('descriptor', wintypes.LPVOID), ('inherit', wintypes.BOOL)]
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateDirectoryW.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(SecurityAttributes))
+    kernel.LocalFree.argtypes = (wintypes.LPVOID,)
+    kernel.LocalFree.restype = wintypes.LPVOID
+    convert = ctypes.WinDLL('advapi32', use_last_error=True).ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.LPVOID), wintypes.LPVOID)
+    # Same protected DACL as safe_tree, inherited by the log files.
+    private = 'D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)'
+    descriptor = wintypes.LPVOID()
+    if not convert(private, 1, ctypes.byref(descriptor), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        attributes = SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor, False)
+        if not kernel.CreateDirectoryW(str(path), ctypes.byref(attributes)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel.LocalFree(descriptor)
+
+
+def _log_directory():
+    local = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local')
+    root = local / 'Walkthrough'
+    path = root / 'logs'
+    for part in (*reversed(root.parents), root):
+        if not _plain(part, True):
+            part.mkdir(exist_ok=True)
+    if not _plain(path, True):
+        try:
+            _private_directory(path)
+        except FileExistsError:  # Another writer won first use.
+            if not _plain(path, True):
+                raise
+    return path
+
+
+def folder():
+    return _log_directory()
+
+
+def record(where, error, tb=None, *, fatal=False):
+    """Best effort even during startup, with no stderr, or on a full disk."""
+    try:
+        stamp = datetime.now().astimezone().isoformat(timespec='seconds')
+        header = f'{stamp} Walkthrough {VERSION} | {where} | {type(error).__name__}\n'.encode()
+        tb = tb or error.__traceback__
+        trace = ''.join(traceback.format_exception(type(error), error, tb))
+        if tb is None:  # e.g. a failure reported by the overlay through its status pipe
+            trace = 'Reported from:\n' + ''.join(traceback.format_stack()[:-1]) + trace
+        body = trace.encode('utf-8', 'backslashreplace')
+        room = _LIMIT - len(header) - 1
+        if len(body) > room:
+            body = body[:room - 256] + b'\n...\n' + body[-240:]
+            body = body.decode('utf-8', 'ignore').encode()
+        entry = header + body + b'\n'
+        if not _lock.acquire(timeout=.25 if fatal else 1.):
+            if not fatal:
+                return False
+            # Skip the busy writer's folder lookup and rotation. Keep just
+            # the most recent emergency entry, including the exception tail.
+            fallback = _log_directory() / 'errors-fatal.log'
+            _plain(fallback, False)
+            with fallback.open('wb') as stream:
+                tail = body[-16384:].decode('utf-8', 'ignore').encode()  # never start inside a character
+                stream.write(header + tail + b'\n')
+            return True
+        try:
+            logs = folder()
+            current, last, older = (logs / name for name in ('errors.log', 'errors.log.1', 'errors.log.2'))
+            if _plain(current, False) and current.stat().st_size + len(entry) > _LIMIT:
+                if _plain(last, False):
+                    _plain(older, False)
+                    last.replace(older)
+                current.replace(last)
+            with current.open('ab') as stream:
+                stream.write(entry)
+        finally:
+            _lock.release()
+        return True
+    except Exception:
+        return False
+
+
+def failure(where, error):
+    from walkthrough import replay
+
+    if isinstance(error, replay.RunCancelled):
+        return 'Cancelled'
+    record(where, error)
+    if isinstance(error, replay.RoomChanged):
+        return 'Room changed. Stop and check your room setup before replaying.'
+    if isinstance(error, replay.InsufficientSpace) or any(
+            isinstance(cause, OSError) and cause.errno == errno.ENOSPC for cause in (error, error.__cause__)):
+        return 'Not enough space. Free disk space or choose another scratch folder.'
+    if isinstance(error, replay.LHToolError):
+        return 'lhtool may be incompatible. Choose a matching or newer build.'
+    if isinstance(error, replay.MissingLHTool):
+        return 'lhtool.exe was not found. Browse for the replay tool on Overview.'
+    if isinstance(error, (ValueError, replay.SteamVRRunning)) and len(error.args) == 1 and type(error.args[0]) is str:
+        hint = error.args[0]
+        for text in (*_INPUT_HINTS, replay.ZIP_READ_ERROR, replay.STEAMVR_MESSAGE):
+            if text == hint:
+                return text
+        if hint == replay.MISSING_LHTOOL:
+            return 'lhtool.exe was not found. Browse for the replay tool on Overview.'
+        if hint.startswith('The bug-report zip is missing recording/'):
+            return 'The zip has no recording. Export a bug report with a recording included.'
+    if where == 'replay' and isinstance(error, FileNotFoundError):
+        return 'File not found. Check the recording and room map.'
+    if where == 'replay' and isinstance(error, (OSError, ValueError, EOFError)):
+        return 'Unreadable or invalid input. Check the recording and room map.'
+    return MESSAGES.get(where, 'Could not complete that action.')
+
+
+def guard(owner, where, fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except (Exception, SystemExit) as error:
+        owner.show_error(failure(where, error))
+
+
+def action(where):
+    """For both controller methods and button handlers taking the app first."""
+    def decorate(fn):
+        @wraps(fn)
+        def run(owner, *args, **kwargs):
+            return guard(owner, where, fn, owner, *args, **kwargs)
+        return run
+    return decorate
+
+
+def _message_box(message=FATAL):
+    import ctypes
+
+    ctypes.windll.user32.MessageBoxW(None, message, 'Walkthrough', 0x10)
+
+
+class Hooks:
+    def __init__(self):
+        self.app = None
+        self.shown = False
+
+    def fatal(self, kind, error, tb):
+        if self.shown:
+            return
+        self.shown = True
+        saved = record('startup or window loop', error, tb, fatal=True)
+        with suppress(Exception):
+            if saved:
+                _message_box()
+            else:
+                _message_box(UNSAVED)
+        if self.app is not None:
+            with suppress(Exception):
+                self.app.shutdown(fatal=True)
+
+    def background(self, args):
+        record('background thread', args.exc_value, args.exc_traceback)
+        if self.app is not None:
+            self.app.events.put(('background', MESSAGES['background']))
+
+    @contextmanager
+    def installed(self):
+        previous = sys.excepthook, threading.excepthook
+        sys.excepthook, threading.excepthook = self.fatal, self.background
+        try:
+            yield
+        finally:
+            sys.excepthook, threading.excepthook = previous
+
+
+def recover(depth):
+    """Unwind only the failed region. Each region starts at the top of its own window."""
+    from imgui_bundle import imgui
+
+    context = imgui.get_current_context()
+    while len(context.current_window_stack) >= depth:
+        # Recover even BeginDisabled(False) explicitly. Leaving it to the
+        # native recovery callback can hang this binding at interpreter exit.
+        stack = context.current_window_stack
+        saved = stack[len(stack) - 1].stack_sizes_on_begin
+        while context.disabled_stack_size > saved.size_of_disabled_stack:
+            imgui.end_disabled()
+        # Recover tables, groups, IDs, fonts and styles, then the two
+        # window-local stacks the bundled recovery helper leaves untouched.
+        imgui.internal.error_check_end_window_recover(lambda message: None)
+        window = context.current_window
+        while len(window.dc.text_wrap_pos_stack):
+            imgui.pop_text_wrap_pos()
+        while len(window.dc.item_width_stack):
+            imgui.pop_item_width()
+        if len(context.current_window_stack) == depth:
+            return
+        if window.flags & imgui.WindowFlags_.popup:
+            level = len(context.begin_popup_stack) - 1
+            if len(context.open_popup_stack) > level:
+                imgui.internal.close_popup_to_level(level, False)
+            imgui.end_popup()
+        elif window.flags & imgui.WindowFlags_.child_window:
+            imgui.end_child()
+        else:
+            imgui.end()

@@ -10,20 +10,31 @@ import webbrowser
 from walkthrough.live.scene import panel
 from walkthrough.live.settings import address, LAYOUTS, PORT_ERROR, ROTATIONS, Settings
 
+from . import safety
+
 
 class Overlay:
-    def __init__(self):
-        self.options = Settings.load()
-        self.child = None
-        self.status = {"state": "Stopped"}
+    def __init__(self, notify=None):
+        self.notify = notify
         self.notice = ""
+        self.options = safety.guard(self, "overlay", Settings.load) or Settings()
+        self.child = self.reader = self.diagnostics = self.stopper = None
+        self.bad_rows = 0
+        self.status = {"state": "Stopped"}
         self.copied_until = 0
         try:
             self.url = address()
-        except ValueError:
+        except ValueError as error:
+            self.show_error(safety.failure("overlay", error))
             self.url = ""
             self.notice = PORT_ERROR
 
+    def show_error(self, message):
+        self.notice = message
+        if self.notify:
+            self.notify(message)
+
+    @safety.action("overlay")
     def start(self, demo=False):
         if self.child or not self.url:
             return
@@ -32,15 +43,36 @@ class Overlay:
             command.append("--demo")
         try:
             self.child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                          stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        except OSError:
+                                          stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except OSError as error:
+            self.show_error(safety.failure("overlay", error))
             self.notice = "Could not start the overlay. Check your Walkthrough installation."
             return
         self.notice = ""
         self.status = {"state": "Starting"}
-        self.events = SimpleQueue()
-        self.reader = Thread(target=self.read, args=(self.child, self.events), daemon=True)
-        self.reader.start()
+        self.bad_rows = 0
+        self.reader = self.diagnostics = None
+        try:
+            self.events = SimpleQueue()
+            reader = Thread(target=self.read, args=(self.child, self.events), daemon=True)
+            reader.start()
+            self.reader = reader
+            diagnostics = Thread(target=self._stderr, args=(self.child,), daemon=True)
+            diagnostics.start()
+            self.diagnostics = diagnostics
+        except (Exception, SystemExit):
+            self.stop()
+            raise
+
+    @staticmethod
+    def _stderr(child):
+        # Also retain interpreter errors that happen before the child's CLI loads.
+        tail = b""
+        with child.stderr:
+            for chunk in child.stderr:
+                tail = (tail + chunk)[-65536:]
+        if tail:
+            safety.record("overlay child stderr", RuntimeError(tail.decode("utf-8", "replace")))
 
     @staticmethod
     def read(child, events):
@@ -49,63 +81,141 @@ class Overlay:
                 for line in child.stdout:
                     try:
                         row = json.loads(line)
-                        if isinstance(row, dict) and "state" in row:
-                            events.put(row)
-                    except ValueError:
-                        continue
-        except OSError:
-            pass
+                        if not isinstance(row, dict) or "state" not in row:
+                            raise ValueError("Invalid overlay status")
+                        events.put(row)
+                    except ValueError as error:
+                        events.put(error)
+        except (Exception, SystemExit) as error:
+            safety.record("overlay reader", error)
         finally:
             events.put(None)
 
+    @staticmethod
+    def _validate(row):
+        if isinstance(row, ValueError):
+            raise row
+        state = row["state"]
+        if state not in ("Starting", "Stopped", "Demo", "LIVE", "Paused", "Waiting for openhouse"):
+            raise ValueError("Unknown overlay state")
+        if state == "LIVE" and not (
+                type(row.get("trackers")) is int and type(row.get("stations")) is int
+                and isinstance(row.get("missing"), list) and all(isinstance(x, str) for x in row["missing"])
+                and isinstance(row.get("calibrated"), bool) and isinstance(row.get("guidance", ""), str)):
+            raise ValueError("Incomplete live status")
+
+    @safety.action("overlay")
     def poll(self):
+        if self.stopper is not None:
+            if not self.stopper.is_alive():
+                self.stopper = None
+                self._finish_stop()
+            return
         while self.child:
             try:
                 row = self.events.get_nowait()
             except Empty:
                 return
             if row is None:
-                if self.status["state"] != "Stopped":
-                    self.notice = "The overlay stopped unexpectedly. Try starting it again."
-                self.stop()
+                self.show_error("The overlay stopped unexpectedly. Try starting it again.")
+                safety.record("overlay", RuntimeError("Unexpected end of status stream"))
+                self.request_stop()
+                return
+            try:
+                self._validate(row)
+            except ValueError as error:
+                self.bad_rows += 1
+                if self.bad_rows == 1:
+                    self.show_error(safety.failure("overlay", error))
+                continue
+            if self.bad_rows and self.notice == safety.MESSAGES["overlay"]:
+                self.notice = ""
+            self.bad_rows = 0
+            if "error" in row:
+                self.show_error(safety.failure("overlay", RuntimeError(row["error"])))
+                # The child's port conflict notice is useful beside the OBS address.
+                port = self.url.rsplit(":", 1)[-1].strip("/")
+                busy = f"Port {port} is busy. Another overlay may already be running."
+                if row["error"] == busy:
+                    self.notice = busy
+            if row["state"] == "Stopped":
+                self.request_stop()
                 return
             self.status = row
-            if "error" in row:
-                self.notice = row["error"]
 
-    def stop(self):
-        if self.child:
-            # Closing the writer is also the child's parent-death signal.
-            try:
-                self.child.stdin.close()
-            except OSError:
-                # close() can retry a buffered write after a failed flush.
-                pass
-            try:
-                self.child.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                self.child.terminate()
-                self.child.wait()
-            self.reader.join()
-            self.child = None
-        self.status = {"state": "Stopped"}
-
-    def send(self, message):
+    def _close_child(self):
+        # Only this worker touches the pipes during Stop. The frame thread
+        # keeps ownership of the child and publishes the outcome in poll.
+        child = self.child
+        self.stop_error = None
+        self.stopped = False
         try:
-            self.child.stdin.write(message + b"\n")
-            self.child.stdin.flush()
-            return True
-        except (OSError, ValueError):
-            return False
+            try:
+                child.stdin.close()
+                child.wait(timeout=3)
+            except Exception as error:
+                if not isinstance(error, subprocess.TimeoutExpired):
+                    self.stop_error = safety.failure("overlay", error)
+                child.terminate()
+                child.wait(timeout=3)
+            self.stopped = True
+            for thread in (self.reader, self.diagnostics):
+                if thread is not None:
+                    thread.join(timeout=1)
+        except (Exception, SystemExit) as error:
+            self.stop_error = safety.failure("overlay", error)
 
+    def _finish_stop(self):
+        if self.stopped:
+            self.child = None
+            self.status = {"state": "Stopped"}
+        else:
+            self.status = {"state": "Stop failed"}
+        if self.stop_error:
+            self.show_error(self.stop_error)
+
+    @safety.action("overlay")
+    def request_stop(self):
+        if self.child and self.stopper is None:
+            worker = Thread(target=self._close_child, name="walkthrough-overlay-stop", daemon=True)
+            worker.start()
+            self.stopper = worker
+            self.status = {"state": "Stopping..."}
+
+    @safety.action("overlay")
+    def stop(self):
+        """Bounded shutdown or launch rollback. Frame handlers use request_stop."""
+        if not self.child:
+            return
+        if self.stopper is None:
+            self._close_child()
+        else:
+            self.stopper.join(timeout=4)
+            if self.stopper.is_alive():
+                self.child.terminate()
+                return
+            self.stopper = None
+        self._finish_stop()
+
+    @safety.action("overlay")
+    def send(self, message):
+        if self.stopper is not None:
+            return False
+        self.child.stdin.write(message + b"\n")
+        self.child.stdin.flush()
+        return True
+
+    @safety.action("overlay")
     def recalibrate(self):
         if self.child and not self.send(b"c"):
             self.notice = "Could not request calibration. Check that the overlay is running."
 
+    @safety.action("overlay")
     def forget_floor(self):
         if self.child and self.status["state"] != "Demo":
             self.notice = "" if self.send(b"forget") else "Could not request a fresh floor fit."
 
+    @safety.action("overlay")
     def configure(self, options):
         if options == self.options:
             return
@@ -115,16 +225,25 @@ class Overlay:
         self.options = options
         try:
             options.save()
-        except OSError:
+        except OSError as error:
+            self.show_error(safety.failure("overlay", error))
             self.notice = "Could not save the overlay settings. Check your local app data folder."
 
+    @safety.action("overlay")
+    def copy_address(self):
+        from imgui_bundle import imgui
+
+        imgui.set_clipboard_text(self.url)
+        self.copied_until = monotonic()+2
+
+    @safety.action("overlay")
     def preview(self):
         try:
-            if webbrowser.open(self.url):
-                return
-        except (OSError, webbrowser.Error):
-            pass
-        self.notice = "Could not open the preview. Copy the OBS address into your browser."
+            if not webbrowser.open(self.url):
+                raise webbrowser.Error("No browser available")
+        except (OSError, webbrowser.Error) as error:
+            self.show_error(safety.failure("overlay", error))
+            self.notice = "Could not open the preview. Copy the OBS address into your browser."
 
 
 def _placement(options):
@@ -273,9 +392,11 @@ def draw(app):
         if not compact:
             imgui.same_line()
             imgui.text_wrapped(details)
+    if overlay.stopper is not None:
+        return
     if overlay.child:
         if imgui.button("Stop"):
-            overlay.stop()
+            overlay.request_stop()
             return
         imgui.begin_disabled(not ready)
         if _action("Recalibrate floor", "Recalibrate", join=True):
@@ -323,8 +444,7 @@ def draw(app):
     imgui.text_unformatted(details)
     imgui.begin_disabled(not overlay.url)
     if _action("Copy OBS address", "Copy address"):
-        imgui.set_clipboard_text(overlay.url)
-        overlay.copied_until = monotonic()+2
+        overlay.copy_address()
     imgui.end_disabled()
     imgui.begin_disabled(not ready)
     if _action("Open preview in browser", "Preview", join=True):

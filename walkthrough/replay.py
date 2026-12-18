@@ -81,6 +81,10 @@ class InputError(ValueError):
     """Recovery advice containing only fixed text safe for anonymous reports."""
 
 
+class MissingLHTool(InputError):
+    """No usable replay tool was found, with or without a detected driver."""
+
+
 class MissingRoom(InputError):
     """A loose recording can still be inventoried, but cannot be replayed."""
 
@@ -1037,8 +1041,8 @@ def preflight(source, scratch, tool, stage, cancel=None, room_override=None, *, 
         tool = find_lhtool(tool, anonymize=anonymize, recorded=recorded, driver=driver)
     except FileNotFoundError as error:
         if driver is not None and tool is None:
-            raise InputError(driver_note(None, driver, anonymize=anonymize)) from error
-        raise InputError(MISSING_LHTOOL) from error
+            raise MissingLHTool(driver_note(None, driver, anonymize=anonymize)) from error
+        raise MissingLHTool(MISSING_LHTOOL) from error
     stage(f'Replay tool {origin}' if anonymize else f'Replay tool {origin}: {tool}', .03)
     stage(_compare_versions(tool, recorded, anonymize=anonymize, origin=origin), .04)
     if driver is not None:
