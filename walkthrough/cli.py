@@ -14,13 +14,13 @@ from tempfile import TemporaryDirectory, gettempdir, mkdtemp
 import numpy as np
 
 from . import anonymize as privacy
-from . import (ab, body_roles, driver_log, extract, light_planes, loss_map,
+from . import (ab, body_roles, catalog, compare, driver_log, extract, inventory, light_planes, loss_map,
                occlusion_map, replay, room3d, timeline, timeline_page, trim, video)
 from .findings import PAGES, write_index as _write_index
-from .report import REPORTS, load, lower_priority, write_report
+from .report import DATA_STEMS, load, lower_priority, write_json, write_page, write_report
 
 
-OUTPUT_FILES = (*(f'{stem}.json' for stem in REPORTS), 'timeline.json',
+OUTPUT_FILES = (*(f'{stem}.json' for stem in DATA_STEMS),
                 *(name for name, _ in PAGES), 'index.html')
 
 
@@ -128,11 +128,23 @@ def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, stdo
     # names, deterministic, and nothing beyond the paths a shared 3D room already shows.
     _, arrays = load(cache, 'pos')
     session = hashlib.sha256(np.ascontiguousarray(arrays['pos']).tobytes()).hexdigest()[:16]
-    for stem in (*REPORTS, 'timeline'):
+    for stem in DATA_STEMS:
         path = staged / f'{stem}.json'
         data = json.loads(path.read_bytes())
         data['session_id'] = session
-        path.write_text(json.dumps(data, allow_nan=False, separators=(',', ':')) + '\n', encoding='utf-8')
+        if stem == 'body_roles' and inputs and data.get('inputs'):
+            # The replay tool can rewrite its working copy of the room.
+            data['inputs']['source_room'] = {'sha256': extract.sha256(inputs.room)}
+            data['inputs']['current_room'] = bool(inputs.room_note)
+            data['inputs']['build'] = catalog.build_label(inputs.info)
+        if stem == 'occlusion_map':
+            _, geometry = load(cache, 'base_rot')
+            for name, rotation in zip(info['stations'], geometry['base_rot']):
+                data['bases'][name]['rotation'] = rotation.tolist()
+        write_json(path, data)
+    for name, _ in PAGES:
+        page = staged / name
+        write_page(page, page.read_bytes(), session)
     stage('Summarizing symptoms', .94)
     _write_index(staged / 'index.html', info['recording'], note=inputs.room_note if inputs else None)
     return privacy.build_mapping(info, json.loads(loss_path.read_bytes()))
@@ -165,6 +177,7 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
             print('Scratch retained. Keep these files private.' if anonymize else f'Scratch kept at {scratch}')
         else:
             scratch = Path(cleanup.enter_context(TemporaryDirectory(prefix='walkthrough-', dir=parent)))
+        inventory.start_scratch(scratch)
         inputs, tool, duration = replay.preflight(inputs, scratch, lhtool, stage, cancel, room, anonymize=anonymize)
         result = replay.run(inputs, scratch, lhtool=tool, cancel=cancel, duration=duration, progress=stage)
         stage('Extracting tracking data', 0.55)
@@ -181,6 +194,8 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
             _write_index(staged / 'index.html', shared_recording, note=inputs.room_note)
         stage('Writing reports', 0.98)
         _publish(staged, out)
+        if keep_scratch and not inventory.finish_scratch(scratch, inputs, result):
+            print('Could not verify retained scratch. Keep all files.', file=sys.stderr)
     if on_progress is not None:
         on_progress('Reports ready', 1.0)
     return RunResult(out, out / 'index.html', scratch if keep_scratch else None,
@@ -188,12 +203,24 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
                      source=None if anonymize else source)
 
 
+def _safe_console():
+    """Never fail on a name the console code page cannot show (e.g. cp1252 when output is redirected)."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors='backslashreplace')
+        except (AttributeError, ValueError):
+            pass
+
+
 def main(argv=None):
+    _safe_console()
     parser = argument_parser(argv, prog='walkthrough', description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     trim.add_command(commands)
     video.add_command(commands)
     ab.add_command(commands)
+    catalog.add_command(commands)
+    compare.add_command(commands)
     demo = commands.add_parser('demo', help='build reports for a synthetic session without a recording or replay')
     demo.add_argument('--out', required=True, type=Path, metavar='DIR', help='report directory')
     run = commands.add_parser('run', help='build offline room and tracking reports')
@@ -210,7 +237,7 @@ def main(argv=None):
     run.add_argument('--keep-scratch', action='store_true', help='keep replay files and the cache in the temp folder')
     run.add_argument('--reflections', type=Path, metavar='JSON', help='optional reflections layer for the 3D viewer')
     args = parser.parse_args(argv)
-    anonymous = args.command == 'run' and args.anonymize
+    anonymous = args.command in ('catalog', 'compare', 'run') and getattr(args, 'anonymize', False)
 
     def progress(stage, fraction):
         print(stage, file=sys.stderr, flush=True)
@@ -224,6 +251,8 @@ def main(argv=None):
             options.pop('command')
             trim.trim(**options, progress=progress)
             return 0
+        if args.command in ('catalog', 'compare'):
+            return args.action(args) or 0
         if args.command == 'video':
             return video.run(args) or 0
         if args.command == 'demo':

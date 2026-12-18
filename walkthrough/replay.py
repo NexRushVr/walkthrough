@@ -62,6 +62,10 @@ class InputError(ValueError):
     """Recovery advice containing only fixed text safe for anonymous reports."""
 
 
+class MissingRoom(InputError):
+    """A loose recording can still be inventoried, but cannot be replayed."""
+
+
 def check_cancel(cancel):
     if cancel is not None and cancel():
         raise RunCancelled('Cancelled')
@@ -301,9 +305,9 @@ def intake(path, *, scratch: Path | None = None, cancel=None, room_override=None
         saved = _real_room() / 'roommap.json'
         local_path(saved)  # check the original entries for links below
         if not (_physical_entry(saved.parent, stat.S_ISDIR) and _physical_entry(saved, stat.S_ISREG)):
-            raise InputError('Missing roommap.json beside the recording and no usable saved room map. '
-                             'Put the matching roommap.json beside the recording '
-                             'or select a bug-report zip that includes config/roommap.json.')
+            raise MissingRoom('Missing roommap.json beside the recording and no usable saved room map. '
+                              'Put the matching roommap.json beside the recording '
+                              'or select a bug-report zip that includes config/roommap.json.')
         room = saved.resolve()
         room_note = SAVED_ROOM_NOTE
     return Inputs(path, room, _first_file(logs), room_note=room_note)

@@ -30,15 +30,21 @@ walkthrough trim report.zip --active-only --out active-clips
   the report. Selection recomputes the list. Changing buffers can merge clips and
   change their numbers. By default the window includes 15 seconds before and
   10 seconds after the evidence, limited to the capture. The Timeline commands
-  include both settings. Even with zero post-roll, a marker gets one replay
-  sample (10 ms) after its end where available.
+  include both settings. Even with zero post-roll, the window keeps 10 ms after
+  a marker so the marker itself is inside the cut. Replay samples are not evenly
+  spaced, so a very short window can hold no comparable sample. Trim then stops
+  with a parity failure and writes nothing; add a few seconds of buffer.
 - **Manual times** are decimal seconds. The start is included and the end excluded.
   In the example the visible range starts at 30.5 seconds and ends at 75. Manual windows
   default to zero extra time. Keep the end, including any extra tail, within the capture.
 - **Active only** creates one numbered zip per continuous non-quiet stretch.
   By default these are the visible ranges. Optional buffers add context to each independently.
   Even if the added context overlaps, the recordings are never joined. A quiet session
-  can yield no files. Check problem markers separately since tracking can fail at rest.
+  can yield no files. Seconds with timed problem evidence (a loss, rejection, jump,
+  sample gap or split activity) are never quiet, so a loss while you stand still
+  stays in the active clips. If the driver log cannot be lined up with the recording,
+  its problems have no time. The Timeline then says how many could not be placed,
+  and a quiet stretch may still contain one.
 - Use a new output name. The source is read only and its SHA-256 is checked again
   before writing the results. Use `--scratch-dir` for a local drive with space for
   replay copies and traces. Select a matching tool with `--lhtool` if needed.
@@ -113,7 +119,7 @@ thresholds and other devices use tracker thresholds.
 Below light is still. A bin without any measurement is unknown. Quiet requires
 all participating devices to be still, allowing light head movement. A device with
 no measurements anywhere is ignored. A missing second on a participating device
-prevents a quiet classification. Shares weight a partial final second by duration.
+prevents a quiet classification. So does any problem evidence in that second. Shares weight a partial final second by duration.
 Fastest windows rank by the largest ratio to a device's fast threshold.
 
 Problem clips are sorted by their strongest evidence in this order.

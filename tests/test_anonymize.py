@@ -5,7 +5,7 @@ import re
 import numpy as np
 import pytest
 
-from walkthrough import anonymize, cli, loss_map
+from walkthrough import anonymize, cli, inventory, loss_map
 from fixtures.make_synthetic import DEVICES, STATION
 from test_cli import run_cli
 
@@ -115,10 +115,14 @@ def test_ordinary_words_as_names_leave_pages_intact(run_cli, tmp_path, monkeypat
         assert run(baseline, '--anonymize') == 0
     rename(monkeypatch, **{kind: name})
     assert run(out, '--anonymize') == 0
+    assert inventory.regenerable(baseline) and inventory.regenerable(out)
     for path in baseline.iterdir():
-        # Receivers are lettered in name order, so a new name can change the letter but nothing else.
-        pages = [re.sub(r'Receiver [A-Z]\b', 'Receiver', (folder / path.name).read_text(encoding='utf-8'))
-                 for folder in (baseline, out)]
+        # A different receiver letter also changes the digest. Check both before normalizing.
+        pages = []
+        for folder in (baseline, out):
+            text = (folder / path.name).read_text(encoding='utf-8')
+            text = re.sub(r'("walkthrough_sha256":"|name="walkthrough-sha256" content=")[0-9a-f]{64}', r'\1', text)
+            pages.append(re.sub(r'Receiver [A-Z]\b', 'Receiver', text))
         assert pages[0] == pages[1], path.name
 
 

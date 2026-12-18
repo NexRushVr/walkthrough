@@ -14,12 +14,22 @@ def clock(seconds):
     return f'{minutes}:{remainder:02}'
 
 
+def unplaced_note(data):
+    count = data.get('unplaced_problems', 0)
+    if not count:
+        return ''
+    return (f' <strong>{count} problem event{"s" if count != 1 else ""} could not be placed on the recording '
+            'clock, so a quiet stretch may still contain one. Check Overview before skipping.</strong>')
+
+
 def summary(data):
     clips = data['clips']
     total = sum(c['end_s'] - c['start_s'] for c in clips)
     unit = 'clip' if len(clips) == 1 else 'clips'
+    count = data.get('unplaced_problems', 0)
+    unplaced = f' {count} problem event{"s" if count != 1 else ""} could not be placed in time.' if count else ''
     return (f'{data["quiet_pct"]:.0f}% of this session was quiet; '
-            f'{len(clips)} suggested {unit}, total {clock(total)}.')
+            f'{len(clips)} suggested {unit}, total {clock(total)}.{unplaced}')
 
 
 def evidence(row):
@@ -123,4 +133,4 @@ This extra time does not change clip numbers or merge clips.</p>
 <details><summary>Fastest one-second windows</summary>{fastest}</details>
 {_clips(data, data['highlights'], len(data['clips']) + 1)}</section>
 <section id="quiet"><h2>Longest quiet stretches</h2><p>All measured devices were still,
-allowing light headset motion. Check for tracking problems before skipping.</p>{quiet}</section>"""
+allowing light headset motion, and no timed problem evidence fell in them.{unplaced_note(data)}</p>{quiet}</section>"""

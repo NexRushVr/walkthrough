@@ -9,7 +9,7 @@ import numpy as np
 
 from . import anonymize, cli, light_planes, occlusion_map, replay
 from .extract import ChannelLight, SOB_PERIOD_TICKS
-from .report import angle, quat_to_matrix, wrap
+from .report import angle, quat_to_matrix, wrap, write_page
 
 
 LABEL = 'Synthetic demo session'
@@ -254,7 +254,8 @@ def _make_inputs(root):
 def fit_body_table(folder):
     page = folder / 'body_roles.html'
     html = page.read_text(encoding='utf-8')
-    page.write_text(html.replace('</style>', BODY_TABLE_CSS + '</style>', 1), encoding='utf-8')
+    session = json.loads((folder / 'body_roles.json').read_bytes())['session_id']
+    write_page(page, html.replace('</style>', BODY_TABLE_CSS + '</style>', 1), session)
 
 
 def run(out, on_progress=None, cancel=None, *, scratch_dir=None):

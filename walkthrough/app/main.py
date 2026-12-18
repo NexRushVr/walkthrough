@@ -74,6 +74,7 @@ class App:
         self.worker = None
         self.checks = []
         self.clip_roll = (15., 10.)
+        self.sessions = None
 
     @property
     def busy(self):
@@ -126,6 +127,11 @@ class App:
         self.worker.start()
 
     def _report_output(self, prefix):
+        if prefix == 'comparison-':
+            from uuid import uuid4
+
+            # compare.write checks and creates this folder. A refusal leaves nothing behind.
+            return replay._scratch_location(self.reports) / (prefix + uuid4().hex)
         reports = replay._scratch_location(self.reports)
         reports.mkdir(parents=True, exist_ok=True)
         return Path(mkdtemp(prefix=prefix, dir=reports)) / 'report'

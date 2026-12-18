@@ -67,6 +67,8 @@ def problems(section, duration):
         return
     offset = section['recording_offset_s']
     for row in section['losses']:
+        if row['start_s'] is None:
+            continue
         start = row['start_s'] + offset
         end = row['end_s'] if row['end_s'] is not None else row.get('disconnected_s')
         stop = end + offset if end is not None else duration
@@ -78,6 +80,16 @@ def problems(section, duration):
                 t = run['t'] + offset
                 yield dict(kind='rejection', device=group['device'], base=group['base'],
                            start_s=t, end_s=t, frames=run['frames'], severity=40 + min(19, run['frames'] / 10))
+
+
+def unplaced(section):
+    """Problems the driver log reports without a time on the recording clock."""
+    if not section:
+        return 0
+    runs = [run for group in section['rejections']['groups'] for run in group['runs']]
+    if section.get('recording_offset_s') is None:
+        return len(section['losses']) + len(runs)
+    return sum(row['start_s'] is None for row in section['losses']) + sum(run['t'] is None for run in runs)
 
 
 def split_activity(pairs):
@@ -166,10 +178,13 @@ def build(cache, replay_section, pre=PRE, post=POST):
     for event in events:
         event['start_s'] = max(0., event['start_s'])
         event['end_s'] = min(duration, event['end_s'])
+        # A second with problem evidence is never skippable, even at rest.
+        first = int(math.floor(event['start_s']))
+        quiet[first:max(first + 1, math.ceil(event['end_s']))] = False
     clips = suggestions(events, duration, pre, post)
     fast = suggestions(highlights, duration, pre, post)
     return dict(recording=info['recording'], duration_s=duration, pre_roll_s=pre, post_roll_s=post,
-                devices=devices, quiet_pct=pct(lengths[quiet].sum(), duration) or 0.,
+                devices=devices, unplaced_problems=unplaced(replay_section), quiet_pct=pct(lengths[quiet].sum(), duration) or 0.,
                 quiet=sorted(spans(quiet, duration), key=lambda s: (s[0]-s[1], s[0])),
                 active=spans(~quiet, duration), clips=clips, highlights=fast,
                 fastest=sorted(fastest, key=lambda x: (-x['score'], x['start_s'], x['device']))[:10])

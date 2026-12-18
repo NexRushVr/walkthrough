@@ -13,7 +13,7 @@ from walkthrough.light_planes import LH2_REQUIRED
 from walkthrough.loss_map import UNMEASURED
 from walkthrough.report import check_report, load_report_set, pct
 
-from . import theme, view3d
+from . import sessions, theme, view3d
 
 
 @dataclass
@@ -286,6 +286,9 @@ def activity(app):
             t = int((imgui.get_mouse_pos().x - start.x) / width * duration)
             imgui.set_tooltip(f"{t} s, {row['bins'][min(t, len(row['bins'])-1)]['activity']}")
     imgui.text_wrapped('Longest quiet stretches (seconds)')
+    if data.get('unplaced_problems'):
+        imgui.text_colored(theme.WARN, f"{data['unplaced_problems']} problem events have no time on the "
+                           'recording clock. A quiet stretch may still contain one.')
     imgui.text_wrapped(', '.join(f'{a:g} to {b:g}' for a, b in data['quiet'][:5]) or 'None')
     pre, post = app.clip_roll
     _, pre = imgui.slider_float('Pre-roll (s)', pre, 0., 120., '%.1f')
@@ -335,6 +338,7 @@ TABS = {
     'Base stations': base_stations,
     '3D room': view3d.draw,
     'Reflections': reflections,
+    'Sessions': sessions.draw,
     'Export/Share': share,
 }
 

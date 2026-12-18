@@ -47,6 +47,20 @@ python -m walkthrough demo --out demo-report --open-index
 
 In the five-minute demo, Tracker 11 on the right foot loses tracking for four seconds at 120 seconds. The loss row shows 451 recorded sweeps in complete bins. Compare Tracker 10 on the left foot in **Laser planes**. Only the right foot shows a split on channel 1. Both observations are planted. The split alone cannot explain the loss. The wireless map uses the full simulated route, including the gap in the replay path.
 
+## Keep and compare sessions
+
+Catalog a closed recording or zip from PowerShell without replaying it. Use **Sessions** in the desktop app to browse the catalog and compare linked reports. The tab reads the catalog only when you ask.
+
+Keep `library\sessions.json` private. It contains local paths and recording hashes. Give the catalog its own folder away from reports, scratch and recordings. These examples use a folder called `library`.
+
+```powershell
+python -m walkthrough catalog add captures\baseline.zip --report check-01 --catalog library
+python -m walkthrough catalog list --catalog library
+python -m walkthrough compare check-01 check-02 --confirm-role "left foot" --out foot-check --anonymize
+```
+
+Confirm the role only after checking what you wore in both sessions. Open `foot-check\compare.html` for the change from the first recording to the second. The [sessions guide](docs/sessions.md) covers explicit device pairs, room changes, unavailable links and read-only disk inventory.
+
 ## Make a tracking video (beta)
 
 Put your VRChat footage above an animated view of your room, trackers and base stations. On Windows 11, start **Record Session** in openhouse before you start OBS. Keep the original filenames, save a report zip that includes the take, then exit SteamVR.

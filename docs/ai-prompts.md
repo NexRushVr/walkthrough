@@ -26,11 +26,13 @@ Use existing reports first. Only if explicitly authorized and SteamVR is closed,
 
 ## Library and sharing
 
+Start with the [sessions guide](sessions.md). Keep the private catalog local. Review anonymized summaries before sharing them.
+
 ### P01 Find the session I remember
 
 - **Inputs** — Symptom, rough time, manifests, notes, driver and wireless JSON.
 - **Expected output** — Three candidates with links, confidence and a question to narrow them down.
-- **Status** — not in Walkthrough yet
+- **Status** — [`catalog list` and `catalog show`](sessions.md) give times and worst intervals. Ranking vague memories still needs judgment.
 
 ```text
 Search the supplied session manifests, notes, driver_log.json and loss_map.json for my remembered symptom and approximate time. Rank three matches by device, window and evidence. Separate sample gaps from tracking loss. Return relative report links, confidence and one question that would distinguish them.
@@ -50,7 +52,7 @@ Turn my notes, confirmed device roles and report times into draft CSV rows with 
 
 - **Inputs** — Zip listings, recording and room hashes, room copies and log markers.
 - **Expected output** — A pairing manifest, possible frame changes and safe comparisons.
-- **Status** — partly: see [Base-station coverage](diagnostics.md) and replay preflight
+- **Status** — [`catalog add` and `compare`](sessions.md) check source file bindings and compare measured channels and mapped station poses. Relearning and gravity still need review.
 
 ```text
 From copied zip listings, recording and room hashes, maps and log markers, draft a pairing manifest. Prefer the embedded map, flag ambiguous matches and compare common stations relative to each other and gravity. Separate possible origin shift from relearning. Return a list of sessions safe to compare. Never choose by file date alone.
@@ -60,7 +62,7 @@ From copied zip listings, recording and room hashes, maps and log markers, draft
 
 - **Inputs** — Baseline, change and repeat reports, assignment history, activities and controls.
 - **Expected output** — Matched rates, effect sizes, repeat spread and a verdict that accounts for confounders.
-- **Status** — partly: see [Pose A/B](ab-test.md) for matched live poses
+- **Status** — [`compare`](sessions.md#compare-two-sessions) measures one confirmed A/B pair of sessions. Use the prompt for controls, repeat spread and confounders. See [Pose A/B](ab-test.md) for live poses.
 
 ```text
 Compare these baseline, change and repeat reports, mapping epochs, activity notes and unchanged controls. Match physical devices privately, never by anonymous label order. Match build, resource policy, room, activity and exposure. Show dated rates, absolute and control-relative changes, repeat spread, assignment confounds and an inconclusive verdict when warranted.
@@ -90,7 +92,7 @@ Inspect the proposed share folder manifest, anonymized pages, embedded data, JSO
 
 - **Inputs** — Sizes, hashes, file types, links, protected items and backup verification.
 - **Expected output** — A dry-run inventory of dependencies and unique bytes that might be saved.
-- **Status** — not in Walkthrough yet
+- **Status** — [`catalog disk`](sessions.md#disk-inventory) lists sizes, duplicate groups and unique bytes. Check backups and retention value yourself.
 
 ```text
 Using the supplied inventory of sizes, hashes, file types, links, pins and verified backups, separate original sets from regenerable reports and scratch. Return a dry-run table with unique bytes, duplicate groups, dependencies, potential savings and reasons to keep. Protect sole copies, unknowns, maps, notes and baselines. No cleanup commands.
@@ -100,7 +102,7 @@ Using the supplied inventory of sizes, hashes, file types, links, pins and verif
 
 - **Inputs** — Closed-file list, completed report hashes, errors and a space budget.
 - **Expected output** — A resumable queue, peak space estimate and exception summary.
-- **Status** — partly: see [Run one report](../README.md#run-one-report) for space and input checks
+- **Status** — [`catalog list` and `catalog disk`](sessions.md) identify linked reports and copies. [Run one report](../README.md#run-one-report) checks space. Queue planning remains manual.
 
 ```text
 Given a closed-file manifest, report hashes, run errors and free-space budget, plan a resumable report queue. Skip growing, already processed or unpaired inputs. Return estimated peak disk use, failures needing attention and a nightly summary of comparable losses by role. Do not start jobs.
@@ -214,7 +216,7 @@ From an existing scrub audit, member inventory and original versus rebuilt repla
 
 - **Inputs** — Repeated assignments, settings, ports and per-minute sample counts.
 - **Expected output** — Crossover results, sensitivity to omitted sessions and the next comparison.
-- **Status** — not in Walkthrough yet
+- **Status** — [`compare`](sessions.md#compare-two-sessions) provides matched sample counts and exposure. Receiver history and crossover analysis still need separate evidence.
 
 ```text
 From repeated assignment tables, settings labels, port history and per-minute missing and expected counts, test whether the ranking follows the tracker, port, body side or receiver. Show the crossover evidence, stability when omitting one session and the smallest additional comparison needed if inseparable.

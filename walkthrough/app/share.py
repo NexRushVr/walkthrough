@@ -16,7 +16,7 @@ from time import monotonic, sleep
 import websocket
 
 from walkthrough import anonymize, cli, replay
-from walkthrough.report import OldReport, load_report_set
+from walkthrough.report import load_report_set
 
 
 HTML = ('index.html', *(name for name, _ in cli.PAGES))
@@ -175,7 +175,7 @@ def _render_pngs(edge, staging, scratch, on_progress, cancel):
 
 
 def export(result, parent, scratch, on_progress=lambda *_: None, cancel=None):
-    _, activity = load_report_set(result.out, pages=HTML)
+    load_report_set(result.out, pages=HTML)
     parent = replay._scratch_location(parent)
     scratch = replay._scratch_location(scratch)
     scratch.mkdir(parents=True, exist_ok=True)
@@ -185,20 +185,22 @@ def export(result, parent, scratch, on_progress=lambda *_: None, cancel=None):
         staging = Path(temporary)
         for name in cli.OUTPUT_FILES:
             shutil.copyfile(result.out / name, staging / name)
-        if not result.synthetic:
-            # Every time, as published: never pass a page through, even from a report marked anonymous.
-            anonymize.apply(staging, result.share_labels or {}, shared_recording='Shared session')
-            cli._write_index(staging / 'index.html', 'Shared session', note=result.room_note)
-            # Never trust the flag alone: a page copied in from another run must not carry identifiers out.
-            for name in cli.OUTPUT_FILES:
-                if anonymize.SERIAL.search((staging / name).read_text(encoding='utf-8', errors='replace')):
-                    raise ValueError(f'Share stopped: {name} still contains a device or receiver identifier. '
-                                     'Run the report again with --anonymize.')
-        else:
-            # The demo has already been anonymized. Rebuild its Timeline from the checked data too.
-            if activity.get('anonymized') is not True:
-                raise OldReport()
-            anonymize._render_pages(staging, {'timeline': activity})
+        # Validate the snapshot we actually export, including changes after the app loaded it.
+        # The Timeline is part of the set: its data must be present and from the same session.
+        load_report_set(staging, pages=HTML)
+        from walkthrough import demo
+
+        label = demo.LABEL if result.synthetic else 'Shared session'
+        # Every page is rebuilt from the checked data, the demo's Timeline included.
+        anonymize.apply(staging, result.share_labels or {}, shared_recording=label)
+        cli._write_index(staging / 'index.html', label, note=replay.SAVED_ROOM_NOTE if result.room_note else None)
+        if result.synthetic:
+            demo.fit_body_table(staging)
+        # Never trust the flag alone: a page copied in from another run must not carry identifiers out.
+        for name in cli.OUTPUT_FILES:
+            if anonymize.SERIAL.search((staging / name).read_text(encoding='utf-8', errors='replace')):
+                raise ValueError(f'Share stopped: {name} still contains a device or receiver identifier. '
+                                 'Run the report again with --anonymize.')
 
         images, note = [], ''
         if edge := find_edge():

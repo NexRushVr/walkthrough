@@ -4,7 +4,7 @@ from html import escape
 
 from .light_planes import LH2_REQUIRED, MIN_PAIRS, MIN_SWEEPS, base_name
 from .occlusion_map import MIN_EXPECTED, SHADOW_MAX
-from .report import SCHEMA_TAG, STYLE, load_report_set, load_reports
+from .report import SCHEMA_TAG, STYLE, load_report_set, load_reports, write_page
 from .timeline_page import summary as timeline_summary
 
 
@@ -219,6 +219,14 @@ def load_summary(folder):
     return summarize(*load_reports(folder))
 
 
+def index_header(body):
+    session = ''
+    if body.get('inputs') and not body.get('anonymized') and body.get('session_id'):
+        session = f'<meta name="walkthrough-session-id" content="{escape(body["session_id"])}">'
+    return (f'<!doctype html>\n<html lang="en"><head><meta charset="utf-8">{SCHEMA_TAG}{session}'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>Walkthrough</title>')
+
+
 def write_index(path, recording, note=None):
     reports, timeline = load_report_set(path.parent)
     line = f'<p>{timeline_summary(timeline)}</p>' if timeline else ''
@@ -233,9 +241,7 @@ def write_index(path, recording, note=None):
                     f'<p>{escape(finding.observation)} <a href="{finding.target}">See evidence</a></p>'
                     f'<p class="sub"><b>Next test</b> &middot; {escape(finding.test)}</p>'
                     f'<p class="status">{finding.state}</p></article>')
-    path.write_text(f'''<!doctype html>
-<html lang="en"><head><meta charset="utf-8">{SCHEMA_TAG}<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Walkthrough</title><style>{STYLE}
+    page = f'''{index_header(reports[0])}<style>{STYLE}
 a{{color:var(--blue)}}nav ul{{display:flex;flex-wrap:wrap;gap:8px 24px;padding:0;list-style:none}}
 article{{display:flex;flex-direction:column;gap:6px;border-top:1px solid var(--line);padding:16px 0}}
 article p{{margin:0}}.status{{order:-1;font-weight:650;color:var(--muted);font-size:.9rem}}
@@ -244,4 +250,5 @@ article:first-child .status,.warn{{color:var(--hot)}}strong{{font-size:1.13rem}}
 {warning}<p>{CLOCKS} Check guessed roles against what you wore.</p>
 <section>{rows[0]}</section>{line}<nav aria-label="Analysis pages"><ul>{links}</ul></nav>
 <h2>Other checks</h2>{''.join(rows[1:])}</main></body></html>
-''', encoding='utf-8')
+'''
+    write_page(path, page, reports[0].get('session_id', ''))

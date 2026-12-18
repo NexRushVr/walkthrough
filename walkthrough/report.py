@@ -1,9 +1,11 @@
 """Shared cache, geometry and self-contained HTML report helpers."""
 from html import escape
 import ctypes
+import hashlib
 import json
 import math
 import os
+import re
 
 import numpy as np
 
@@ -13,6 +15,8 @@ from .replay import InputError
 SCHEMA_VERSION = 7
 SCHEMA_TAG = f'<meta name="walkthrough-schema" content="{SCHEMA_VERSION}">'
 REPORTS = ('body_roles', 'loss_map', 'occlusion_map', 'light_planes', 'driver_log')
+# Every data file of a report set. The Timeline follows the same rules as the analysis reports.
+DATA_STEMS = (*REPORTS, 'timeline')
 
 
 class OldReport(InputError):
@@ -242,15 +246,72 @@ e.dataset.theme=dark?'light':'dark';
 </script></body></html>'''
 
 
+_PAGE_STAMP = re.compile(rb'<meta name="walkthrough-sha256" content="([0-9a-f]{64})">')
+_JSON_STAMP = re.compile(rb'"walkthrough_sha256":"([0-9a-f]{64})",')
+
+
+def _digest(path, session, content, tail=None):
+    # Bind identical-looking pages to their filename and the position hash of their run.
+    digest = hashlib.sha256(f'{path.name}\0{session}\0'.encode())
+    digest.update(content)
+    if tail is not None:
+        for chunk in iter(lambda: tail.read(1 << 20), b''):
+            digest.update(chunk)
+    return digest.hexdigest().encode()
+
+
+def _text_bytes(text):
+    # Match the text writers' native newlines. Inventory checks the actual bytes on disk.
+    return text.replace('\n', os.linesep).encode('utf-8')
+
+
+def write_json(path, data, *, mode='wb'):
+    payload = data.copy()
+    payload.pop('walkthrough_sha256', None)
+    raw = _text_bytes(json.dumps(payload, allow_nan=False, separators=(',', ':')) + '\n')
+    digest = _digest(path, data.get('session_id', ''), raw)
+    with path.open(mode) as output:
+        output.write(b'{"walkthrough_sha256":"' + digest + b'",' + raw[1:])
+
+
+def write_page(path, content, session, *, mode='wb'):
+    """Stamp a freshly rendered page, including the 3D viewer's native byte output."""
+    raw = _text_bytes(content) if isinstance(content, str) else content
+    tag = SCHEMA_TAG.encode()
+    offset = raw.index(tag, 0, 512) + len(tag)
+    # A staged page can acquire its session ID or final demo styling after rendering.
+    if previous := _PAGE_STAMP.match(raw, offset):
+        raw = raw[:offset] + raw[previous.end():]
+    stamp = b'<meta name="walkthrough-sha256" content="' + _digest(path, session, raw) + b'">'
+    with path.open(mode) as output:
+        output.write(raw[:offset])
+        output.write(stamp)
+        output.write(memoryview(raw)[offset:])
+
+
+def verifies(path, session):
+    """Verify the exact payload, including whitespace and any trailing edits."""
+    with path.open('rb') as source:
+        header = source.read(1024)
+        if path.suffix == '.json':
+            match = _JSON_STAMP.match(header, 1) if header.startswith(b'{') else None
+        else:
+            tag = SCHEMA_TAG.encode()
+            start = header.find(tag, 0, 512)
+            match = _PAGE_STAMP.match(header, start + len(tag)) if start >= 0 else None
+        if not match:
+            return False
+        unsigned = header[:match.start()] + header[match.end():]
+        return match[1] == _digest(path, session, unsigned, source)
+
+
 def write_report(out, stem, title, data, body, *, replace=False):
     out.mkdir(parents=True, exist_ok=True)
     data_path, page_path = (out / f'{stem}.{ext}' for ext in ('json', 'html'))
     if not replace and (data_path.exists() or page_path.exists()):
         raise FileExistsError(f'{stem} outputs exist in {out}; choose a new output directory')
     data['schema_version'] = SCHEMA_VERSION
-    mode = 'w' if replace else 'x'
-    with data_path.open(mode, encoding='utf-8') as output:
-        output.write(json.dumps(data, allow_nan=False, separators=(',', ':')) + '\n')
-    with page_path.open(mode, encoding='utf-8') as output:
-        output.write(html_page(title, data['recording'], body))
+    mode = 'wb' if replace else 'xb'
+    write_json(data_path, data, mode=mode)
+    write_page(page_path, html_page(title, data['recording'], body), data.get('session_id', ''), mode=mode)
     return data_path

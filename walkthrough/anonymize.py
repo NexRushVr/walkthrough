@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 from . import body_roles, driver_log, findings, light_planes, loss_map, occlusion_map, room3d, timeline_page
-from .report import html_page
+from .report import html_page, verifies, write_json, write_page
 
 SERIAL = re.compile(r'LH[RB]-[0-9A-Z_-]+|OHDG-[0-9A-Z_-]*', re.IGNORECASE)
 SLOT = re.compile(r'(?: slot |/)\d+$', re.IGNORECASE)
@@ -15,9 +15,9 @@ ROOM_DATA = re.compile(r'(<script id="room-data" type="application/json">)(.*?)(
 RECEIVER_FIELDS = {'receiver', 'dongle', 'receiver_slot'}
 DEVICE_FIELDS = {'device', 'head_device', 'devices'}
 NAME_MAPS = {'devices': 'Tracker', 'bases': 'Base', 'stations': 'Base'}
-# Labels this module gives out. They are kept only in data this module already stamped as anonymized,
-# so anonymizing twice changes nothing while a label-shaped original name is still replaced.
-LABEL = re.compile(r'(?:Tracker \d+|Base(?: ch)? \d+|Receiver [A-Z]+)', re.IGNORECASE)
+# Labels this module gives out. Outside the roster they are kept only in files this module stamped as
+# anonymized whose digest still verifies, so an edited file or a label-shaped original name is replaced.
+LABEL = re.compile(r'(?:Tracker \d+|Base(?: ch)? \d+[a-z]*|Receiver [A-Z]+)', re.IGNORECASE)
 RECEIVER_MAPS = {'doorman_receivers', 'receiver_curve_checks', 'receiver_directions'}
 
 
@@ -33,10 +33,27 @@ def device_labels(devices):
     return {serial: f'Tracker {i}' for i, serial in enumerate(dict.fromkeys(devices), 1)}
 
 
+def base_labels(stations, channels):
+    """Base labels by channel, kept distinct when bases share a channel (a, b, ...)."""
+    names = [f'Base ch {ch}' if type(ch) is int and ch > 0 else f'Base {i}'
+             for i, ch in enumerate(channels, 1)]
+    counts = {name: names.count(name) for name in names}
+    seen = {}
+    for i, name in enumerate(names):
+        if counts[name] > 1:
+            seen[name] = seen.get(name, 0) + 1
+            names[i] = f'{name}{_letters(seen[name]).lower()}'
+    return dict(zip(stations, names))
+
+
 def build_mapping(info, loss):
     label = device_labels([*info.get('device_order', ()), *info['devices']])
-    label.update({station: f'Base ch {channel}' if channel else f'Base {i}'
-                  for i, (station, channel) in enumerate(zip(info['stations'], info['channels']), 1)})
+    label.update(base_labels(info['stations'], info['channels']))
+    return {**receiver_labels(loss), **label}
+
+
+def receiver_labels(loss):
+    label = {}
     receivers = set(loss['doorman_receivers'])
     for row in loss['devices'].values():
         receivers.update((row.get('receiver') or '').split(' / '))
@@ -57,21 +74,51 @@ def _serial_like(name):
     return len(name) >= 6 and any(c.isdigit() for c in name) and not name.replace('.', '').isdecimal()
 
 
-def apply(out_dir, mapping, *, shared_recording=None):
+def _report_mapping(folder):
+    """Derive fresh aliases from the device roster and measured channels on every export."""
+    body = folder / 'body_roles.json'
+    optical = folder / 'occlusion_map.json'
+    radio = folder / 'loss_map.json'
+    labels = receiver_labels(json.loads(radio.read_bytes())) if radio.exists() else {}
+    if body.exists():
+        def order(name):
+            number = re.fullmatch(r'Tracker ([0-9]{1,9})', name)
+            return (int(number[1]) if number else 0, name)
+
+        labels.update(device_labels(sorted(json.loads(body.read_bytes())['devices'], key=order)))
+    if optical.exists():
+        bases = json.loads(optical.read_bytes())['bases']
+        labels.update(base_labels(list(bases), [row.get('channel') for row in bases.values()]))
+    return labels
+
+
+def apply(out_dir, mapping, *, shared_recording=None, data=None):
     """Replace identifiers in the report data, then rebuild the pages from it.
 
     Names are replaced in the fields that hold them. Finished page text and scripts are never searched, so a
     device with an ordinary word as its name cannot change them.
     """
-    out = Path(out_dir)
+    # A comparison or a catalog summary is built in memory from selected report
+    # fields. No private intermediate file or imported page enters its output.
+    out = Path(out_dir) if out_dir is not None else None
+    if out and not mapping:
+        mapping = _report_mapping(out)
     labels = {serial.upper(): label for serial, label in mapping.items()}
     used = set(labels.values())
-    # Reserve the labels of data anonymized before, so new labels never collide with them.
-    for path in out.glob('*.json'):
-        text = path.read_text(encoding='utf-8')
-        if json.loads(text).get('anonymized') is True:
-            used.update(LABEL.findall(text))
-    trusted = [False]  # whether the document being redacted was stamped by this module
+    documents, trusted = {}, [False]  # whether the document being redacted carries a verified stamp
+    if data is None:
+        for path in sorted(out.glob('*.json')):
+            documents[path] = json.loads(path.read_bytes())
+        session = documents.get(out / 'body_roles.json', {}).get('session_id', '')
+        room_path = out / 'room3d.html'
+        room = None
+        if room_path.exists():
+            room = json.loads(ROOM_DATA.search(room_path.read_text(encoding='utf-8'))[2])
+        stamped = {path: _stamped(path, item, item.get('session_id', '')) for path, item in documents.items()}
+        room_stamped = room is not None and _stamped(room_path, room, session)
+        # Reserve the labels of stamped data, so new labels never collide with them.
+        for item in [*(item for path, item in documents.items() if stamped[path]), *([room] if room_stamped else [])]:
+            used.update(LABEL.findall(json.dumps(item, allow_nan=False)))
     names = sorted(filter(_serial_like, labels), key=len, reverse=True)
     embedded = re.compile('|'.join([*map(re.escape, names), SERIAL.pattern]), re.IGNORECASE)
     tracked = {name: label for name, label in labels.items() if not label.startswith('Receiver ')}
@@ -82,7 +129,9 @@ def apply(out_dir, mapping, *, shared_recording=None):
     }
 
     def label_name(name, kind):
-        if trusted[0] and LABEL.fullmatch(name):
+        # Roster names always get fresh aliases. A label no roster name holds survives only in stamped data.
+        if (trusted[0] and LABEL.fullmatch(name) and name.upper() not in labels
+                and name.upper() not in {label.upper() for label in labels.values()}):
             return name
         name = name.upper()
         if name not in labels:
@@ -117,6 +166,8 @@ def apply(out_dir, mapping, *, shared_recording=None):
         if isinstance(value, str):
             if field in DEVICE_FIELDS and value:
                 return label_name(value, 'Tracker')
+            if field == 'base' and value:
+                return label_name(value, 'Base')
             return receiver(value) if field in RECEIVER_FIELDS else plain(value)
         return value
 
@@ -141,37 +192,50 @@ def apply(out_dir, mapping, *, shared_recording=None):
                 hit['device'] = label_name(str(hit['device']), 'Tracker')
         return layer
 
-    documents = {}
-    for path in sorted(out.glob('*.json')):
-        data = json.loads(path.read_bytes())
-        trusted[0] = data.get('anonymized') is True
+    if data is not None:
+        result = redact(data)
+        if SERIAL.search(json.dumps(result, allow_nan=False)):
+            raise RuntimeError('An identifier remains in the summary. Export stopped.')
+        return result
+
+    for path, data in list(documents.items()):
+        trusted[0] = stamped[path]
         data = report_data(data)
         data['anonymized'] = True
-        path.write_text(json.dumps(data, allow_nan=False, separators=(',', ':')) + '\n', encoding='utf-8')
-        documents[path.stem] = data
+        write_json(path, data)
+        documents[path] = data
+    documents = {path.stem: data for path, data in documents.items()}
 
     if (out / 'timeline.html').exists() and 'timeline' not in documents:
         raise ValueError('Timeline data missing. Rebuild the report before sharing.')
     _render_pages(out, documents)
-    path = out / 'room3d.html'
-    if path.exists():
-        room = json.loads(ROOM_DATA.search(path.read_text(encoding='utf-8'))[2])
-        trusted[0] = room.get('anonymized') is True
-        if trusted[0]:
-            used.update(LABEL.findall(json.dumps(room)))
+    path = room_path
+    if room is not None:
+        trusted[0] = room_stamped
         layer = reflection_data(room.pop('reflections'))
+        # Path IDs are device names, even when absent from the body roster.
+        path_ids = [label_name(row['id'], 'Tracker') for row in room['paths']]
         room = report_data(room)
+        for row, label in zip(room['paths'], path_ids):
+            row['id'] = label
         room['anonymized'] = True
         room['reflections'] = layer
-        path.write_bytes(room3d.render(room))
+        write_page(path, room3d.render(room), documents.get('body_roles', {}).get('session_id', ''))
 
     if (out / 'index.html').exists() and 'driver_log' in documents:
         findings.write_index(out / 'index.html', documents['driver_log']['recording'])
-    known = re.compile('|'.join(map(re.escape, names)) or r'(?!)', re.IGNORECASE)
+    # Fresh labels can coincide with the previous export's identifiers.
+    assigned = {label.upper() for label in used}
+    originals = [name for name in names if name not in assigned]
+    known = re.compile('|'.join(map(re.escape, originals)) or r'(?!)', re.IGNORECASE)
     for path in sorted((*out.glob('*.json'), *out.glob('*.html'))):
         text = DATA_URI.sub('', path.read_text(encoding='utf-8'))
         if known.search(text) or SERIAL.search(text):
             raise RuntimeError(f'An identifier is still in {path.name}. The report was not anonymized.')
+
+
+def _stamped(path, data, session):
+    return data.get('anonymized') is True and verifies(path, session)
 
 
 def _render_pages(out, documents):
@@ -187,4 +251,4 @@ def _render_pages(out, documents):
         path = out / f'{stem}.html'
         if path.exists() and stem in documents:
             data = documents[stem]
-            path.write_text(html_page(title, data['recording'], render(data)), encoding='utf-8')
+            write_page(path, html_page(title, data['recording'], render(data)), data.get('session_id', ''))

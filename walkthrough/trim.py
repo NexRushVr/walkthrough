@@ -169,13 +169,16 @@ def package(inputs, path, start, end, digest, cancel=None, *, unvalidated=False)
     return origin
 
 
-def _ranges(cache, full, scratch, start, end, clip, active_only, pre, post):
+def _ranges(cache, full, scratch, start, end, clip, active_only, pre, post, announce=print):
     if clip is None and not active_only:
         return [(max(0., start - pre), end + post)]
     driver = driver_log.run(cache, scratch / 'analysis', 'Recording', stdout=full.stdout)
     section = json.loads(driver.read_bytes())['replay']
     data = timeline.build(cache, section, pre, post)
     if active_only:
+        if count := data['unplaced_problems']:
+            announce(f'WARNING: {count} problem events have no time on the recording clock. '
+                     'A skipped quiet stretch may still contain one.')
         return [(max(0., a - pre), min(data['duration_s'], b + post)) for a, b in data['active']]
     choices = data['clips'] + data['highlights']
     if not 1 <= clip <= len(choices):
@@ -306,7 +309,7 @@ def trim(source, out, *, start=None, end=None, clip=None, active_only=False, pre
         else:
             inputs = source if isinstance(source, replay.Inputs) else replay.intake(
                 source, scratch=scratch, cancel=cancel, room_override=room)
-        ranges = _ranges(cache, full, scratch, start, end, clip, active_only, pre, post)
+        ranges = _ranges(cache, full, scratch, start, end, clip, active_only, pre, post, announce)
         replay.check_cancel(cancel)
         if not ranges:
             announce('No non-quiet stretches.')

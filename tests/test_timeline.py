@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from fixtures.make_synthetic import DEVICES
-from walkthrough import anonymize, cli, recording, replay, timeline, trim
+from walkthrough import anonymize, cli, recording, replay, timeline, timeline_page, trim
 
 
 def cache(tmp_path):
@@ -52,9 +52,35 @@ def test_motion_bands_and_quiet_head_only(tmp_path):
     assert foot['bins'][5]['angular_dps'] == 0
     assert data['fastest'][0]['device'] == 'Hand'
     assert data['highlights'][0]['start_s'] == 2
-    assert data['quiet'] == [(0, 2), (3, 4), (5, 6)]
-    assert data['active'] == [(2, 3), (4, 5)]
+    # Second 3 is still but holds the jump, so it is not skippable.
+    assert data['quiet'] == [(0, 2), (5, 6)]
+    assert data['active'] == [(2, 5)]
     assert [c['evidence'][0]['kind'] for c in data['clips']] == ['jump', 'sample gap']
+
+
+def test_loss_at_rest_is_never_quiet(tmp_path):
+    # The tracker is lost while everything is still. Those seconds stay active.
+    lost = dict(recording_offset_s=0, losses=[dict(device='Foot', start_s=.5, end_s=1.2)],
+                rejections=dict(groups=[dict(device='Foot', base='Base', runs=[dict(t=5, frames=3)])]))
+    data = timeline.build(cache(tmp_path), lost, 0, 0)
+    assert data['quiet'] == []
+    assert data['active'] == [(0, 6)]
+    assert data['unplaced_problems'] == 0
+    assert 'could not be placed' not in timeline_page.render(data)
+
+
+def test_untimed_problems_are_counted_and_flagged(tmp_path):
+    # Without a clock offset nothing can be placed, so quiet cannot rule problems out.
+    groups = [dict(device='Foot', base='Base', runs=[dict(t=5, frames=3), dict(t=None, frames=2)])]
+    loose = dict(recording_offset_s=None, losses=[dict(device='Foot', start_s=.5, end_s=1.2)],
+                 rejections=dict(groups=groups))
+    data = timeline.build(cache(tmp_path), loose, 0, 0)
+    assert data['unplaced_problems'] == 3
+    assert data['quiet'] == [(0, 2), (5, 6)]
+    assert '3 problem events could not be placed' in timeline_page.render(data)
+    assert timeline_page.summary(data).endswith('3 problem events could not be placed in time.')
+    timed = dict(loose, recording_offset_s=0)
+    assert timeline.build(cache(tmp_path), timed, 0, 0)['unplaced_problems'] == 1
 
 
 def test_thresholds_and_missing_sensors():
@@ -444,7 +470,15 @@ def test_share_rebuilds_timeline_and_refuses_mixed_sessions(tmp_path, monkeypatc
     assert 'Private recording name' in page.read_text(encoding='utf-8')
     bundle = share.export(result, tmp_path / 'shared', tmp_path)
     expected = original if synthetic else original.replace(demo.LABEL, 'Shared session')
-    assert (bundle.out / page.name).read_text(encoding='utf-8') == expected
+    # A new label also changes the digest. Verify it before comparing the page without it.
+    import re
+    from walkthrough.report import verifies
+    shared = bundle.out / page.name
+    assert verifies(shared, json.loads((result.out / 'timeline.json').read_bytes())['session_id'])
+    stamp = re.compile(r'<meta name="walkthrough-sha256" content="[0-9a-f]{64}">')
+    assert stamp.sub('', shared.read_text(encoding='utf-8')) == stamp.sub('', expected)
+    if synthetic:
+        assert shared.read_text(encoding='utf-8') == expected
 
     path = result.out / 'timeline.json'
     data = json.loads(path.read_bytes())
