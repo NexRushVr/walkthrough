@@ -140,7 +140,8 @@ class Guide:
         size = overlay_fit.WIDTH * overlay_fit.HEIGHT * 3
         remaining = 128 * 1024 * 1024
         try:
-            with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  creationflags=replay.NO_WINDOW) as proc:
                 with proc.stdout:
                     for f in range(count):
                         raw = proc.stdout.read(size)

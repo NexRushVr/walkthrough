@@ -88,7 +88,7 @@ def probe(executable, path, kind='video', *, out):
     result = subprocess.run([executable, '-v', 'error', '-show_entries',
                              'stream=codec_type,duration:format=duration', '-of', 'json',
                              *video_sync.media_options(path), path],
-                            capture_output=True)
+                            capture_output=True, creationflags=replay.NO_WINDOW)
     if result.returncode:
         message = video_sync.media_error('FFprobe', result.returncode, result.stderr, out, kind)
         raise ValueError(f'{message} Playlists are not supported.')

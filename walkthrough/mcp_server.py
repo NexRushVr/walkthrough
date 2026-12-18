@@ -383,6 +383,8 @@ def _snapshot(directory, anonymous):
 WORDING = [
     (replay.TOOL_HELP, 'Ask the person running the server to start it with --lhtool set to lhtool.exe from a '
                        'matching or newer Windows release. ' + replay.RELEASES),
+    (replay.SELECTED_ALTERNATIVE, 'Ask the person running the server to restart it with --lhtool set to that tool.'),
+    ('Replaying anyway because you selected it.', 'Replaying anyway because the server was started with it.'),
     ('Choose a new folder with --out.', 'Choose a new name for out.'),
     ('Supply --map "A:device=B:device" or --confirm-role ROLE.',
      'Supply mappings such as A:device=B:device, or a unique body role in roles.'),
@@ -555,7 +557,7 @@ class Jobs:
                 def progress(label, fraction):
                     if fraction < 1:
                         replay.check_cancel(watch)
-                    update(state='running', stage=label[:512], progress=fraction)
+                    update(state='running', stage=_wording(label, 'run_report')[:512], progress=fraction)
 
                 if source == 'demo':
                     demo.run(out, progress, watch, scratch_dir=scratch)
@@ -816,7 +818,7 @@ def _server(paths, anonymous, jobs, wire=None):
             watch = Watch(check)
             with watch.stopping():
                 inputs, _, duration = replay.preflight(path, work, paths.executable(),
-                                                       lambda label, _: stages.append(label), watch,
+                                                       lambda label, _: stages.append(_wording(label, 'preflight')), watch,
                                                        room_override=selected, anonymize=anonymous)
             return dict(duration_s=duration, scratch_bytes=replay.scratch_needed(inputs, duration), checks=stages)
 

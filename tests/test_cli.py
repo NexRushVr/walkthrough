@@ -70,8 +70,9 @@ def run_cli(tmp_path, monkeypatch):
     monkeypatch.setenv('LOCALAPPDATA', str(tmp_path / 'unused-local'))
     recording, fake = replay_inputs(tmp_path / 'source')
 
-    def run(out, *extra, source=recording):
-        return cli.main(['run', str(source), '--lhtool', str(fake), '--out', str(out), *extra])
+    def run(out, *extra, source=recording, tool=fake):
+        chosen = ['--lhtool', str(tool)] if tool is not None else []
+        return cli.main(['run', str(source), *chosen, '--out', str(out), *extra])
 
     return run, recording, scratch
 
@@ -172,6 +173,7 @@ def test_run_failure_only_points_to_kept_logs(run_cli, tmp_path, capsys, keep):
     assert run(tmp_path / 'report', *flags) == 1
     expected = ('walkthrough: lhtool could not open the recording. This lhtool may be older than the recording. '
                 'Update openhouse, or pass --lhtool with a newer lhtool.exe.')
+    expected += f" Used lhtool (version unknown) at {recording.with_name('fake_lhtool.py')}."
     if keep:
         log, = scratch.glob('walkthrough-*/replay-*/stderr.txt')
         assert log.read_text().strip() == 'cannot read capture my take.lhraw'
@@ -212,7 +214,7 @@ def test_room_guard_leaves_no_pages(run_cli, tmp_path, monkeypatch, capsys):
 @pytest.mark.parametrize('problem,action', [
     ('map', 'missing config/roommap.json'),
     ('recording', 'missing recording/'),
-    ('old', 'This tool is older'),
+    ('old', 'This lhtool (3.9.0'),
     ('space', 'GB free'),
     ('output', 'check-03'),
     ('steamvr', 'Exit SteamVR'),
@@ -229,8 +231,18 @@ def test_preflight_stops_before_replay(run_cli, tmp_path, monkeypatch, capsys, p
         if problem != 'map':
             z.write(recording.with_name('roommap.json'), 'config/roommap.json')
         z.writestr('info.txt', 'openhouse 3.10.0-abcdef0')
+    tool = recording.with_name('fake_lhtool.py')
     if problem == 'old':
-        recording.with_name('BUILD.json').write_text('{"version":"3.9.0"}')
+        # Found automatically and known older: the search had nothing newer, so preflight stops.
+        monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path / 'home'))
+        monkeypatch.setenv('PATH', '')
+        for name in ('OPENHOUSE_HOME', 'ProgramFiles', 'ProgramFiles(x86)'):
+            monkeypatch.delenv(name, raising=False)
+        tool = tmp_path / 'unused-local' / 'openhouse' / 'package' / 'apps' / 'lhtool.exe'
+        tool.parent.mkdir(parents=True)
+        tool.touch()  # never launched: replay.run is replaced below
+        tool.with_name('BUILD.json').write_text('{"version":"3.9.0-1a2b3c4-dirty"}')
+        tool = None
     if problem == 'space':
         usage = replay.shutil.disk_usage(tmp_path)._replace(free=0)
         monkeypatch.setattr(replay.shutil, 'disk_usage', lambda path: usage)
@@ -242,14 +254,16 @@ def test_preflight_stops_before_replay(run_cli, tmp_path, monkeypatch, capsys, p
     if problem == 'steamvr':
         monkeypatch.setattr(replay, '_vrserver_running', lambda: True)
     monkeypatch.setattr(replay, 'run', lambda *a, **k: pytest.fail('replay started'))
-    assert run(out, source=source) == 1
+    assert run(out, source=source, tool=tool) == 1
     error = capsys.readouterr().err
     assert action in error
     if problem == 'old':
         assert '3.9.0' in error and '3.10.0' in error and replay.RELEASES in error
-        assert run(out, '--anonymize', source=source) == 1
+        assert 'Every lhtool.exe found is older' in error and 'select it with --lhtool or Browse' in error
+        assert run(out, '--anonymize', source=source, tool=tool) == 1
         anonymous = capsys.readouterr().err
         assert action in anonymous and 'abcdef0' not in anonymous and str(tmp_path) not in anonymous
+        assert '1a2b3c4' not in anonymous and '(3.9.0 (modified))' in anonymous
     assert not (out / 'index.html').exists() and not list(scratch.iterdir())
 
 
@@ -289,7 +303,7 @@ def test_anonymous_console_and_progress(run_cli, tmp_path, capsys, monkeypatch):
     out = private / 'report'
     scratch = private / 'scratch'
     args = ['run', str(recording), '--out', str(out), '--scratch-dir', str(scratch), '--keep-scratch']
-    monkeypatch.setattr(replay, '_downloaded_lhtool', lambda _: tool)
+    monkeypatch.setattr(replay, '_downloaded_lhtools', lambda _: [tool])
     monkeypatch.setenv('PATH', '')
     monkeypatch.delenv('ProgramFiles', raising=False)
     monkeypatch.delenv('ProgramFiles(x86)', raising=False)

@@ -134,7 +134,30 @@ The desktop file picker starts in `Documents\openhouse reports` when that folder
 
 By default, the command creates the report folder in the folder you run it from. Use `--out` to put it elsewhere. Replay needs about 2.2 GB of temporary disk space per recorded hour, plus space for input copies.
 
-Preflight reads the release's `BUILD.json` beside the executable or above its `apps` folder and the zip's `info.txt`. An older numeric version stops the run. Different build hashes alone cannot tell which is newer. Missing metadata appears as unknown. If you see **Cannot open capture**, extract a matching or newer [Windows release](https://github.com/YusufOzmen01/openhouse/releases) and select its tool.
+Preflight reads the release's `BUILD.json` beside the executable or above its `apps` folder, or `VERSION.txt` in the same folders when `BUILD.json` is missing or unreadable, and the zip's `info.txt`. It never starts a tool to learn its version. A build from modified sources (a version ending in `-dirty`) is shown as `modified`, for example `lhtool 1.2.3 (1a2b3c4, modified)`.
+
+Without `--lhtool`, Walkthrough reads the version of every `lhtool.exe` it finds and picks one as follows.
+
+For a bug-report zip, whose `info.txt` names the recording's version:
+
+1. Tools at least as new as the recording: an exact version and build match first, then unmodified builds newest first, then modified builds newest first.
+2. Tools whose version cannot be read, in search order.
+3. Tools known to be older, newest first. The run stops before replay only in this case, when every tool found is older.
+
+For a loose `.lhraw`, a dropped recording and map, or `walkthrough video`, none of which carry a version:
+
+1. Tools in the openhouse install folders and on `PATH`, in search order.
+2. Extracted releases in Downloads with a readable version, newest first.
+3. Other extracted releases in Downloads, newest folder first.
+
+Search order is the install folders, then `PATH`, then Downloads releases, newest folder first. `walkthrough video` does not compare versions.
+
+Version checks happen before replay starts:
+
+- **Found automatically and older than the recording:** the run stops before replay with *This lhtool (X) is older than the recording (Y)*, because every tool found is older.
+- **Selected with `--lhtool` or Browse, or remembered by the app:** the run continues with the same warning, since an older tool can sometimes still read a recording. If the automatic search would use a new enough tool, or one whose version cannot be read, the warning names it. Omit `--lhtool`, or choose **Search for lhtool automatically** in the app, to use it. To try a tool that was found automatically anyway, select it with `--lhtool` or Browse.
+
+Different build hashes alone cannot tell which tool is newer. Missing metadata appears as unknown. If you see **Cannot open capture**, the message names the lhtool version that was used. Extract a matching or newer [Windows release](https://github.com/YusufOzmen01/openhouse/releases) and select its tool.
 
 ### lhtool not found
 
@@ -161,7 +184,7 @@ Reports can include device serials and your room layout. Add `--anonymize` to re
 
 ## Options
 
-- `--lhtool PATH` picks the replay tool. If omitted, Walkthrough checks the openhouse install folders, `PATH`, and extracted openhouse releases in Downloads.
+- `--lhtool PATH` picks the replay tool. If omitted, Walkthrough checks the openhouse install folders, `PATH`, and extracted openhouse releases in Downloads, and then picks the newest tool that is at least as new as the recording (see above).
 - `--out DIR` sets the report folder. The default is `<capture-name>-walkthrough`. Use a new folder for each run.
 - `--room PATH` selects a matching map for a loose recording. Zips always use their embedded map.
 - `--scratch-dir DIR` puts temporary copies and replay output on a local drive with enough space. Walkthrough makes its temporary folders private to your account and removes them without following links or junctions. A link found there is removed as a link only. Anything it cannot remove, such as a file another program holds open, stays in place. Either way the run still succeeds, with a note on standard error, or in the desktop app's status line.
@@ -178,7 +201,7 @@ pip install ".[app]"
 walkthrough-app
 ```
 
-Choose **Try the demo**, or open a recording or bug-report zip. The app needs OpenGL 3.3 and uses Microsoft Edge to open reports and create optional PNGs. Use **Browse for lhtool.exe** for your own sessions. **Advanced** lets you choose a scratch folder or supply a reflections file. After replay, check **Overview** or select **Open index**.
+Choose **Try the demo**, or open a recording or bug-report zip. The app needs OpenGL 3.3 and uses Microsoft Edge to open reports and create optional PNGs. **Overview** shows which lhtool and version the next replay will use. Without a selected tool, it shows the tool the search picks for a recording without a version, and it checks again when you open a recording and when a job ends. A bug-report zip prefers an exact build match, then the newest unmodified and then the newest modified tool at least as new as its recording, then a tool of unknown version, and stops only if every found tool is older. Choose **Browse for lhtool.exe** to select one. Walkthrough remembers a browsed `lhtool.exe` in `%LOCALAPPDATA%\Walkthrough\settings.json` and checks it again at each start. Choose **Search for lhtool automatically** to go back to the search. With `--anonymize`, the app shows versions but not paths. **Advanced** lets you choose a scratch folder or supply a reflections file. After replay, check **Overview** or select **Open index**.
 
 ## Demo pages
 

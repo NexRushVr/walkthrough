@@ -153,7 +153,7 @@ def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, stdo
 
 def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
             lhtool=None, keep_scratch=False, reflections=None, scratch_dir=None, room=None,
-            pre_roll=timeline.PRE, post_roll=timeline.POST) -> RunResult:
+            pre_roll=timeline.PRE, post_roll=timeline.POST, remembered_lhtool=False) -> RunResult:
     """Build reports offline. Call on_progress(stage, fraction) from the caller's thread.
 
     A true result from cancel() stops replay or prevents publication at the next stage.
@@ -179,9 +179,10 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
         if keep_scratch:
             print('Scratch retained. Keep these files private.' if anonymize else f'Scratch kept at {scratch}')
         inventory.start_scratch(scratch)
-        inputs, tool, duration = replay.preflight(inputs, scratch, lhtool, stage, cancel, room, anonymize=anonymize)
+        inputs, tool, duration = replay.preflight(inputs, scratch, lhtool, stage, cancel, room, anonymize=anonymize,
+                                                   remembered=remembered_lhtool)
         result = replay.run(inputs, scratch, lhtool=tool, cancel=cancel, duration=duration, progress=stage,
-                            keep_scratch=keep_scratch)
+                            keep_scratch=keep_scratch, anonymize=anonymize)
         stage('Extracting tracking data', 0.55)
         cache = extract.build(inputs.recording, result)
         if not anonymize:

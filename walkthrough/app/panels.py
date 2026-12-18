@@ -74,6 +74,10 @@ def overview(app):
     imgui.same_line()
     if imgui.button('Browse for lhtool.exe'):
         app.pick_lhtool()
+    if app.lhtool:
+        imgui.same_line()
+        if imgui.button('Search for lhtool automatically'):
+            app.forget_lhtool()
     if app.result:
         if imgui.button('Open index'):
             app.open_report('index.html')
@@ -93,8 +97,14 @@ def overview(app):
             app.pick_reflections()
         imgui.text_wrapped('Scratch folder selected' if app.anonymize else f'Temporary files: {app.scratch}')
     imgui.end_disabled()
-    if app.lhtool:
+    if app.tool_info:
+        imgui.text_wrapped(app.tool_info)
+    elif app.lhtool:
         imgui.text_wrapped('Replay tool selected' if app.anonymize else f'Replay tool: {app.lhtool}')
+    if app.tool_note:
+        imgui.push_style_color(imgui.Col_.text, theme.WARN)
+        imgui.text_wrapped(app.tool_note)
+        imgui.pop_style_color()
     if app.reflections:
         imgui.text_wrapped('Reflections selected' if app.anonymize else f'Reflections for next run: {app.reflections.name}')
     if app.error:

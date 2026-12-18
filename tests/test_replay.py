@@ -17,6 +17,8 @@ def replay(monkeypatch, tmp_path):
 
     monkeypatch.setenv('APPDATA', str(tmp_path / 'real-roaming'))
     monkeypatch.setenv('LOCALAPPDATA', str(tmp_path / 'real-local'))
+    # The lhtool search reads every candidate. Keep it out of the real Downloads folder.
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path / 'home'))
     return replay
 
 
@@ -221,7 +223,7 @@ def test_find_lhtool_nested_extract_folder(replay, tmp_path, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
     downloads = tmp_path / 'Downloads'
-    release = downloads / 'openhouse-windows-x64v2'
+    release = downloads / 'openhouse-release-copy'
     nested = release / 'a-extract' / 'apps' / 'lhtool.exe'
     newer = release / 'z-extract' / 'apps' / 'lhtool.exe'
     older = downloads / 'openhouse-older' / 'apps' / 'lhtool.exe'
@@ -459,7 +461,7 @@ def test_failure_reports_fixed_diagnostic(replay, session, tmp_path):
     tool.write_text("import sys\nprint('starting', file=sys.stderr)\nsys.exit('Cannot read room')\n")
     with pytest.raises(replay.LHToolError) as failure:
         replay.run(session[0], tmp_path, lhtool=tool)
-    assert str(failure.value) == OTHER_MESSAGE.format(1)
+    assert str(failure.value) == OTHER_MESSAGE.format(1) + f' Used lhtool (version unknown) at {tool}.'
 
 
 @pytest.mark.parametrize('channel', ['stderr', 'event'])
@@ -487,11 +489,13 @@ def test_replay_failure_never_echoes_tool_text(replay, session, tmp_path, monkey
         return code
 
     monkeypatch.setattr(replay, '_run_session', fake)
+    tool = fake_lhtool(tmp_path)
     with pytest.raises(replay.LHToolError) as error:
-        replay.run(session[0], tmp_path, lhtool=fake_lhtool(tmp_path), keep_scratch=keep)
+        replay.run(session[0], tmp_path, lhtool=tool, keep_scratch=keep)
     assert ('Cannot open capture' in error.value.recovery) == (expected == CAPTURE_MESSAGE)
     assert replay.TOOL_HELP in error.value.recovery
     assert str(tmp_path) not in error.value.recovery and private not in error.value.recovery
+    expected += f' Used lhtool (version unknown) at {tool}.'
     if keep:
         log, = tmp_path.glob('replay-*/stderr.txt')
         expected += f' Its log is in {log} and stdout.jsonl if you used --keep-scratch.'

@@ -24,7 +24,7 @@ def has_nvenc(ffmpeg):
     for codec in ('hevc_nvenc', 'h264_nvenc'):
         result = subprocess.run([ffmpeg, *COMMON, '-f', 'lavfi', *media_input('color=s=2160x3840:r=60'),
                                  '-frames:v', '1', '-c:v', codec, '-f', 'null', '-'],
-                                capture_output=True)
+                                capture_output=True, creationflags=replay.NO_WINDOW)
         if result.returncode:
             print('Using CPU encoding. A 4K render can take a while.', flush=True)
             return False
@@ -191,7 +191,7 @@ def deliver(scratch, targets, *, verify=None):
 
 
 def encode(command, scratch):
-    result = subprocess.run(command, cwd=scratch, capture_output=True)
+    result = subprocess.run(command, cwd=scratch, capture_output=True, creationflags=replay.NO_WINDOW)
     if result.returncode:
         raise RuntimeError(media_error('FFmpeg', result.returncode, result.stderr, scratch.parent,
                                        Path(command[-1]).stem))

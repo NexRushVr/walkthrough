@@ -1,8 +1,10 @@
 """Walkthrough desktop controller, frame loop and Windows entry point."""
 
+import json
 import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
+import stat
 import sys
 from tempfile import gettempdir, mkdtemp
 from threading import Event, Thread
@@ -39,7 +41,8 @@ def main(argv=None):
         else:
             reports = replay._local_appdata() / 'Walkthrough' / 'Reports'
             scratch = replay._scratch_location(gettempdir())
-            app = App(reports, scratch, anonymize=args.anonymize)
+            app = App(reports, scratch, anonymize=args.anonymize, settings=settings_path())
+            app.refresh_tool()
             # No console in the installed app: temporary-folder cleanup notes go to the status line.
             previous = safe_tree.set_reporter(app.cleanup_note)
             try:
@@ -58,14 +61,97 @@ def main(argv=None):
     return 0
 
 
+SETTINGS_BYTES = 64 * 1024
+# Must match replay._rank for a known recording version. The Overview names the pick for an unknown version.
+ZIP_PICK = ('A bug-report zip prefers an exact build match, then the newest unmodified and then the newest '
+            'modified tool at least as new as its recording, then a tool of unknown version, and stops only '
+            'if every found tool is older.')
+
+
+def settings_path():
+    """Walkthrough's own settings, beside its Reports folder."""
+    return replay._local_appdata() / 'Walkthrough' / 'settings.json'
+
+
+def _linked(path):
+    """True if any existing part of the path is a symlink or junction. Links are inspected, never followed."""
+    for part in (*reversed(path.parents), path):
+        try:
+            info = part.lstat()
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return True
+    return False
+
+
+def stored_lhtool(value):
+    """A remembered lhtool path, only if it is still a regular local file named lhtool.exe reached without links."""
+    if not isinstance(value, str) or not 0 < len(value) < 32768 or '\0' in value:
+        return None
+    path = Path(value)
+    if not path.is_absolute() or path.name.lower() != 'lhtool.exe':
+        return None
+    try:
+        # Rejects network and UNC paths before anything below is probed. A link or '..' changes the result.
+        if os.path.normcase(str(replay.local_path(path))) != os.path.normcase(str(path)) or _linked(path):
+            return None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return path if replay._physical_entry(path, stat.S_ISREG) else None
+
+
+def load_settings(path):
+    if not (replay._physical_entry(path.parent, stat.S_ISDIR) and replay._physical_entry(path, stat.S_ISREG)):
+        return {}
+    try:
+        with path.open('rb') as stream:
+            data = stream.read(SETTINGS_BYTES + 1)
+        data = json.loads(data) if len(data) <= SETTINGS_BYTES else None
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_settings(path, data):
+    """Replace the settings file in one step. Refuse a linked folder or file rather than write through it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not replay._physical_entry(path.parent, stat.S_ISDIR):
+        raise OSError('The settings folder is not a plain local folder.')
+    if os.path.lexists(path) and not replay._physical_entry(path, stat.S_ISREG):
+        raise OSError('The settings file is not a plain file.')
+    staged = path.with_name(f'{path.name}.{os.getpid()}.new')
+    try:
+        with staged.open('x', encoding='utf-8') as stream:
+            json.dump(data, stream)
+        os.replace(staged, path)
+    except BaseException:
+        if replay._physical_entry(staged, stat.S_ISREG):
+            staged.unlink()
+        raise
+
+
 class App:
-    def __init__(self, reports, scratch, *, anonymize=False):
+    def __init__(self, reports, scratch, *, anonymize=False, settings=None):
         self.anonymize = anonymize
         self.reports = reports
         self.scratch = scratch
         self.recordings = replay._local_appdata() / 'openhouse' / 'recordings'
         self.bug_reports = Path.home() / 'Documents' / 'openhouse reports'
+        # Only the desktop launch passes a settings file. Smoke runs and tests remember nothing.
+        self.settings = settings
         self.lhtool = None
+        self.lhtool_remembered = False  # loaded from settings rather than browsed in this session
+        self.tool_path = None  # the tool the Overview names
+        self.tool_info = None
+        self.tool_note = None
+        if settings is not None:
+            remembered = load_settings(settings).get('lhtool')
+            self.lhtool = stored_lhtool(remembered)
+            self.lhtool_remembered = self.lhtool is not None
+            if remembered is not None and self.lhtool is None:
+                self.tool_note = ('The remembered lhtool.exe is no longer usable. '
+                                  'Walkthrough searches for one until you browse again.')
         self.reflections = None
         self.tab = 'Overview'
         self.result = None
@@ -151,7 +237,9 @@ class App:
     def start_recording(self, source: Path | replay.Inputs | list[str]):
         if self.busy:
             return
+        self._keep_tool_current()  # a release extracted since the last look is named before the run
         lhtool, reflections = self.lhtool, self.reflections
+        remembered = lhtool is not None and self.lhtool_remembered
 
         def analyze(progress, cancel):
             from .panels import PanelData
@@ -162,7 +250,7 @@ class App:
                 raise replay.InputError('Select an .lhraw, .lhraw.gz or bug-report .zip.')
             out = self._report_output('session-')
             result = cli.run_all(recording, out, self.anonymize, progress, cancel, lhtool=lhtool,
-                                 reflections=reflections, scratch_dir=self.scratch)
+                                 reflections=reflections, scratch_dir=self.scratch, remembered_lhtool=remembered)
             return 'loaded', (result, PanelData.load(result))
 
         self._start(analyze)
@@ -231,8 +319,74 @@ class App:
                         ['Recordings and bug reports', '*.lhraw *.lhraw.gz *.zip'], self.start_recording)
 
     def pick_lhtool(self):
-        self._pick_file('Choose lhtool.exe', Path.home(), ['Replay tool', 'lhtool.exe'],
-                        lambda path: setattr(self, 'lhtool', path))
+        self._pick_file('Choose lhtool.exe', Path.home(), ['Replay tool', 'lhtool.exe'], self.choose_lhtool)
+
+    def choose_lhtool(self, path):
+        """Use a browsed tool now, and remember it when it is a plain lhtool.exe."""
+        self.lhtool = path
+        self.lhtool_remembered = False
+        self.tool_note = None
+        if self.settings is not None:
+            stored = stored_lhtool(str(path))
+            if stored is None:
+                self.tool_note = 'Using this tool until Walkthrough closes. Only a plain lhtool.exe is remembered.'
+            try:
+                save_settings(self.settings, {'lhtool': str(stored)} if stored else {})
+            except OSError:
+                self.tool_note = 'Using this tool until Walkthrough closes. Could not save the choice.'
+        self.refresh_tool()
+
+    def forget_lhtool(self):
+        """Go back to the automatic search and forget the remembered tool."""
+        self.lhtool = None
+        self.lhtool_remembered = False
+        self.tool_note = None
+        if self.settings is not None:
+            try:
+                save_settings(self.settings, {})
+            except OSError:
+                self.tool_note = 'Could not clear the remembered lhtool.exe.'
+        self.refresh_tool()
+
+    def refresh_tool(self):
+        """Name the tool the next replay will use. Reads release metadata only and never launches it.
+
+        The automatic pick comes from the same function as preflight, for a recording of unknown version.
+        """
+        private = not self.anonymize
+        self.tool_path = None
+        if self.lhtool is not None:
+            kind = 'remembered' if self.lhtool_remembered else 'selected'
+            try:
+                # Refuse network paths before reading any metadata beside the tool.
+                name = replay.lhtool_build(replay.local_path(self.lhtool)).name(anonymize=not private)
+            except (OSError, ValueError, RuntimeError):
+                name = replay.Build().name()
+            self.tool_path = self.lhtool
+            self.tool_info = f'Replay tool ({kind}): {name}' + (f' at {self.lhtool}' if private else '')
+            return
+        try:
+            count = len(replay._lhtool_candidates())
+            tool = replay.find_lhtool(anonymize=True)
+        except FileNotFoundError:
+            self.tool_info = 'Replay tool: no lhtool.exe found. Browse for lhtool.exe from an openhouse release.'
+            return
+        except (OSError, ValueError, RuntimeError):
+            self.tool_info = 'Replay tool: the search failed. Browse for lhtool.exe from an openhouse release.'
+            return
+        self.tool_path = tool
+        name = replay.lhtool_build(tool).name(anonymize=not private)
+        found = 'found' if count == 1 else f'1 of {count} found'
+        self.tool_info = (f'Replay tool ({found}): {name}' + (f' at {tool}' if private else '') +
+                          f'. {ZIP_PICK}')
+
+    def _keep_tool_current(self):
+        """Refresh the Overview line once it is shown, when a recording opens and when a job ends.
+
+        Reads release metadata only, a few small files, and never launches a tool.
+        """
+        if self.tool_info is not None:
+            self.refresh_tool()
 
     def pick_reflections(self):
         self._pick_file('Choose reflections JSON', Path.home(), ['Reflections report', '*.json'],
@@ -297,6 +451,7 @@ class App:
                 continue
             self.worker.join()
             self.worker = None
+            self._keep_tool_current()
             if event == 'loaded':
                 self.load(*value)
                 if self.result and self.result.room_note:

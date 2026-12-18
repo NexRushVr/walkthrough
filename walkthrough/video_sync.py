@@ -14,6 +14,7 @@ import numpy as np
 
 
 FPS = 60
+NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)  # no console flash under pythonw
 LOCAL_PROTOCOLS = ('-protocol_whitelist', 'file,pipe')
 VIDEO_FORMATS = {'.mp4': 'mov', '.m4v': 'mov', '.mov': 'mov', '.mkv': 'matroska', '.webm': 'matroska'}
 AUDIO_FORMATS = {'.wav': 'wav', '.m4a': 'mov', '.mp3': 'mp3', '.flac': 'flac'}
@@ -114,6 +115,8 @@ def _decode_error(errors):
 def ffmpeg_pipe(command, out, name, *, frame_counts=None, render_error=None, **options):
     # A second pipe can fill up while Python is busy sending or reading frames.
     with tempfile.TemporaryFile(dir=options.get('cwd', out)) as errors:
+        # stderr goes to the log file and FFmpeg writes its outputs to files or pipes, so no console is needed.
+        options.setdefault('creationflags', NO_WINDOW)
         with subprocess.Popen(command, stderr=errors, **options) as proc:
             prefix = ''
             try:

@@ -76,7 +76,8 @@ def preview_command(args, ffmpeg, start, count, frame=None):
 
 
 def upright_frame(args, ffmpeg, start, f):
-    result = subprocess.run(preview_command(args, ffmpeg, start, 1, f), capture_output=True)
+    result = subprocess.run(preview_command(args, ffmpeg, start, 1, f), capture_output=True,
+                            creationflags=replay.NO_WINDOW)
     if result.returncode:
         raise RuntimeError(media_error('FFmpeg', result.returncode, result.stderr, args.out, 'alignment'))
     if len(result.stdout) < WIDTH * HEIGHT * 3:

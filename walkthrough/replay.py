@@ -27,6 +27,8 @@ SCRATCH_BYTES_PER_HOUR = 2.2 * GB
 BELOW_NORMAL = 0x00004000 if os.name == 'nt' else 0
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 RELEASES = 'https://github.com/YusufOzmen01/openhouse/releases'
+REMEMBERED_ALTERNATIVE = 'Choose Search for lhtool automatically to use it.'
+SELECTED_ALTERNATIVE = 'Omit --lhtool, or choose Search for lhtool automatically in the app, to use it.'
 TOOL_HELP = (r'Extract a matching or newer Windows release ZIP and select apps\lhtool.exe '
              f'with --lhtool or Browse. {RELEASES}')
 STEAMVR_MESSAGE = 'SteamVR is running (vrserver.exe). Exit SteamVR before replaying.'
@@ -181,19 +183,21 @@ def _lhtool_in(folder):
     return None
 
 
-def _downloaded_lhtool(downloads):
+def _downloaded_lhtools(downloads):
+    """Every unpacked release in Downloads, newest folder first, without following links."""
     if not _physical_entry(downloads, stat.S_ISDIR):
-        return None
+        return []
     releases = []
     try:
         for folder in downloads.glob('openhouse*'):
             if info := _physical_entry(folder, stat.S_ISDIR):
                 releases.append((info.st_mtime_ns, folder))
     except OSError:
-        return None
+        return []
+    found = []
     for _, folder in sorted(releases, reverse=True):
         if candidate := _lhtool_in(folder):
-            return candidate
+            found.append(candidate)
         extracts = []
         try:
             for nested in folder.iterdir():
@@ -203,18 +207,12 @@ def _downloaded_lhtool(downloads):
             continue
         for _, _, nested in sorted(extracts, reverse=True):
             if candidate := _lhtool_in(nested):
-                return candidate
-    return None
+                found.append(candidate)
+    return found
 
 
-def find_lhtool(explicit: Path | None = None, *, anonymize=False) -> Path:
-    """Use an explicit file or search install locations, PATH, and unpacked Downloads."""
-    if explicit is not None:
-        candidate = local_path(explicit)
-        if candidate.is_file():
-            return candidate
-        raise FileNotFoundError(MISSING_LHTOOL)
-
+def _lhtool_candidates():
+    """Install locations, then PATH, then unpacked Downloads releases. Nothing is launched."""
     local = _local_appdata()
     installs = [local / 'openhouse' / 'package', local / 'openhouse', local / 'Programs' / 'openhouse']
     if home := os.environ.get('OPENHOUSE_HOME'):
@@ -224,6 +222,7 @@ def find_lhtool(explicit: Path | None = None, *, anonymize=False) -> Path:
     candidates = [root / 'apps' / 'lhtool.exe' for root in installs]
     path = os.environ.get('PATH', '')
     entries = [Path(entry.strip('"')) for entry in path.split(os.pathsep) if entry.strip('"')]
+    found = []
     # Python 3.10's shutil.which implicitly adds the current directory on Windows.
     for item in candidates + [entry / 'lhtool.exe' for entry in entries if entry.is_absolute()]:
         try:
@@ -231,15 +230,78 @@ def find_lhtool(explicit: Path | None = None, *, anonymize=False) -> Path:
         except (OSError, ValueError):
             continue
         if candidate.is_file():
+            found.append((candidate, False))
+    try:
+        downloads = local_path(Path.home() / 'Downloads')
+    except (OSError, ValueError, RuntimeError):
+        downloads = None  # an unusable Downloads folder must not hide an installed tool
+    if downloads is not None:
+        found.extend((candidate, True) for candidate in _downloaded_lhtools(downloads))
+    unique, seen = [], set()
+    for candidate, downloaded in found:
+        key = os.path.normcase(str(candidate))
+        if key not in seen:
+            seen.add(key)
+            unique.append((candidate, downloaded))
+    return unique
+
+
+def _rank(index, build, recorded, downloaded):
+    """One order for the automatic search, also shown on the app's Overview.
+
+    Known recording version:
+      0. new enough: an exact version and commit match, then clean builds newest first, then modified newest first;
+      1. unknown versions, in search order;
+      2. known older, newest first. Preflight stops only when this group is picked, so every candidate is older.
+    Unknown recording version (loose recordings, video):
+      0. install locations and PATH, in search order, as before versions were read;
+      1. unpacked Downloads releases with a known version, newest first, clean first;
+      2. unpacked Downloads releases of unknown version, in search order.
+    """
+    newest = tuple(-part for part in build.number) if build.number is not None else ()
+    if recorded.number is None:
+        if not downloaded:
+            return 0, index
+        if build.number is None:
+            return 2, index
+        return 1, newest, int(build.dirty), index
+    if build.number is None:
+        return 1, index
+    if build.number >= recorded.number:
+        exact = (build.number == recorded.number and build.commit and recorded.commit and build.dirty == recorded.dirty
+                 and build.commit[:7].lower() == recorded.commit[:7].lower())
+        return 0, (0 if exact else 1 + build.dirty), newest, index
+    return 2, newest, int(build.dirty), index
+
+
+def select_lhtool(candidates, recorded=None):
+    """Pick from (path, downloaded) candidates without launching any. recorded is a Build or None."""
+    recorded = recorded or Build()
+    ranked = min((_rank(index, lhtool_build(tool), recorded, downloaded), tool, downloaded)
+                 for index, (tool, downloaded) in enumerate(candidates))
+    return ranked[1], ranked[2]
+
+
+def find_lhtool(explicit: Path | None = None, *, anonymize=False, recorded=None) -> Path:
+    """Use an explicit file, or pick among install locations, PATH and unpacked Downloads.
+
+    recorded is the recording's Build (or its X.Y.Z version). See _rank for the order.
+    """
+    if explicit is not None:
+        candidate = local_path(explicit)
+        if candidate.is_file():
             return candidate
+        raise FileNotFoundError(MISSING_LHTOOL)
 
-    downloads = local_path(Path.home() / 'Downloads')
-    if candidate := _downloaded_lhtool(downloads):
-        if not anonymize:
-            print(f'Using lhtool.exe from the unpacked openhouse release at {candidate}', file=sys.stderr)
-        return candidate
-
-    raise FileNotFoundError(MISSING_LHTOOL)
+    candidates = _lhtool_candidates()
+    if not candidates:
+        raise FileNotFoundError(MISSING_LHTOOL)
+    if isinstance(recorded, str):
+        recorded = Build(recorded)
+    candidate, downloaded = select_lhtool(candidates, recorded)
+    if downloaded and not anonymize:
+        print(f'Using lhtool.exe from the unpacked openhouse release at {candidate}', file=sys.stderr)
+    return candidate
 
 
 def _capture_stem(name):
@@ -555,54 +617,144 @@ def _check_steamvr():
         raise SteamVRRunning(STEAMVR_MESSAGE)
 
 
-def _build(tool):
-    """Read release metadata without launching a tool or guessing from folder names."""
+VERSION = r'v?(\d{1,6}\.\d{1,6}\.\d{1,6})(?:-([a-f0-9]{7,40}))?(-dirty)?'
+BUILD_BYTES = 1_000_000
+VERSION_TEXT_BYTES = 4096
+
+
+@dataclass(frozen=True)
+class Build:
+    """Release metadata. A dirty build was compiled from modified sources."""
+    version: str | None = None
+    commit: str | None = None
+    dirty: bool = False
+
+    @property
+    def number(self):
+        return _version_number(self.version)
+
+    def label(self, *, anonymize=False):
+        details = [self.commit[:7]] if self.commit and not anonymize else []
+        if self.dirty:
+            details.append('modified')
+        return (self.version or 'unknown') + (f' ({", ".join(details)})' if details else '')
+
+    def name(self, *, anonymize=False):
+        return f'lhtool {self.label(anonymize=anonymize)}' if self.version else 'lhtool (version unknown)'
+
+
+def _version_number(version):
+    return tuple(map(int, version.split('.'))) if version else None
+
+
+def _read_small(path, limit):
+    """Read a regular file that is not a link, or None when it is missing, linked or larger than limit."""
+    info = _physical_entry(path, stat.S_ISREG)
+    if not info or info.st_size > limit:
+        return None
+    try:
+        with path.open('rb') as stream:
+            data = stream.read(limit + 1)
+    except OSError:
+        return None
+    return data if len(data) <= limit else None
+
+
+def _parse_build(text, commit=None):
+    match = re.fullmatch(VERSION, text.strip(), re.I) if isinstance(text, str) else None
+    if not match:
+        return None
+    if not (isinstance(commit, str) and re.fullmatch('[a-f0-9]{7,40}', commit, re.I)):
+        commit = match[2]
+    return Build(match[1], commit, bool(match[3]))
+
+
+def lhtool_build(tool):
+    """Read release metadata without launching a tool or guessing from folder names.
+
+    BUILD.json beside the tool or above its apps folder comes first. VERSION.txt in the same
+    folders is the fallback when BUILD.json is missing, unreadable or has no usable version.
+    """
     folders = [tool.parent]
     if tool.parent.name.lower() == 'apps':
         folders.append(tool.parent.parent)
     for folder in folders:
-        path = folder / 'BUILD.json'
-        info = _physical_entry(path, stat.S_ISREG)
-        if info and info.st_size < 1_000_000:
-            try:
-                data = json.loads(path.read_bytes())
-            except (ValueError, OSError):
-                continue
-            if isinstance(data, dict):
-                version = re.fullmatch(r'v?(\d{1,6}\.\d{1,6}\.\d{1,6})(?:-([a-f0-9]{7,40}))?',
-                                       str(data.get('version')), re.I)
-                if version:
-                    commit = str(data.get('source_commit', ''))
-                    return version[1], commit if re.fullmatch('[a-f0-9]{7,40}', commit, re.I) else version[2]
-    return None, None
+        data = _read_small(folder / 'BUILD.json', BUILD_BYTES)
+        try:
+            data = json.loads(data) if data is not None else None
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(data, dict) and (build := _parse_build(data.get('version'), data.get('source_commit'))):
+            return build
+    for folder in folders:
+        data = _read_small(folder / 'VERSION.txt', VERSION_TEXT_BYTES)
+        try:
+            lines = data.decode('utf-8-sig').splitlines() if data is not None else []
+        except UnicodeDecodeError:
+            continue
+        first = next((line for line in lines if line.strip()), None)
+        if build := _parse_build(first):
+            return build
+    return Build()
 
 
-def _compare_versions(tool, info, *, anonymize=False):
-    version, build = _build(tool)
-    recorded = commit = None
+def recorded_build(info):
+    """The openhouse version named in a bug report's info.txt, if any."""
     if info:
         with open_text(info) as stream:
-            match = re.search(r'^openhouse\s+v?(\d{1,6}\.\d{1,6}\.\d{1,6})(?:-([a-f0-9]{7,40}))?\b',
+            match = re.search(r'^openhouse\s+v?(\d{1,6}\.\d{1,6}\.\d{1,6})(?:-([a-f0-9]{7,40}))?(-dirty)?\b',
                               stream.read(4096), re.I | re.M)
             if match:
-                recorded, commit = match.groups()
+                return Build(match[1], match[2], bool(match[3]))
+    return Build()
 
-    def label(number, revision):
-        return (number or 'unknown') + (f' ({revision[:7]})' if revision else '')
 
-    description = ('Replay version check' if anonymize else
-                   f'lhtool {label(version, build)} vs recording {label(recorded, commit)}')
-    if not version or not recorded:
+def _automatic_alternative(recorded):
+    """What the automatic search would pick for this recording, or None."""
+    try:
+        candidates = _lhtool_candidates()
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return select_lhtool(candidates, recorded)[0] if candidates else None
+
+
+def _compare_versions(tool, recorded, *, anonymize=False, origin='selected'):
+    """Say before replay whether this tool can be expected to read the recording.
+
+    origin is 'found' (automatic search), 'selected' (--lhtool or Browse) or 'remembered' (the app's stored choice).
+    A tool found automatically that is known to be older stops here: the search already preferred a newer one.
+    One chosen by the person may still read the recording, so it continues with a warning.
+    """
+    build = lhtool_build(tool)
+    description = (f'lhtool {build.label(anonymize=anonymize)} vs recording '
+                   f'{recorded.label(anonymize=anonymize)}')
+    if build.number is None or recorded.number is None:
         return f'{description}. Cannot compare versions. If capture fails, use a matching release. {RELEASES}'
-    if tuple(map(int, version.split('.'))) < tuple(map(int, recorded.split('.'))):
-        recovery = f'This tool is older. {TOOL_HELP}'
-        raise LHToolError(f'{description}. {recovery}', recovery=recovery)
-    if build and commit and build[:7].lower() != commit[:7].lower():
+    if build.number < recorded.number:
+        older = (f'This lhtool ({build.label(anonymize=True)}) is older than the recording '
+                 f'({recorded.label(anonymize=True)}).')
+        if origin != 'found':
+            why = 'it is the remembered lhtool' if origin == 'remembered' else 'you selected it'
+            text = f'{description}. Warning! {older} Replaying anyway because {why}.'
+            alternative = _automatic_alternative(recorded)
+            other = lhtool_build(alternative) if alternative is not None else Build()
+            # The search picks a new enough tool, else one of unknown version, before any older one.
+            if alternative is not None and (other.number is None or other.number >= recorded.number):
+                where = '' if anonymize else f' at {alternative}'
+                use = (REMEMBERED_ALTERNATIVE if origin == 'remembered' else SELECTED_ALTERNATIVE)
+                return f'{text} The automatic search would use {other.name(anonymize=anonymize)}{where}. {use}'
+            return f'{text} If it cannot open the capture, choose a newer one. {TOOL_HELP}'
+        # The search ranks every new enough and every unknown version first, so all found tools are older.
+        recovery = (f'{older} Every lhtool.exe found is older. {TOOL_HELP} '
+                    'To try this one anyway, select it with --lhtool or Browse.')
+        message = recovery if anonymize else f'{description}. {recovery} Found: {tool}'
+        raise LHToolError(message, recovery=recovery)
+    if build.commit and recorded.commit and build.commit[:7].lower() != recorded.commit[:7].lower():
         return f'{description}. Different builds. Check compatibility if replay fails. {RELEASES}'
-    return 'Replay version check passed' if anonymize else description
+    return description
 
 
-def preflight(source, scratch, tool, stage, cancel=None, room_override=None, *, anonymize=False):
+def preflight(source, scratch, tool, stage, cancel=None, room_override=None, *, anonymize=False, remembered=False):
     """Check the selected copies once and pass the measured duration to the replay."""
     _check_steamvr()
     stage('SteamVR is closed. Checking recording and room map', .01)
@@ -624,12 +776,14 @@ def preflight(source, scratch, tool, stage, cancel=None, room_override=None, *, 
                 raise ValueError()
     except ValueError as error:
         raise InputError('Invalid room map. Supply the matching roommap.json from a fresh report.') from error
+    recorded = recorded_build(inputs.info)
+    origin = 'found' if tool is None else 'remembered' if remembered else 'selected'
     try:
-        tool = find_lhtool(tool, anonymize=anonymize)
+        tool = find_lhtool(tool, anonymize=anonymize, recorded=recorded)
     except FileNotFoundError as error:
         raise InputError(MISSING_LHTOOL) from error
-    stage('Replay tool found' if anonymize else f'Replay tool {tool}', .03)
-    stage(_compare_versions(tool, inputs.info, anonymize=anonymize), .04)
+    stage(f'Replay tool {origin}' if anonymize else f'Replay tool {origin}: {tool}', .03)
+    stage(_compare_versions(tool, recorded, anonymize=anonymize, origin=origin), .04)
     stage('Measuring recording duration', .05)
     try:
         duration = capture_duration(inputs.recording, cancel)
@@ -703,7 +857,7 @@ def _last_error_event(stdout):
     return last
 
 
-def _failure_message(stderr, stdout, exit_code, keep_scratch):
+def _failure_message(stderr, stdout, exit_code, keep_scratch, used=None):
     # Universal newlines handle CR progress updates as well as LF and CRLF.
     # Only classify the diagnostic. Even fragments can contain private data.
     # lhtool may put a routine line on stderr and the real error as an ERR event on stdout, so check both.
@@ -718,13 +872,16 @@ def _failure_message(stderr, stdout, exit_code, keep_scratch):
     else:
         message = (f'lhtool stopped with an error (exit {exit_code}). '
                    'Check the recording, room map and openhouse version.')
+    if used:
+        message += f' Used {used}.'
     if keep_scratch:
         message += f' Its log is in {stderr} and stdout.jsonl if you used --keep-scratch.'
     return message
 
 
 def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, progress=None, keep_scratch=False,
-        video_window: tuple[float, float] | None = None, duration=None, room_digest=None) -> ReplayResult:
+        video_window: tuple[float, float] | None = None, duration=None, room_digest=None,
+        anonymize=False) -> ReplayResult:
     """Replay a capture and return its scratch outputs only after the guard passes."""
     _check_steamvr()
     check_cancel(cancel)
@@ -796,11 +953,14 @@ def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, pro
     _check_steamvr()
     check_cancel(cancel)
     if exit_code or not result.trace.is_file() or not result.trace.stat().st_size or not result.roommap.is_file():
-        message = _failure_message(stderr, result.stdout, exit_code, keep_scratch)
+        build = lhtool_build(tool)
+        # The recovery text is shown in anonymous mode: version only, never the hash or the path.
+        used = build.name(anonymize=anonymize) + ('' if anonymize else f' at {tool}')
+        message = _failure_message(stderr, result.stdout, exit_code, keep_scratch, used)
         recovery = None
         if message.startswith(CAPTURE_MESSAGE):
-            recovery = ('Cannot open capture. If lhtool is older, use a version at least as new as the recording. '
-                        f'{TOOL_HELP}')
+            recovery = (f'Cannot open capture with {build.name(anonymize=True)}. If lhtool is older, '
+                        f'use a version at least as new as the recording. {TOOL_HELP}')
         raise LHToolError(message, recovery=recovery)
     return result
 
@@ -810,7 +970,8 @@ def capabilities(lhtool: Path, *, scratch: Path | None = None) -> set[str]:
     tool = Path(lhtool).expanduser().resolve(strict=True)
     directory = _new_scratch(_scratch_location(scratch), 'capabilities-')
     result = subprocess.run(_tool_command(tool) + ['capabilities'], cwd=directory, env=_offline_env(directory),
-                            capture_output=True, text=True, errors='replace', timeout=30, creationflags=BELOW_NORMAL)
+                            capture_output=True, text=True, errors='replace', timeout=30,
+                            creationflags=BELOW_NORMAL | NO_WINDOW)
     if result.returncode == 0:
         try:
             response = json.loads(result.stdout)
