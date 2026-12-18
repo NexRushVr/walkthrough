@@ -164,13 +164,13 @@ For a bug-report zip, whose `info.txt` names the recording's version:
 2. Tools whose version cannot be read, in search order.
 3. Tools known to be older, newest first. The run stops before replay only in this case, when every tool found is older.
 
-For a loose `.lhraw`, a dropped recording and map, or `walkthrough video`, none of which carry a version:
+For a loose `.lhraw`, a dropped recording and map, a zip without a version, or `walkthrough video`, none of which carry a version, Walkthrough first reads the build of your live SteamVR lighthouse driver (see [Side-loaded openhouse builds](#side-loaded-openhouse-builds)). If it is an openhouse driver, Walkthrough guesses that the recording was made with it, says so (*Your SteamVR driver is 1.0.5 (abcdef0); guessing the recording was made with it.*) and puts a tool from exactly that build (same version and build hash) first. Every other tool keeps the order below, because a version number alone cannot tell two builds apart. A driver stamp without a build hash, such as a release, never counts as a build match. A guess never stops a replay: if no tool found is from the driver's build, the run continues and tells you how to add it. The order after that tool, and without an openhouse driver, is:
 
 1. Tools in the openhouse install folders and on `PATH`, in search order.
 2. Extracted releases in Downloads with a readable version, newest first.
 3. Other extracted releases in Downloads, newest folder first.
 
-Search order is the install folders, then `PATH`, then Downloads releases, newest folder first. `walkthrough video` does not compare versions.
+Search order is `OPENHOUSE_HOME`, the install folders, then `PATH`, then Downloads releases, newest folder first. `walkthrough video` reads the version from a bug-report zip's `info.txt` and ranks tools as preflight does, guessing from the driver only when there is none. It does not stop on an older tool.
 
 Version checks happen before replay starts:
 
@@ -178,6 +178,26 @@ Version checks happen before replay starts:
 - **Selected with `--lhtool` or Browse, or remembered by the app:** the run continues with the same warning, since an older tool can sometimes still read a recording. If the automatic search would use a new enough tool, or one whose version cannot be read, the warning names it. Omit `--lhtool`, or choose **Search for lhtool automatically** in the app, to use it. To try a tool that was found automatically anyway, select it with `--lhtool` or Browse.
 
 Different build hashes alone cannot tell which tool is newer. Missing metadata appears as unknown. If you see **Cannot open capture**, the message names the lhtool version that was used. Extract a matching or newer [Windows release](https://github.com/YusufOzmen01/openhouse/releases) and select its tool.
+
+### Side-loaded openhouse builds
+
+If you build openhouse yourself and copy `driver_lighthouse.dll` into `SteamVR\drivers\lighthouse\bin\win64`, the `lhtool.exe` built with it stays in your build folder, where Walkthrough does not look. Keep that `lhtool.exe` and its version file together in one folder and set `OPENHOUSE_HOME` to it. Walkthrough checks that folder first.
+
+```text
+<your folder>\apps\lhtool.exe
+<your folder>\BUILD.json     {"version": "1.0.5-abcdef0"}  or
+<your folder>\VERSION.txt    1.0.5-abcdef0
+```
+
+`BUILD.json` or `VERSION.txt` may also sit in `apps` beside the tool. Copy the `VERSION.txt` from the same build. A build from modified sources ends in `-dirty`, and only a tool of the same build counts as a match. Without a version file, a tool in `OPENHOUSE_HOME`, an install folder or on `PATH` keeps its place in the search, but Walkthrough cannot tell whether it matches your driver and says so: add the version file to make it a match.
+
+Walkthrough reads the driver's build without starting or loading it. It finds SteamVR through `%LOCALAPPDATA%\openvr\openvrpaths.vrpath` (the first `runtime` folder with a lighthouse driver, plus any `external_drivers` folder with one), or through the default Steam folder when that file is missing. In the driver it reads only the `openhouse-version:<version>;` marker that openhouse writes for its installer. Other version-like text in the file belongs to bundled libraries and is ignored. SteamVR's own driver, openhouse drivers older than 1.0.4, stamps that are not a plain version (such as `-local` or `-rc1` builds), network or relative paths, and drivers that name more than one build are treated as "no openhouse driver", and the order above applies. Links inside the SteamVR folder or at the driver file are refused; a linked SteamVR or `openvr` folder on a local disk is followed.
+
+The run and the app's **Overview** then show your driver's version and whether the replay tool is from that build. If none is, you see:
+
+> Your SteamVR driver is 1.0.5 (abcdef0). No lhtool.exe from that build was found. Browse to the lhtool.exe built with it, or set OPENHOUSE_HOME to a folder that has apps\lhtool.exe and the BUILD.json or VERSION.txt from that build.
+
+With `--anonymize`, these messages show versions only, without build hashes or paths.
 
 ### lhtool not found
 
@@ -204,7 +224,7 @@ Reports can include device serials and your room layout. Add `--anonymize` to re
 
 ## Options
 
-- `--lhtool PATH` picks the replay tool. If omitted, Walkthrough checks the openhouse install folders, `PATH`, and extracted openhouse releases in Downloads, and then picks the newest tool that is at least as new as the recording (see above).
+- `--lhtool PATH` picks the replay tool. If omitted, Walkthrough checks `OPENHOUSE_HOME`, the openhouse install folders, `PATH`, and extracted openhouse releases in Downloads, and then picks the newest tool that is at least as new as the recording, or the one built with your SteamVR driver for a recording without a version (see above).
 - `--out DIR` sets the report folder. The default is `<capture-name>-walkthrough`. Use a new folder for each run.
 - `--room PATH` selects a matching map for a loose recording. Zips always use their embedded map.
 - `--scratch-dir DIR` puts temporary copies and replay output on a local drive with enough space. Walkthrough makes its temporary folders private to your account and removes them without following links or junctions. A link found there is removed as a link only. Anything it cannot remove, such as a file another program holds open, stays in place. Either way the run still succeeds, with a note on standard error, or in the desktop app's status line.
@@ -221,7 +241,7 @@ pip install ".[app]"
 walkthrough-app
 ```
 
-Choose **Try the demo**, or open a recording or bug-report zip. The app needs OpenGL 3.3 and uses Microsoft Edge to open reports and create optional PNGs. **Overview** shows which lhtool and version the next replay will use. Without a selected tool, it shows the tool the search picks for a recording without a version, and it checks again when you open a recording and when a job ends. A bug-report zip prefers an exact build match, then the newest unmodified and then the newest modified tool at least as new as its recording, then a tool of unknown version, and stops only if every found tool is older. Choose **Browse for lhtool.exe** to select one. Walkthrough remembers a browsed `lhtool.exe` in `%LOCALAPPDATA%\Walkthrough\settings.json` and checks it again at each start. Choose **Search for lhtool automatically** to go back to the search. With `--anonymize`, the app shows versions but not paths. **Advanced** lets you choose a scratch folder or supply a reflections file. After replay, check **Overview** or select **Open index**.
+Choose **Try the demo**, or open a recording or bug-report zip. The app needs OpenGL 3.3 and uses Microsoft Edge to open reports and create optional PNGs. **Overview** shows which lhtool and version the next replay will use, and, with an openhouse SteamVR driver, the driver's version and whether the tool is from that build. Without a selected tool, it shows the tool the search picks for a recording without a version, and it checks again when you open a recording and when a job ends. A bug-report zip prefers an exact build match, then the newest unmodified and then the newest modified tool at least as new as its recording, then a tool of unknown version, and stops only if every found tool is older. Choose **Browse for lhtool.exe** to select one. Walkthrough remembers a browsed `lhtool.exe` in `%LOCALAPPDATA%\Walkthrough\settings.json` and checks it again at each start. Choose **Search for lhtool automatically** to go back to the search. With `--anonymize`, the app shows versions but not paths. **Advanced** lets you choose a scratch folder or supply a reflections file. After replay, check **Overview** or select **Open index**.
 
 ## Demo pages
 

@@ -6,7 +6,7 @@ import json
 from imgui_bundle import IM_COL32, imgui, implot
 import numpy as np
 
-from walkthrough import role_map, timeline, timeline_page
+from walkthrough import replay, role_map, timeline, timeline_page
 from walkthrough.anonymize import ROOM_DATA
 from walkthrough.findings import CLOCKS, FINDING, PAGES, summarize
 from walkthrough.light_planes import LH2_REQUIRED
@@ -99,6 +99,14 @@ def overview(app):
     imgui.end_disabled()
     if app.tool_info:
         imgui.text_wrapped(app.tool_info)
+        if app.driver_info:
+            # The live SteamVR driver beside the tool. A mismatch is a warning, never a stop.
+            matched = app.driver_info.endswith(replay.DRIVER_MATCH)
+            if not matched:
+                imgui.push_style_color(imgui.Col_.text, theme.WARN)
+            imgui.text_wrapped(app.driver_info)
+            if not matched:
+                imgui.pop_style_color()
     elif app.lhtool:
         imgui.text_wrapped('Replay tool selected' if app.anonymize else f'Replay tool: {app.lhtool}')
     if app.tool_note:

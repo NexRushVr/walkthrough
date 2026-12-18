@@ -34,6 +34,14 @@ TOOL_HELP = (r'Extract a matching or newer Windows release ZIP and select apps\l
 STEAMVR_MESSAGE = 'SteamVR is running (vrserver.exe). Exit SteamVR before replaying.'
 ZIP_READ_ERROR = 'Could not read the bug-report zip. Export it again and retry.'
 MISSING_LHTOOL = f'lhtool.exe was not found. The openhouse installer may not include it. {TOOL_HELP}'
+DRIVER_HELP = (r'Browse to the lhtool.exe built with it, or set OPENHOUSE_HOME to a folder that has '
+               r'apps\lhtool.exe and the BUILD.json or VERSION.txt from that build.')
+DRIVER_MATCH = 'This lhtool is from that build.'
+DRIVER_SAME_VERSION = ('This lhtool is the same version. The driver names no build hash, '
+                       'so Walkthrough cannot tell whether it is the same build.')
+DRIVER_NO_VERSION = 'This lhtool has no version file, so Walkthrough cannot tell whether it matches your driver.'
+VERSION_FILE_HELP = ('Put the BUILD.json or VERSION.txt from the same build beside lhtool.exe, '
+                     'or in the folder above its apps folder.')
 CAPTURE_MESSAGE = ('lhtool could not open the recording. This lhtool may be older than the recording. '
                    'Update openhouse, or pass --lhtool with a newer lhtool.exe.')
 SAVED_ROOM_NOTE = ('Room map: your current saved room, not one stored with this recording. '
@@ -257,6 +265,7 @@ def _rank(index, build, recorded, downloaded):
       0. install locations and PATH, in search order, as before versions were read;
       1. unpacked Downloads releases with a known version, newest first, clean first;
       2. unpacked Downloads releases of unknown version, in search order.
+    With an openhouse driver, select_lhtool puts a tool from exactly the driver's build before this order.
     """
     newest = tuple(-part for part in build.number) if build.number is not None else ()
     if recorded.number is None:
@@ -268,24 +277,38 @@ def _rank(index, build, recorded, downloaded):
     if build.number is None:
         return 1, index
     if build.number >= recorded.number:
-        exact = (build.number == recorded.number and build.commit and recorded.commit and build.dirty == recorded.dirty
-                 and build.commit[:7].lower() == recorded.commit[:7].lower())
-        return 0, (0 if exact else 1 + build.dirty), newest, index
+        return 0, (0 if same_build(build, recorded) else 1 + build.dirty), newest, index
     return 2, newest, int(build.dirty), index
 
 
-def select_lhtool(candidates, recorded=None):
-    """Pick from (path, downloaded) candidates without launching any. recorded is a Build or None."""
+def same_build(build, other):
+    """The same version and commit, both clean or both modified. Never true without a commit on both sides."""
+    return bool(build.number is not None and build.number == other.number and build.commit and other.commit
+                and build.dirty == other.dirty and build.commit[:7].lower() == other.commit[:7].lower())
+
+
+def select_lhtool(candidates, recorded=None, *, driver=None):
+    """Pick from (path, downloaded) candidates without launching any. recorded and driver are Builds or None.
+
+    driver counts only for a recording without a version. Then a tool from exactly the driver's build
+    (same version and commit) comes first, and every other tool keeps the order for an unknown version:
+    a version number alone cannot tell builds apart, and a tool without a version file in OPENHOUSE_HOME,
+    an install folder or on PATH may well be the one built with the driver.
+    """
     recorded = recorded or Build()
-    ranked = min((_rank(index, lhtool_build(tool), recorded, downloaded), tool, downloaded)
-                 for index, (tool, downloaded) in enumerate(candidates))
+    guess = driver if recorded.number is None and driver is not None else None
+    ranked = min(((0 if guess is not None and same_build(build, guess) else 1,
+                   _rank(index, build, recorded, downloaded)), tool, downloaded)
+                 for index, (tool, downloaded) in enumerate(candidates)
+                 for build in (lhtool_build(tool),))
     return ranked[1], ranked[2]
 
 
-def find_lhtool(explicit: Path | None = None, *, anonymize=False, recorded=None) -> Path:
+def find_lhtool(explicit: Path | None = None, *, anonymize=False, recorded=None, driver=None) -> Path:
     """Use an explicit file, or pick among install locations, PATH and unpacked Downloads.
 
-    recorded is the recording's Build (or its X.Y.Z version). See _rank for the order.
+    recorded is the recording's Build (or its X.Y.Z version). driver is the live SteamVR driver's Build,
+    used as a guess only when the recording has no version. See _rank for the order.
     """
     if explicit is not None:
         candidate = local_path(explicit)
@@ -298,7 +321,7 @@ def find_lhtool(explicit: Path | None = None, *, anonymize=False, recorded=None)
         raise FileNotFoundError(MISSING_LHTOOL)
     if isinstance(recorded, str):
         recorded = Build(recorded)
-    candidate, downloaded = select_lhtool(candidates, recorded)
+    candidate, downloaded = select_lhtool(candidates, recorded, driver=driver)
     if downloaded and not anonymize:
         print(f'Using lhtool.exe from the unpacked openhouse release at {candidate}', file=sys.stderr)
     return candidate
@@ -698,15 +721,242 @@ def lhtool_build(tool):
     return Build()
 
 
+def _info_build(text):
+    match = re.search(r'^openhouse\s+v?(\d{1,6}\.\d{1,6}\.\d{1,6})(?:-([a-f0-9]{7,40}))?(-dirty)?\b',
+                      text, re.I | re.M)
+    return Build(match[1], match[2], bool(match[3])) if match else Build()
+
+
 def recorded_build(info):
     """The openhouse version named in a bug report's info.txt, if any."""
     if info:
         with open_text(info) as stream:
-            match = re.search(r'^openhouse\s+v?(\d{1,6}\.\d{1,6}\.\d{1,6})(?:-([a-f0-9]{7,40}))?(-dirty)?\b',
-                              stream.read(4096), re.I | re.M)
-            if match:
-                return Build(match[1], match[2], bool(match[3]))
+            return _info_build(stream.read(4096))
     return Build()
+
+
+def source_build(source):
+    """The version a recording source names without extracting it: a bug-report zip's info.txt, else unknown.
+
+    For callers that pick a tool before intake, such as video. Reads at most 4096 bytes of one member.
+    An unreadable zip gives unknown here; intake reports it properly later.
+    """
+    if not isinstance(source, Path) or source.suffix.lower() != '.zip':
+        return Build()
+    try:
+        with zipfile.ZipFile(source) as archive:
+            members = [item for item in archive.infolist() if item.filename == 'info.txt' and not item.is_dir()]
+            if len(members) != 1:
+                return Build()
+            with archive.open(members[0]) as stream:
+                data = stream.read(4096)
+    except (zipfile.BadZipFile, OSError, EOFError, RuntimeError, ValueError, zlib.error):
+        return Build()
+    utf16 = data[:2] in (b'\xff\xfe', b'\xfe\xff')
+    return _info_build(data.decode('utf-16' if utf16 else 'utf-8-sig', errors='replace'))
+
+
+# The live SteamVR lighthouse driver. openhouse drivers since 1.0.4 carry "openhouse-version:<version>;" as a
+# plain string, the marker openhouse's own installer reads. Other X.Y.Z-<hex> text in the file belongs to
+# vendored libraries and is never used. A driver built with debug information can be about 150 MB.
+DRIVER_MARKER = b'openhouse-version:'
+DRIVER_STAMP = re.compile(re.escape(DRIVER_MARKER) + rb'([^;\x00]{1,31});')
+DRIVER_BYTES = 512 * 2 ** 20
+DRIVER_CHUNK = 1 << 20
+VRPATHS_BYTES = 1_000_000
+DRIVER_FILE = ('bin', 'win64', 'driver_lighthouse.dll')
+_driver_cache = {}
+
+
+def _steam_default():
+    """SteamVR's default install folder, used only when openvrpaths.vrpath is missing."""
+    base = os.environ.get('ProgramFiles(x86)')
+    return Path(base) / 'Steam' / 'steamapps' / 'common' / 'SteamVR' if base else None
+
+
+def _vrpaths():
+    """The runtime and external_drivers lists of openvrpaths.vrpath, or None when that file is missing.
+
+    A linked, oversized, unreadable or malformed file gives empty lists: it exists, so the default
+    Steam folder is not tried instead.
+    """
+    path = _local_appdata() / 'openvr' / 'openvrpaths.vrpath'
+    try:
+        local_path(path)  # refuse a network LOCALAPPDATA before probing it
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RuntimeError):
+        return [], []
+    data = _read_small(path, VRPATHS_BYTES)
+    try:
+        data = json.loads(data.decode('utf-8-sig')) if data is not None else None
+    except (ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict):
+        return [], []
+
+    def strings(key):
+        items = data.get(key)
+        return [item for item in items if isinstance(item, str) and item][:64] if isinstance(items, list) else []
+
+    return strings('runtime'), strings('external_drivers')
+
+
+def _driver_in(root, parts):
+    """root/parts as a plain file below a local absolute root, with no link below the root, or None."""
+    absolute = PureWindowsPath(root).is_absolute() if os.name == 'nt' else Path(root).is_absolute()
+    if '\0' in root or not absolute:
+        return None  # relative or drive-relative: never resolved against the current folder
+    try:
+        folder = local_path(root)  # refuses UNC and mapped network drives before any probe
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if not _physical_entry(folder, stat.S_ISDIR):
+        return None
+    for part in parts[:-1]:
+        folder = folder / part
+        if not _physical_entry(folder, stat.S_ISDIR):
+            return None
+    path = folder / parts[-1]
+    return path if _physical_entry(path, stat.S_ISREG) else None
+
+
+def _driver_files():
+    """Lighthouse driver files SteamVR may load. Never launches or loads anything.
+
+    Links inside the SteamVR folder or at the driver file are refused. A linked SteamVR or openvr folder
+    on a local disk is followed, as for any other local path; network paths are refused before any probe.
+
+    The first runtime folder in openvrpaths.vrpath that holds the driver, as openhouse's installer looks,
+    then every registered external driver folder that holds one. The default Steam folder only when
+    openvrpaths.vrpath is missing.
+    """
+    found = _vrpaths()
+    if found is None:
+        default = _steam_default()
+        runtimes, externals = ([str(default)] if default else []), []
+    else:
+        runtimes, externals = found
+    files = []
+    for root in runtimes:
+        if path := _driver_in(root, ('drivers', 'lighthouse', *DRIVER_FILE)):
+            files.append(path)
+            break
+    files.extend(path for root in externals if (path := _driver_in(root, DRIVER_FILE)))
+    return files
+
+
+def _driver_stamps(path):
+    """The distinct openhouse version markers in one driver file, or None when it cannot be read in full."""
+    info = _physical_entry(path, stat.S_ISREG)
+    if not info or info.st_size > DRIVER_BYTES:
+        return None
+    key = (os.path.normcase(str(path)), file_signature(info))
+    if key in _driver_cache:
+        return _driver_cache[key]
+    stamps, tail, total = set(), b'', 0
+    try:
+        with path.open('rb') as stream:
+            while chunk := stream.read(DRIVER_CHUNK):
+                total += len(chunk)
+                if total > DRIVER_BYTES:
+                    return None
+                data = tail + chunk
+                at = data.find(DRIVER_MARKER)
+                while at != -1:
+                    if match := DRIVER_STAMP.match(data, at):
+                        stamps.add(match[1])
+                    at = data.find(DRIVER_MARKER, at + 1)
+                # Keep enough to find a marker and value that straddle two chunks.
+                tail = data[-(len(DRIVER_MARKER) + 32):]
+    except OSError:
+        return None
+    if len(_driver_cache) > 16:
+        _driver_cache.clear()
+    _driver_cache[key] = frozenset(stamps)
+    return _driver_cache[key]
+
+
+def _parse_driver_stamp(raw):
+    try:
+        text = raw.decode('ascii')
+    except UnicodeDecodeError:
+        return None
+    match = re.fullmatch(VERSION, text)  # lower-case hex, as openhouse writes it; no v prefix
+    return Build(match[1], match[2], bool(match[3])) if match and not text.startswith('v') else None
+
+
+def live_driver_build():
+    """The openhouse build of the live SteamVR lighthouse driver, or None.
+
+    None for a stock (non-openhouse) driver, an openhouse driver older than the marker, no driver, or
+    any doubt: a marker that is not a plain version, or several drivers or markers naming different builds.
+    """
+    builds = set()
+    try:
+        files = _driver_files()
+    except (OSError, ValueError, RuntimeError):
+        return None
+    for path in files:
+        stamps = _driver_stamps(path)
+        for raw in stamps or ():
+            build = _parse_driver_stamp(raw)
+            if build is None:
+                return None
+            builds.add(build)
+    return builds.pop() if len(builds) == 1 else None
+
+
+def driver_guess_text(driver, *, anonymize=False):
+    return f'Your SteamVR driver is {driver.label(anonymize=anonymize)}; guessing the recording was made with it.'
+
+
+def driver_note(tool, driver, *, anonymize=False, origin='found'):
+    """Whether the tool is from the live driver's build, and what to do if not. None without an openhouse driver.
+
+    origin is 'found', 'selected' or 'remembered', as in _compare_versions. A build match needs a commit on
+    both sides (same_build). A driver stamp without a commit (a release) can only be the same version. A tool
+    without a version file cannot be compared at all, and the note says how to add one. An automatic pick
+    that is not from the driver's build means no found tool is: select_lhtool puts such a tool first.
+    Anonymous text has versions only: no hashes, no paths.
+    """
+    if driver is None:
+        return None
+    head = f'Your SteamVR driver is {driver.label(anonymize=anonymize)}.'
+    if tool is None:
+        return f'{head} No lhtool.exe was found. {DRIVER_HELP} {TOOL_HELP}'
+    try:
+        build = lhtool_build(local_path(tool))
+    except (OSError, ValueError, RuntimeError):
+        build = Build()
+    if same_build(build, driver):
+        return f'{head} {DRIVER_MATCH}'
+    if not driver.commit:
+        if build.number is not None and build.number == driver.number:
+            if build.dirty == driver.dirty:
+                return f'{head} {DRIVER_SAME_VERSION}'
+            modified = 'the driver' if driver.dirty else 'this lhtool'
+            return f'{head} This lhtool is the same version, but only {modified} is modified. {DRIVER_HELP}'
+        if build.number is not None:
+            return f'{head} This lhtool is another version. {DRIVER_HELP}'
+        return f'{head} {DRIVER_NO_VERSION} {VERSION_FILE_HELP}'
+    alternative = ''
+    if origin != 'found':
+        try:
+            found = _lhtool_candidates()
+        except (OSError, ValueError, RuntimeError):
+            found = []
+        match = select_lhtool(found, driver=driver)[0] if found else None
+        if match is not None and same_build(lhtool_build(match), driver):
+            name = lhtool_build(match).name(anonymize=anonymize) + ('' if anonymize else f' at {match}')
+            use = REMEMBERED_ALTERNATIVE if origin == 'remembered' else SELECTED_ALTERNATIVE
+            alternative = f' The automatic search would use {name}, built with it. {use}'
+    if build.number is None:
+        return f'{head} {DRIVER_NO_VERSION} {VERSION_FILE_HELP}{alternative}'
+    if alternative:
+        return f'{head} This lhtool is not from that build.{alternative}'
+    return f'{head} No lhtool.exe from that build was found. {DRIVER_HELP}'
 
 
 def _automatic_alternative(recorded):
@@ -778,12 +1028,21 @@ def preflight(source, scratch, tool, stage, cancel=None, room_override=None, *, 
         raise InputError('Invalid room map. Supply the matching roommap.json from a fresh report.') from error
     recorded = recorded_build(inputs.info)
     origin = 'found' if tool is None else 'remembered' if remembered else 'selected'
+    # Only a recording without a version reads the live driver. Its build is a guess, so it ranks the
+    # tools but never stops the replay the way a known recording version can.
+    driver = live_driver_build() if recorded.number is None else None
+    if driver is not None:
+        stage(driver_guess_text(driver, anonymize=anonymize), .03)
     try:
-        tool = find_lhtool(tool, anonymize=anonymize, recorded=recorded)
+        tool = find_lhtool(tool, anonymize=anonymize, recorded=recorded, driver=driver)
     except FileNotFoundError as error:
+        if driver is not None and tool is None:
+            raise InputError(driver_note(None, driver, anonymize=anonymize)) from error
         raise InputError(MISSING_LHTOOL) from error
     stage(f'Replay tool {origin}' if anonymize else f'Replay tool {origin}: {tool}', .03)
     stage(_compare_versions(tool, recorded, anonymize=anonymize, origin=origin), .04)
+    if driver is not None:
+        stage(driver_note(tool, driver, anonymize=anonymize, origin=origin), .04)
     stage('Measuring recording duration', .05)
     try:
         duration = capture_duration(inputs.recording, cancel)

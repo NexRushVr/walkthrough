@@ -91,7 +91,7 @@ def test_repeat_export_gives_new_folder_example_before_replay(tmp_path, name, mo
     monkeypatch.setattr(video.replay, '_check_steamvr', lambda: None)
     monkeypatch.setattr(video, 'tools', lambda _: (None, None))
     monkeypatch.setattr(video, 'probe', lambda *a, **kw: (600, True))
-    monkeypatch.setattr(video.replay, 'find_lhtool', lambda _: None)
+    monkeypatch.setattr(video.replay, 'find_lhtool', lambda *a, **kw: None)
     monkeypatch.setattr(video.replay, 'intake', lambda *a, **kw: pytest.fail('unexpected replay'))
     assert cli.main(['video', str(tmp_path/'take.mp4'), '--recording', str(tmp_path/'report.zip'),
                      '--style', 'overlay', '--guided', '--out', str(tmp_path),
@@ -1234,6 +1234,7 @@ def test_panel_assets_bundled():
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='The video beta uses Edge on Windows')
+@pytest.mark.installed_programs
 def test_edge_offline_panel(tmp_path):
     pytest.importorskip('playwright.sync_api')
     from walkthrough.video_render import draw

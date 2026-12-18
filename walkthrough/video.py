@@ -247,10 +247,20 @@ def _run(args):
     total, audio = probe(ffprobe, args.video, out=out)
     if args.audio:
         probe(ffprobe, args.audio, 'audio', out=out)
+    # As in preflight: a zip's own version ranks the tools. Without one, the live driver's build is the guess.
+    # Video does not compare versions or stop on an older tool.
+    recorded = replay.source_build(args.recording)
+    driver = replay.live_driver_build() if recorded.number is None else None
+    if driver is not None:
+        print(replay.driver_guess_text(driver), flush=True)
     try:
-        lhtool = replay.find_lhtool(args.lhtool)
+        lhtool = replay.find_lhtool(args.lhtool, recorded=recorded, driver=driver)
     except FileNotFoundError as error:
+        if driver is not None and args.lhtool is None:
+            raise ValueError(replay.driver_note(None, driver)) from error
         raise ValueError(replay.MISSING_LHTOOL) from error
+    if driver is not None:
+        print(replay.driver_note(lhtool, driver, origin='found' if args.lhtool is None else 'selected'), flush=True)
     sources.add(lhtool=lhtool)
     start, end, first, last = ranges(args, total)
     video_time = video_sync.clock(args.video, args.video_start, 'video')

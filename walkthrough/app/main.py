@@ -148,6 +148,7 @@ class App:
         self.lhtool_remembered = False  # loaded from settings rather than browsed in this session
         self.tool_path = None  # the tool the Overview names
         self.tool_info = None
+        self.driver_info = None  # the live SteamVR driver's build and whether the tool matches it
         self.tool_note = None
         if settings is not None:
             remembered = load_settings(settings).get('lhtool')
@@ -384,10 +385,15 @@ class App:
     def refresh_tool(self):
         """Name the tool the next replay will use. Reads release metadata only and never launches it.
 
-        The automatic pick comes from the same function as preflight, for a recording of unknown version.
+        The automatic pick comes from the same function as preflight, for a recording of unknown version:
+        the live SteamVR driver's build is the guess when it is an openhouse driver.
         """
         private = not self.anonymize
         self.tool_path = None
+        # The live SteamVR driver, shown beside the tool. It is also the guessed build for a recording
+        # without a version, so the automatic pick here is the one preflight makes for such a recording.
+        driver = replay.live_driver_build()
+        self.driver_info = None
         if self.lhtool is not None:
             kind = 'remembered' if self.lhtool_remembered else 'selected'
             try:
@@ -397,17 +403,20 @@ class App:
                 name = replay.Build().name()
             self.tool_path = self.lhtool
             self.tool_info = f'Replay tool ({kind}): {name}' + (f' at {self.lhtool}' if private else '')
+            self.driver_info = replay.driver_note(self.lhtool, driver, anonymize=not private, origin=kind)
             return
         try:
             count = len(replay._lhtool_candidates())
-            tool = replay.find_lhtool(anonymize=True)
+            tool = replay.find_lhtool(anonymize=True, driver=driver)
         except FileNotFoundError:
             self.tool_info = 'Replay tool: no lhtool.exe found. Browse for lhtool.exe from an openhouse release.'
+            self.driver_info = replay.driver_note(None, driver, anonymize=not private)
             return
         except (OSError, ValueError, RuntimeError):
             self.tool_info = 'Replay tool: the search failed. Browse for lhtool.exe from an openhouse release.'
             return
         self.tool_path = tool
+        self.driver_info = replay.driver_note(tool, driver, anonymize=not private)
         name = replay.lhtool_build(tool).name(anonymize=not private)
         found = 'found' if count == 1 else f'1 of {count} found'
         self.tool_info = (f'Replay tool ({found}): {name}' + (f' at {tool}' if private else '') +
