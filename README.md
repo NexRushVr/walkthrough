@@ -215,9 +215,12 @@ Choose **Try the demo**, or open a recording or bug-report zip. The app needs Op
 | **[Base-station coverage](docs/images/base-station-coverage.png)** | **[3D room](docs/images/room-3d.png)** |
 | ![Base-station coverage for the synthetic session](docs/images/base-station-coverage.png) | ![3D paths, optical shadows and radio loss in the synthetic room](docs/images/room-3d.png) |
 
-## Beta 4
+## Beta 4 (0.2.0b4)
 
-- Add a [live tracking panel to OBS](docs/live-overlay.md), turn it for sideways cameras and hide base stations you have not seen this session.
+- Add a [live tracking panel to OBS](docs/live-overlay.md) in the new **Live overlay** tab. Turn it for sideways cameras and hide base stations you have not seen this session.
+- Pick an `lhtool.exe` at least as new as the recording when several are found, name the version used in every check and failure, and remember the tool you choose in the app. Versions ending in `-dirty` are read as modified builds.
+- Keep console windows hidden when the desktop app runs lhtool and other tools.
+- Make temporary folders private to your account and remove them without following links or junctions.
 
 ## Beta 3 (0.2.0b3)
 
