@@ -47,6 +47,14 @@ python -m walkthrough demo --out demo-report --open-index
 
 In the five-minute demo, Tracker 11 on the right foot loses tracking for four seconds at 120 seconds. The loss row shows 451 recorded sweeps in complete bins. Compare Tracker 10 on the left foot in **Laser planes**. Only the right foot shows a split on channel 1. Both observations are planted. The split alone cannot explain the loss. The wireless map uses the full simulated route, including the gap in the replay path.
 
+## Connect an AI client
+
+From the source folder containing `pyproject.toml`, run `python -m pip install ".[mcp]"`.
+Then start `walkthrough mcp` through your stdio client.
+The optional server offers offline reports, comparisons and the 21 analysis prompts. It runs without a local model.
+Results hide identifiers by default. Your client may send them to its model provider.
+See [MCP setup, allowed folders and privacy](docs/mcp.md).
+
 ## Keep and compare sessions
 
 Catalog a closed recording or zip from PowerShell without replaying it. Use **Sessions** in the desktop app to browse the catalog and compare linked reports. The tab reads the catalog only when you ask.

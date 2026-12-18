@@ -1,0 +1,1038 @@
+"""Local stdio adapter. Only the person launching the server can grant roots or select a replay tool."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+from dataclasses import asdict, dataclass, field
+from functools import wraps
+from inspect import signature
+from io import TextIOWrapper
+import json
+import math
+import os
+from pathlib import Path, PureWindowsPath
+import re
+import shutil
+import stat
+import sys
+import tempfile
+from threading import Event, Lock, local
+import time
+from typing import Annotated, Literal
+from uuid import uuid4
+
+import anyio
+import numpy as np
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.stdio import stdio_server
+from mcp.types import CallToolResult, TextContent
+from pydantic import ConfigDict, Field, ValidationError, create_model
+
+from . import ab, anonymize, catalog, cli, compare, demo, findings, inventory, replay, report
+from . import timeline as activity, trim as cutting
+from .report import REPORTS
+
+
+Section = Literal['body_roles', 'loss_map', 'occlusion_map', 'light_planes', 'driver_log', 'timeline']
+# Keep indices and recording microseconds within the exact JSON client integer range.
+Index = Annotated[int, Field(ge=1, le=2**53 - 1)]
+Seconds = Annotated[float, Field(ge=0, le=(2**53 - 1) / 1e6, allow_inf_nan=False)]
+REFUSED = 'Use a physical local path inside the allowed roots. Outputs must be under the output root.'
+CLIPS = ('Write trims inside the clips folder of the output root, for example out=clips/new.zip, '
+         'or out=clips/run1 with active_only.')
+MOVED = 'An output or working folder moved or became a link during the job. Nothing was published there.'
+UNVERIFIABLE = ('Unverifiable catalog. The catalog folder or sessions.json is a link, junction or hard link, '
+                'or lies outside the output root. Ask the person running the server to check it.')
+ANONYMIZED = ('An anonymized report cannot be linked to the catalog. Link a private report built while the server '
+              'runs with --show-identifiers, or by walkthrough run without --anonymize.')
+GENERIC = 'Invalid input or analysis failed. Check the arguments and rebuild incomplete reports.'
+# The server's own messages. They name no path, recording or device.
+FIXED = {REFUSED, CLIPS, MOVED, UNVERIFIABLE, ANONYMIZED, GENERIC}
+MODE = {True: 'anonymized', False: 'show-identifiers'}
+SHARED = 'Shared session'
+
+if os.name == 'nt':
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    _kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    _kernel32.CreateFileW.restype = wintypes.HANDLE
+    _kernel32.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                      wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    _kernel32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    _kernel32.GetFinalPathNameByHandleW.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
+    _kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    _kernel32.SetStdHandle.argtypes = (wintypes.DWORD, wintypes.HANDLE)
+    _INVALID = wintypes.HANDLE(-1).value
+    # FILE_LIST_DIRECTORY, shared for reading and writing but not for deletion. A handle with attribute
+    # access only would not block a rename. OPEN_EXISTING, backup semantics, and never follow a final link.
+    PIN = dict(access=0x1, share=0x1 | 0x2, disposition=3, flags=0x02000000 | 0x00200000)
+
+
+@contextmanager
+def _pinned(folder):
+    """On Windows, nothing can rename, remove or replace the folder or any of its parents while it is open."""
+    if os.name != 'nt':
+        yield None
+        return
+    handle = _kernel32.CreateFileW(str(folder), PIN['access'], PIN['share'], None, PIN['disposition'],
+                                   PIN['flags'], None)
+    if handle in (None, _INVALID):
+        raise replay.InputError(MOVED)
+    try:
+        yield handle
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+def _final(handle):
+    buffer = ctypes.create_unicode_buffer(32768)
+    size = _kernel32.GetFinalPathNameByHandleW(handle, buffer, len(buffer), 0)
+    text = buffer.value
+    if not size or size >= len(buffer) or not text.startswith('\\\\?\\') or text.startswith('\\\\?\\UNC\\'):
+        raise replay.InputError(MOVED)
+    return Path(text[4:])
+
+
+def _plain_tree(folder):
+    """Refuse any link or junction below a working folder, without following one."""
+    pending = [folder]
+    while pending:
+        try:
+            entries = list(os.scandir(pending.pop()))
+        except (FileNotFoundError, NotADirectoryError):
+            continue  # Library code removed its own temporary folder.
+        for entry in entries:
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise replay.InputError(MOVED)
+            if stat.S_ISDIR(info.st_mode):
+                pending.append(entry.path)
+
+
+class Watch:
+    """A cancel callback for library code that also checks every folder it writes into, on every poll.
+
+    Library code polls cancel before each chunk it copies, each replay second, and right before each
+    rename that publishes a clip. A failed check stops the job there, through the library's own rollback.
+    """
+    def __init__(self, *checks, cancel=None):
+        self.checks = checks
+        self.cancel = cancel
+        self.moved = False
+
+    def __call__(self):
+        if self.cancel is not None and self.cancel():
+            return True
+        if not self.moved:
+            try:
+                for check in self.checks:
+                    check()
+            except (replay.InputError, OSError):
+                self.moved = True
+        return self.moved
+
+    def progress(self, *_):
+        replay.check_cancel(self)
+
+    @contextmanager
+    def stopping(self):
+        try:
+            yield
+        except replay.RunCancelled:
+            if self.moved:
+                raise replay.InputError(MOVED) from None
+            raise
+
+
+def _physical(path):
+    """Reject links before resolve(), including dangling links above a new destination."""
+    if (not path.is_absolute() or '..' in path.parts or path.anchor.startswith(('\\\\', '//'))
+            or any(':' in part or part.endswith((' ', '.')) or Path(part).is_reserved()
+                   for part in path.parts[1:]) or replay._remote_drive(path)):
+        raise replay.InputError(REFUSED)
+    for item in (*reversed(path.parents), path):
+        try:
+            info = item.lstat()
+        except FileNotFoundError:
+            break
+        if (stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))):
+            raise replay.InputError(REFUSED)
+    return path.resolve()
+
+
+class Paths:
+    def __init__(self, args):
+        self.out = _physical((args.output_root or catalog.default_folder().parent).absolute())
+        self.roots = [self.out, *(_physical(p.absolute()) for p in args.root)]
+        if any(not p.is_dir() for p in self.roots[1:]):
+            raise replay.InputError('Choose existing input directories.')
+        self.tool = _physical(args.lhtool.absolute()) if args.lhtool else None
+        protected = [replay._real_room(), replay._local_appdata() / 'openhouse', replay._local_appdata() / 'openvr']
+        protected.extend(Path(os.environ[k]) / suffix for k, suffix in (
+            ('LH_STEAM_ROOT', 'config'), ('LH_STEAM_CONFIG_DIR', ''), ('STEAMVR_PATH', 'config'),
+            ('ProgramFiles', 'Steam/config'), ('ProgramFiles(x86)', 'Steam/config')) if os.environ.get(k))
+        if any(self.out.is_relative_to(root.absolute()) for root in protected):
+            raise replay.InputError('Select an output folder outside live data directories.')
+        self.out.mkdir(parents=True, exist_ok=True)
+        # The catalog module's own writer checks this folder on every change.
+        self.catalog = self.out / 'catalog'
+        self.clips = self.out / 'clips'
+        self.scratch = self.out  # serve() moves working files into its own held folder
+
+    def check(self, name, *, output=False):
+        # Reject Windows namespaces and traversal on every host before probing any paths.
+        raw = os.fspath(name)
+        if not raw or len(raw) > 32767 or '\0' in raw:
+            raise replay.InputError(REFUSED)
+        windows = PureWindowsPath(raw)
+        if (raw.startswith(('\\\\', '//')) or '..' in windows.parts
+                or (os.name != 'nt' and (windows.drive or '\\' in raw))):
+            raise replay.InputError(REFUSED)
+        path = Path(name)
+        if not path.is_absolute():
+            if path.anchor:
+                raise replay.InputError(REFUSED)
+            path = self.out / path
+        roots = [self.out] if output else self.roots
+        if not any(path.is_relative_to(root) for root in roots):
+            raise replay.InputError(REFUSED)
+        resolved = _physical(path)
+        if not any(resolved.is_relative_to(root) for root in roots):
+            raise replay.InputError(REFUSED)
+        return resolved
+
+    @contextmanager
+    def hold(self, folder):
+        """Keep an output folder in place while writing into it. The result checks it again when called."""
+        folder = Path(folder)
+        with _pinned(folder) as handle:
+            def verify():
+                if (self.check(folder, output=True) != folder or not folder.is_dir()
+                        or handle is not None and _final(handle) != folder):
+                    raise replay.InputError(MOVED)
+
+            verify()
+            yield verify
+
+    @contextmanager
+    def folder(self, path):
+        """Create a folder under the output root one level at a time, each inside a held, checked parent.
+
+        Folders created here are taken away again if they are still empty at the end.
+        """
+        path = self.check(path, output=True)
+        created = []
+        try:
+            with ExitStack() as stack:
+                current = self.out
+                verify = stack.enter_context(self.hold(current))
+                for part in path.relative_to(self.out).parts:
+                    current /= part
+                    try:
+                        current.mkdir()
+                        created.append(current)
+                    except FileExistsError:
+                        pass
+                    verify = stack.enter_context(self.hold(current))
+                yield verify
+        finally:
+            for item in reversed(created):
+                try:
+                    item.rmdir()
+                except OSError:
+                    break
+
+    @contextmanager
+    def work(self):
+        """A private working folder under the held server scratch, checked for links below it."""
+        with tempfile.TemporaryDirectory(prefix='work-', dir=self.scratch) as name, self.hold(name) as verify:
+            folder = Path(name)
+
+            def check():
+                verify()
+                _plain_tree(folder)
+
+            yield folder, check
+
+    def clip(self, out):
+        """Trims go only to new names inside clips/, never beside the catalog or at the top of the output root."""
+        target = self.check(out, output=True)
+        if target == self.clips or not target.is_relative_to(self.clips):
+            raise replay.InputError(CLIPS)
+        if target.exists() or target.is_symlink():
+            raise FileExistsError()
+        return target
+
+    def granted(self, value):
+        """Lexical only. A stored catalog path never extends a grant, so one outside the roots is never probed."""
+        path = Path(value)
+        return path.is_absolute() and '..' not in path.parts and any(path.is_relative_to(r) for r in self.roots)
+
+    def executable(self):
+        replay._check_steamvr()
+        if not self.tool or _physical(self.tool) != self.tool or not self.tool.is_file():
+            raise replay.InputError('Start the server with --lhtool pointing to a trusted offline replay tool.')
+        return self.tool
+
+    def capture(self, source, room, *, allow_missing_map=False):
+        """Validate the entire search performed by replay.intake, including implicit log siblings."""
+        path = self.check(source)
+        if room is not None:
+            room = self.check(room)
+            if not room.is_file():
+                raise replay.InputError('Missing room override. Select the matching roommap.json.')
+        if not path.is_file():
+            raise FileNotFoundError()
+        if path.suffix.lower() == '.zip':
+            if room is not None:
+                raise replay.InputError('A zip uses its embedded room map.')
+            return path, None
+        stem = replay._capture_stem(path.name)
+        if not stem:
+            raise replay.InputError('Select a closed .lhraw, .lhraw.gz or report zip.')
+        folder = path.parent
+        logs = [folder / (stem + '.driver.jsonl.gz'), folder / 'vrserver.txt', folder / 'steamvr' / 'vrserver.txt']
+        maps = [folder / 'roommap.json', folder / 'config' / 'roommap.json']
+        if folder.name.lower() == 'recording':
+            logs.append(folder.parent / 'steamvr' / 'vrserver.txt')
+            maps.append(folder.parent / 'config' / 'roommap.json')
+        for candidate in [*logs, folder / 'info.txt']:
+            self.check(candidate)
+        selected = room or next((p for p in map(self.check, maps) if p.is_file()), None)
+        if not selected and not allow_missing_map:
+            raise replay.InputError('Supply a matching copied roommap.json or a zip with an embedded map.')
+        return path, selected
+
+    def report_path(self, folder):
+        path = self.check(folder)
+        for name in sorted(inventory.DATA):
+            self.check(path / name)
+        return path
+
+
+class _Call(local):
+    """Names one tool call must never echo in an anonymous error: its device arguments and private rosters."""
+    def __init__(self):
+        self.names = set()
+
+
+_CALL = _Call()
+
+
+def _names(arguments):
+    # Paths are covered by the separator and drive rules. A bare file name is not a device name.
+    names = set()
+    for key in ('mappings', 'roles'):
+        for item in arguments.get(key) or ():
+            if isinstance(item, str):
+                names.update(part.strip() for part in re.split('[:=]', item))
+    return names
+
+
+def _roster(data, names):
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if key in ('devices', 'receivers', 'stations', 'bases') and isinstance(value, dict):
+                names.update(name for name in value if isinstance(name, str) and len(name) >= 3)
+            elif key in ('device', 'serial', 'receiver', 'station', 'recording') and isinstance(value, str):
+                names.add(value)
+            _roster(value, names)
+    elif isinstance(data, list):
+        for item in data:
+            _roster(item, names)
+
+
+@dataclass
+class Snapshot:
+    private: list
+    reports: list
+    timeline: dict | None
+
+
+def _snapshot(directory, anonymous):
+    """Copy the data files, then apply the report_set rules and, if anonymous, the CLI's file-mode anonymizer."""
+    with tempfile.TemporaryDirectory(prefix='walkthrough-mcp-') as work:
+        staging = Path(work)
+        for name in sorted(inventory.DATA):
+            source = directory / name
+            if replay._physical_entry(source, stat.S_ISREG):
+                shutil.copyfile(source, staging / name)
+            elif source.exists() or source.is_symlink():
+                raise report.OldReport()
+        # Session IDs, schema and the Timeline rule apply to the snapshot actually served.
+        private = inventory.report_set(staging)
+        _roster(private, _CALL.names)
+        reports = private
+        if anonymous:
+            # As in run --anonymize and Share: roster names get fresh aliases, and only stamped files whose
+            # digest still verifies keep their labels. apply() ends with its own identifier sweep.
+            anonymize.apply(staging, {}, shared_recording=SHARED)
+            for path in sorted(staging.iterdir()):
+                if anonymize.SERIAL.search(path.read_text(encoding='utf-8', errors='replace')):
+                    raise replay.InputError('A device or receiver identifier remains. Rebuild the report.')
+            reports = inventory.report_set(staging)
+        return Snapshot(private, reports, report.load_timeline(staging))
+
+
+# The shared modules word some messages for the CLI. Name the MCP parameters and the server's own launch
+# options instead. The catalog folder follows --output-root, so only the person running the server can move it.
+WORDING = [
+    (replay.TOOL_HELP, 'Ask the person running the server to start it with --lhtool set to lhtool.exe from a '
+                       'matching or newer Windows release. ' + replay.RELEASES),
+    ('Choose a new folder with --out.', 'Choose a new name for out.'),
+    ('Supply --map "A:device=B:device" or --confirm-role ROLE.',
+     'Supply mappings such as A:device=B:device, or a unique body role in roles.'),
+    ('Use --map "A:device=B:device" for each pair.', 'Write each entry of mappings as A:device=B:device.'),
+    ('Use --map for the exact pair.', 'Use mappings for the exact pair.'),
+    ('Choose one positive clip number or --active-only.', 'Choose one positive clip number or active_only.'),
+    ('Choose one of --from/--to, --clip or --active-only.', 'Choose one of start and end, clip or active_only.'),
+    ('Use --from and --to with finite seconds and 0 <= from < to.',
+     'Use start and end with finite seconds and 0 <= start < end.'),
+    ('Choose a new .zip with --out.', 'Choose a new .zip name for out.'),
+    ('Use --room only with a loose recording.', 'Use room only with a loose recording.'),
+    ('roommap.json with --room.', 'roommap.json as room.'),
+    ('Choose a drive with more space using --scratch-dir or Advanced.', 'Free space on the drive of the output root.'),
+    ('Retry or choose another folder.', 'Retry shortly.'),
+    ('Choose a supported catalog or rebuild in a new folder.', 'Ask the person running the server to check it.'),
+    ('Choose another catalog folder.', 'Ask the person running the server to check it.'),
+    ('Choose a new catalog folder.', 'Ask the person running the server to check it.'),
+]
+CONFLICT = 'Choose a separate catalog or comparison folder.'
+TESTED = re.compile(r'--from (\S+) --to (\S+)')
+# A path separator, a quote (Python echoes data in quotes), a drive or a serial: the text is not fixed.
+UNSAFE = re.compile(r'''[\\/'"`]|(?<!\w)[A-Za-z]:(?!device\b)|''' + anonymize.SERIAL.pattern, re.IGNORECASE)
+
+
+def _wording(text, tool):
+    for old, new in WORDING:
+        text = text.replace(old, new)
+    text = TESTED.sub(r'start=\1 end=\2', text)
+    if CONFLICT in text:
+        text = text.replace(CONFLICT, 'Choose another folder for out.' if tool == 'compare_sessions' else
+                            'Ask the person running the server to move it, or to choose another --output-root.')
+    return text
+
+
+def _public(text, names=()):
+    """One rule for every anonymous error: fixed text without a path, drive, quote, serial or roster name."""
+    text = text.replace(replay.RELEASES, '')
+    lowered = text.lower()
+    # Names shorter than three characters would match ordinary words.
+    return not UNSAFE.search(text) and not any(name.lower() in lowered for name in names if len(name) >= 3)
+
+
+def _message(error, anonymous, tool=None):
+    if isinstance(error, replay.LHToolError):
+        text = error.recovery if anonymous else str(error)
+    elif isinstance(error, (OSError, replay.SteamVRRunning, replay.RoomChanged)):
+        text = cli.error_message(error, anonymous) or cli.error_message(error, True)
+    elif isinstance(error, ValueError):
+        # InputError, OldReport and the trim, compare and catalog checks: fixed text written in this repository.
+        text = str(error)
+    else:
+        text = ''
+    if text in FIXED:
+        return text
+    text = _wording(text, tool)
+    if not text or anonymous and not _public(text, _CALL.names):
+        return GENERIC
+    return text
+
+
+def _json(data):
+    return json.dumps(data, separators=(',', ':'), allow_nan=False)
+
+
+class Responses:
+    """One bounded text block, including JSON escaping on the wire. Page a stable snapshot."""
+    def __init__(self, anonymous):
+        self.mode = MODE[anonymous]
+        self.pages = {}
+        self.lock = Lock()
+
+    def error(self, message):
+        return CallToolResult(is_error=True, content=[TextContent(type='text', text=_json(
+            dict(mode=self.mode, error=message[:600])))])
+
+    def run(self, fn, args):
+        cursor = args.pop('cursor', None)
+        key = (fn.__name__, args)
+        if cursor is None:
+            data = fn(**args)
+            text = _json(data)
+            if len(text) <= 18500:
+                encoded = _json(dict(mode=self.mode, data=data, next_cursor=None))
+                if len(_json(encoded)) <= 18500:
+                    return encoded
+            offset = 0
+            token = uuid4().hex
+            with self.lock:
+                if len(self.pages) >= 4:
+                    self.pages.pop(next(iter(self.pages)))
+                self.pages[token] = (key, text)
+        else:
+            token, _, index = cursor.partition('.')
+            with self.lock:
+                expected, text = self.pages.get(token, (None, ''))
+            if expected != key or not re.fullmatch('[0-9]{1,12}', index) or int(index) >= len(text):
+                raise replay.InputError('Invalid or expired cursor. Repeat the first request.')
+            offset = int(index)
+        end = min(offset + 15000, len(text))
+        while True:
+            more = f'{token}.{end}' if end < len(text) else None
+            encoded = _json(dict(mode=self.mode, json_chunk=text[offset:end], next_cursor=more))
+            if len(_json(encoded)) <= 18500:
+                return encoded
+            end = (offset + end) // 2
+
+
+@dataclass
+class Job:
+    cancel: Event = field(default_factory=Event)
+    status: dict = field(default_factory=lambda: dict(state='queued', progress=0.0))
+
+
+class Jobs:
+    def __init__(self, paths, anonymous):
+        self.paths = paths
+        self.anonymous = anonymous
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.jobs = {}
+        self.lock = Lock()
+
+    def close(self):
+        with self.lock:
+            for job in self.jobs.values():
+                job.cancel.set()
+        self.pool.shutdown(cancel_futures=True)
+
+    def start(self, source, room, pre, post):
+        if source != 'demo':
+            self.paths.capture(source, room)
+        elif room is not None:
+            raise replay.InputError('The demo uses a synthetic room.')
+        activity.check_buffer(pre, post)
+        key = uuid4().hex
+        with self.lock:
+            job = self.jobs[key] = Job()
+            self.pool.submit(self.run, job, key, source, room, pre, post)
+        return dict(job_id=key)
+
+    def status(self, key, cancel=False):
+        with self.lock:
+            if key not in self.jobs:
+                raise replay.InputError('Unknown job ID.')
+            job = self.jobs[key]
+            if cancel and job.status['state'] in ('queued', 'running'):
+                job.cancel.set()
+                job.status['cancel_requested'] = True
+                if job.status['state'] == 'queued':
+                    job.status.update(state='cancelled', stage='Cancelled')
+            return dict(job.status, job_id=key)
+
+    def run(self, job, key, source, room, pre, post):
+        _CALL.names = _names(dict(source=source, room=room))
+
+        def update(**fields):
+            with self.lock:
+                job.status.update(fields)
+
+        watch = None
+        try:
+            replay.check_cancel(job.cancel.is_set)
+            out = self.paths.check('report-' + key, output=True)
+            if out.exists() or out.is_symlink():
+                raise FileExistsError()
+            # The report folder exists, held and empty, from the start. Every stage, every replay second and
+            # the step right before publication check it and the working folder again.
+            with self.paths.folder(out) as verify, self.paths.work() as (scratch, check):
+                watch = Watch(verify, check, cancel=job.cancel.is_set)
+
+                def progress(label, fraction):
+                    if fraction < 1:
+                        replay.check_cancel(watch)
+                    update(state='running', stage=label[:512], progress=fraction)
+
+                if source == 'demo':
+                    demo.run(out, progress, watch, scratch_dir=scratch)
+                else:
+                    path, selected = self.paths.capture(source, room)
+                    cli.run_all(path, out, self.anonymous, progress, watch, room=selected,
+                                lhtool=self.paths.executable(), scratch_dir=scratch, pre_roll=pre, post_roll=post)
+            update(state='complete', report=out.name, index=f'{out.name}/index.html', progress=1.0)
+        except replay.RunCancelled:
+            if watch is not None and watch.moved:
+                update(state='failed', error=MOVED)
+            else:
+                update(state='cancelled', stage='Cancelled')
+        except Exception as error:
+            update(state='failed', error=_message(error, self.anonymous, 'run_report'))
+
+
+def _read_plain(path):
+    """The bytes of one regular file with a single link, read from that same file. None if absent."""
+    for _ in range(41):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise replay.InputError(UNVERIFIABLE)
+        try:
+            with path.open('rb') as stream:
+                if os.path.samestat(os.fstat(stream.fileno()), info):
+                    return stream.read()
+        except (PermissionError, FileNotFoundError):
+            pass  # Windows briefly denies access while a writer replaces the file.
+        time.sleep(.025)
+    raise replay.InputError('Unverifiable sessions.json. File locked or inaccessible. Retry when available.')
+
+
+class Library:
+    """Read and add through the catalog module, the same functions and lock as walkthrough catalog."""
+    def __init__(self, paths, anonymous):
+        self.paths = paths
+        self.anonymous = anonymous
+
+    def entries(self):
+        """Read sessions.json only as a plain file inside the held catalog folder, never through a link."""
+        folder = self.paths.catalog
+        try:
+            folder.lstat()
+        except FileNotFoundError:
+            return {}
+        try:
+            with self.paths.hold(folder):
+                data = _read_plain(folder / 'sessions.json')
+        except replay.InputError as error:
+            raise replay.InputError(UNVERIFIABLE) from error
+        return {} if data is None else catalog.parse(data)['sessions']
+
+    def masked(self, entries):
+        """Turn stored paths outside the allowed roots into relative stand-ins the catalog reader never probes."""
+        hidden = {}
+
+        def mask(value):
+            return value if self.paths.granted(value) else hidden.setdefault(value, f'unverifiable-{len(hidden) + 1}')
+
+        result = {}
+        for key, entry in entries.items():
+            copies = []
+            for item in entry['copies']:
+                item = dict(item, source=mask(item['source']))
+                if 'report' in item:
+                    item['report'] = mask(item['report'])
+                copies.append(item)
+            result[key] = dict(entry, copies=copies)
+        return result, {v: k for k, v in hidden.items()}
+
+    def detail(self, key, entry, masked, restore):
+        # The same projection as walkthrough catalog show, with the original stored paths.
+        state = catalog.status(key, masked)
+        state['stale_sources'] = [restore.get(p, p) for p in state['stale_sources']]
+        state['unverifiable_reports'] = [restore.get(p, p) for p in state['unverifiable_reports']]
+        row = entry.copy()
+        row.update(state)
+        if message := catalog.warning(state):
+            row['warning'] = message
+        row['bindings'] = entry['copies']
+        return row
+
+    def read(self, session=None):
+        entries = self.entries()
+        if session is not None:
+            if not 1 <= session <= len(entries):
+                raise replay.InputError('Use a session number from catalog_list.')
+            key = list(entries)[session - 1]
+            entries = {key: entries[key]}
+        masked, restore = self.masked(entries)
+        if self.anonymous:
+            rows = json.loads(catalog.summary(masked, session or 1))
+        else:
+            rows = [dict(session=number, sha256=key, **self.detail(key, entries[key], masked[key], restore))
+                    for number, key in enumerate(entries, 1)]
+        if session is not None:
+            return dict(rows[0], session=session)
+        return rows
+
+    def add(self, source, room, report_dir):
+        path, _ = self.paths.capture(source, room, allow_missing_map=True)
+        room = self.paths.check(room) if room is not None else None
+        stem = replay._capture_stem(path.name) or path.stem
+        # catalog.add also links a report beside the source when none was supplied.
+        candidate = self.paths.report_path(report_dir if report_dir is not None
+                                           else path.with_name(stem + '-walkthrough'))
+        if report_dir is not None and inventory.report_set(candidate)[0].get('anonymized'):
+            raise replay.InputError(ANONYMIZED)
+        # Refuse a linked catalog before writing, then keep the folder held through the CLI's writer.
+        self.entries()
+        with self.paths.folder(self.paths.catalog) as verify:
+            watch = Watch(verify)
+            with watch.stopping():
+                key, entry, duplicate = catalog.add(self.paths.catalog, path, room=room, cancel=watch,
+                                                    report_dir=candidate if report_dir is not None else None)
+        number = list(self.entries()).index(key) + 1
+        masked, _ = self.masked({key: entry})
+        # The same warnings, in the same order, as walkthrough catalog add.
+        warnings = []
+        if entry['map_mismatch']:
+            warnings.append('WARNING: map mismatch. This recording has been seen with different room maps.')
+        if catalog.invalid_map(entry):
+            warnings.append('WARNING: this recording has an invalid room map on file. ' + catalog.map_reason(entry))
+        missing = any(item['map_source'] == 'missing' for item in entry['copies'])
+        if missing:
+            warnings.append('A copy lacks a matching room map. Supply one before replay.')
+        if message := catalog.warning(catalog.status(key, masked[key])):
+            warnings.append(message)
+        result = dict(session=number, duplicate=duplicate, map_mismatch=entry['map_mismatch'],
+                      map_invalid=catalog.invalid_map(entry), map_missing=missing, warnings=warnings)
+        if not self.anonymous:
+            result['sha256'] = key
+        return result
+
+
+def _prompts(server):
+    # The wheel maps the source docs directory to walkthrough.prompts.
+    package = Path(__file__).parent
+    doc = package / 'prompts' / 'ai-prompts.md'
+    if not doc.is_file():
+        doc = package.parent / 'docs' / 'ai-prompts.md'
+    text = doc.read_text(encoding='utf-8')
+    safety = text.split('## Shared safety block', 1)[1].split('```text', 1)[1].split('```', 1)[0].strip()
+    sections = re.findall(r'^### (P\d\d) ([^\n]+)\n.*?```text\n(.*?)\n```', text, re.M | re.S)
+    tools = [
+        'catalog_list catalog_show get_findings', 'catalog_list catalog_show',
+        'preflight catalog_add compare_sessions', 'compare_sessions catalog_show', 'timeline suggest_clips trim',
+        'get_findings get_section', 'disk_inventory', 'catalog_list disk_inventory preflight',
+        'get_findings get_section timeline', 'get_section compare_sessions', 'ab_compare compare_sessions',
+        'get_section', 'timeline get_section', 'get_section', 'get_section',
+        'timeline suggest_clips', 'get_section timeline', 'get_findings get_section',
+        'compare_sessions catalog_show', 'get_section', 'get_section compare_sessions',
+    ]
+    if [p for p, _, _ in sections] != [f'P{i:02}' for i in range(1, 22)]:
+        raise ValueError('Check the numbered prompts in ai-prompts.md.')
+
+    def register(name, title, body, related):
+        @server.prompt(name=name, description=title)
+        def prompt() -> str:
+            return f'{safety}\n\n{name} {title}\n{body}\n\nRelevant tools: {related}. Ask before writing.'
+
+    for (name, title, body), related in zip(sections, tools, strict=True):
+        register(name, title, body, related)
+
+
+def _clip_result(message, start, end):
+    # Only the first line of the successful CLI announcement is public. The second
+    # contains the private destination. A retry may have extended the final cut.
+    detail = message.partition('\n')[0]
+    match = re.fullmatch(r'Clip (\d+) \[([\d.]+), ([\d.]+)\) s, warm-up ([\d.]+) s'
+                         r'(?: from recording start)?\. Replay parity (PASS|unvalidated).*', detail)
+    if not match:
+        raise replay.InputError('Clip written. Check validation.txt inside the private zip for cut details.')
+    first, last, warmup = map(float, match.group(2, 3, 4))
+    visible = dict(start_s=first, end_s=last)
+    requested = visible if start is None else dict(start_s=start, end_s=end)
+    return dict(clip=int(match[1]), requested=requested, comparison=visible,
+                actual=dict(start_s=round(first - warmup, 6), end_s=last),
+                warmup_s=warmup, parity=match[5], details=detail)
+
+
+def _sampling(run, number):
+    # As in ab.compare, count distinct polls across all devices, including invalid poses.
+    times = np.unique(np.concatenate([device['t'] for device in run.values()]))
+    duration = float(times[-1] - times[0])
+    hz = (len(times) - 1) / duration if duration else 0.
+    warning = ab.rate_warning(hz)
+    summary = f'Run {number}: {duration:.1f} s, polled at {hz:.1f} Hz, devices {len(run)}{warning}'
+    return dict(duration_s=duration, hz=hz, warning=warning, summary=summary)
+
+
+def _server(paths, anonymous, jobs, wire=None):
+    responses = Responses(anonymous)
+    library = Library(paths, anonymous)
+    schemas = {}
+
+    class Server(MCPServer):
+        async def run_stdio_async(self):
+            if wire is None:
+                return await super().run_stdio_async()
+            # As the SDK does, but JSON-RPC goes to the private duplicate of the original stdout.
+            stream = anyio.wrap_file(TextIOWrapper(os.fdopen(wire, 'wb', closefd=False), encoding='utf-8'))
+            async with stdio_server(stdout=stream) as (read_stream, write_stream):
+                await self._lowlevel_server.run(read_stream, write_stream,
+                                                self._lowlevel_server.create_initialization_options())
+
+        async def call_tool(self, name, arguments, context=None):
+            try:
+                # Check the wire types before the SDK can coerce strings to lists, numbers or booleans.
+                if name in schemas:
+                    schemas[name].model_validate(arguments)
+                return await super().call_tool(name, arguments, context)
+            except (ToolError, ValidationError):
+                # SDK validation errors can contain the raw argument, even on anonymous calls.
+                return responses.error('Unknown tool or invalid arguments. Check the tool schema.')
+
+    server = Server('Walkthrough', log_level='WARNING', instructions=(
+        f'Results use {responses.mode} mode. Use closed copies only. Relative paths start at the output root. '
+        'For json_chunk repeat the same tool and arguments with cursor=next_cursor until null, '
+        'then join the fragments and parse JSON. Ask before running jobs or writing files.'))
+
+    def tool(fn):
+        params = signature(fn).parameters
+        schemas[fn.__name__] = create_model(
+            fn.__name__, __config__=ConfigDict(extra='forbid', strict=True, str_max_length=32767),
+            **{key: (p.annotation, ... if p.default is p.empty else p.default) for key, p in params.items()})
+
+        # The 2.x SDK executes synchronous tools in worker threads, including encoding and hashing.
+        @wraps(fn)
+        def run(**args):
+            _CALL.names = _names(args)
+            try:
+                return responses.run(fn, args)
+            except Exception as error:
+                return responses.error(_message(error, anonymous, fn.__name__))
+
+        return server.tool(structured_output=False)(run)
+
+    def load(folder, timeline=False):
+        data = _snapshot(paths.report_path(folder), anonymous)
+        if timeline and data.timeline is None:
+            raise replay.InputError('No matching Timeline. Build a fresh report.')
+        return data
+
+    @tool
+    def preflight(source: str, room: str | None = None, cursor: str | None = None):
+        """Check a closed recording and paired map without replay. Use source='demo' for synthetic input."""
+        if source == 'demo' and room is None:
+            return dict(synthetic=True, duration_s=demo.DURATION_S, replay_required=False)
+        path, selected = paths.capture(source, room)
+        stages = []
+        with paths.work() as (work, check):
+            watch = Watch(check)
+            with watch.stopping():
+                inputs, _, duration = replay.preflight(path, work, paths.executable(),
+                                                       lambda label, _: stages.append(label), watch,
+                                                       room_override=selected, anonymize=anonymous)
+            return dict(duration_s=duration, scratch_bytes=replay.scratch_needed(inputs, duration), checks=stages)
+
+    @tool
+    def run_report(source: str, room: str | None = None, pre_roll: Seconds = activity.PRE,
+                   post_roll: Seconds = activity.POST):
+        """Start a report in a fresh directory. Use 'demo' for the fixed synthetic session. Poll job_status."""
+        return jobs.start(source, room, pre_roll, post_roll)
+
+    @tool
+    def job_status(job_id: str):
+        """Return state, stage, fractional progress and final paths relative to the output root."""
+        return jobs.status(job_id)
+
+    @tool
+    def cancel_job(job_id: str):
+        """Request cancellation at the next safe stage. Poll job_status for the final outcome."""
+        return jobs.status(job_id, cancel=True)
+
+    @tool
+    def get_findings(report: str, cursor: str | None = None):
+        """Read the symptom-first index findings with roles and evidence links from report JSON."""
+        return [[asdict(row), role, link] for row, role, link in findings.summarize(*load(report).reports)]
+
+    @tool
+    def get_section(report: str, section: Section, cursor: str | None = None):
+        """Page one JSON report section. Pass the stem without .json. No HTML is read."""
+        if section == 'timeline':
+            return load(report, True).timeline
+        return load(report).reports[REPORTS.index(section)]
+
+    @tool
+    def timeline(report: str, cursor: str | None = None):
+        """Page the recording-clock timeline, including quiet intervals and per-device activity bins."""
+        return load(report, True).timeline
+
+    @tool
+    def suggest_clips(report: str, cursor: str | None = None):
+        """Read ranked Timeline clips, then highlights. Clip numbers start at one across both lists. unplaced_problems counts problems without a recording time."""
+        data = load(report, True).timeline
+        keys = ('duration_s', 'pre_roll_s', 'post_roll_s', 'unplaced_problems', 'clips', 'highlights')
+        return {k: data[k] for k in keys if k in data}
+
+    @tool
+    def trim(source: str, out: str, start: Seconds | None = None, end: Seconds | None = None,
+             clip: Index | None = None, active_only: bool = False, pre_roll: Seconds | None = None,
+             post_roll: Seconds | None = None, room: str | None = None, no_validate: bool = False,
+             cursor: str | None = None):
+        """Create private raw clips inside clips/ under the output root. Give [start,end) seconds or clip and a new out such as clips/new.zip, or active_only and a new directory such as clips/run1. Check actual bounds for extra warm-up, and read messages. Raw files contain identifiers even in anonymous mode."""
+        path, selected = paths.capture(source, room)
+        target = paths.clip(out)
+        tool_path = paths.executable() if not no_validate or active_only or clip is not None else None
+        messages = []
+        # The destination folder stays held and is checked on every poll, including right before each rename.
+        with paths.folder(target if active_only else target.parent) as verify, paths.work() as (work, check):
+            watch = Watch(verify, check)
+            with watch.stopping():
+                result = cutting.trim(path, target, start=start, end=end, clip=clip, active_only=active_only,
+                                      pre_roll=pre_roll, post_roll=post_roll, room=selected, no_validate=no_validate,
+                                      scratch_dir=work, lhtool=tool_path, progress=watch.progress, cancel=watch,
+                                      announce=messages.append)
+        clips = [_clip_result(message, start, end) for message in messages if message.startswith('Clip ')]
+        # Other CLI lines, such as the active-only warning about untimed problems: fixed text and counts.
+        other = [message for message in messages
+                 if not message.startswith('Clip ') and (not anonymous or _public(message))]
+        return dict(private_recordings=len(result), parity_checked=bool(result) and not no_validate,
+                    clips=clips if result else [], messages=other)
+
+    @tool
+    def catalog_list(cursor: str | None = None):
+        """List catalog sessions. Unavailable stored paths count as unverifiable."""
+        return library.read()
+
+    @tool
+    def catalog_show(session: Index, cursor: str | None = None):
+        """Read one numbered catalog session, including copy and report checks."""
+        return library.read(session)
+
+    @tool
+    def catalog_add(source: str, room: str | None = None, report: str | None = None):
+        """Index a closed source without replay through the CLI's catalog writer. A loose recording without a map is added with a warning. A linked report must be private, not anonymized."""
+        return library.add(source, room, report)
+
+    @tool
+    def compare_sessions(a: str, b: str, mappings: list[str] | None = None, roles: list[str] | None = None,
+                         out: str | None = None, cursor: str | None = None):
+        """Compare report directories. Confirm each pair as A:device=B:device or a unique role. Never infer identity from alias order. Optional out saves compare.json and compare.html in a new folder."""
+        folders = [paths.report_path(folder) for folder in (a, b)]
+        target = paths.check(out, output=True) if out is not None else None
+        sides = [_snapshot(folder, anonymous) for folder in folders]
+        pairs = mappings or []
+        if anonymous and pairs:
+            # Translate only explicitly confirmed aliases, exactly as get_section shows them. Keep private
+            # room and build evidence intact for compare.analyze; never infer a physical pair from labels.
+            names = [dict(zip(side.reports[0]['devices'], side.private[0]['devices'], strict=True))
+                     for side in sides]
+            confirmed = compare.pairs(*[dict.fromkeys(side, {}) for side in names], pairs, ())
+            pairs = [f'A:{names[0][x]}=B:{names[1][y]}' for x, y, _ in confirmed]
+        data = compare.analyze(sides[0].private, sides[1].private, pairs, roles or ())
+        if target is not None:
+            # Check the parent again after the analysis, and hold the new folder while both files are written.
+            with paths.folder(target.parent):
+                compare.write(data, target, hold=paths.hold)
+            return dict(data, saved=target.relative_to(paths.out).as_posix())
+        return data
+
+    @tool
+    def disk_inventory(folders: Annotated[list[str], Field(min_length=1)], cursor: str | None = None):
+        """Dry run only. Group equal file and capture contents. Never delete or move anything."""
+        rows = inventory.inventory([paths.check(folder) for folder in folders])
+        groups = {}
+
+        def group(digest):
+            return groups.setdefault(digest, len(groups) + 1) if digest else None
+
+        # As in catalog disk, an unreadable file has no hash and never matches another file.
+        files = [dict(file=i if anonymous else str(path), kind=kind, bytes=size,
+                      file_group=group(digest), capture_group=group(capture),
+                      physical_group=group(inventory.identity(path)) if digest else None)
+                 for i, (path, kind, size, digest, capture) in enumerate(rows, 1)]
+        return dict(dry_run=True, listed_bytes=sum(row[2] for row in rows),
+                    unique_bytes=sum({row[3]: row[2] for row in rows if row[3] is not None}.values()),
+                    unreadable=sum(row[3] is None for row in rows), files=files)
+
+    @tool
+    def ab_compare(files: Annotated[list[str], Field(min_length=1)], still: bool = False,
+                   cursor: str | None = None):
+        """Score pose CSVs. Keep each run's sampling warning with its metrics. Use still for stationary jitter."""
+        checked = [paths.check(path) for path in files]
+        runs = [ab.load(path) for path in checked]
+        sampling = [_sampling(run, i) for i, run in enumerate(runs, 1)]
+        devices = sorted({key for run in runs for key in run}, key=lambda k: (k[1], k[0]))
+        _CALL.names.update(name for name, _ in devices if len(name) >= 3)
+        labels = anonymize.device_labels(name for name, _ in devices)
+        score = ab.still_metrics if still else ab.motion_metrics
+        rows = []
+        for name, kind in devices:
+            values = []
+            for run in runs:
+                poses = run.get((name, kind))
+                values.append(None if poses is None else
+                              {k: v if math.isfinite(v) else None for k, v in score(poses).items()})
+            rows.append(dict(device=name, kind=kind if kind in ab.CLASS_NAMES.values() else 'unknown', runs=values))
+        if anonymous:
+            rows = anonymize.apply(None, labels, data=rows)
+        # A device name in the CSV must never rewrite the CLI's sampling warning.
+        for row in rows:
+            for metrics, rate in zip(row['runs'], sampling):
+                if metrics is not None:
+                    metrics.update(rate)
+        return rows
+
+    _prompts(server)
+    return server
+
+
+@contextmanager
+def _isolated(folder):
+    # Serve is a dedicated stdio process. Keep implicit CLI lookups and temporary files
+    # (including catalog.inspect) inside a fresh directory, even if the client sets HOME.
+    env = replay._offline_env(folder)
+    keys = ('APPDATA', 'LOCALAPPDATA', 'TMP', 'TEMP', 'TMPDIR', 'LH_STEAM_ROOT', 'LH_STEAM_CONFIG_DIR',
+            'STEAMVR_PATH', 'LH_NO_STOCK_HMD', 'LH_TELEMETRY_PORT', 'LH_NO_BASESTATION_POWER')
+    saved = {k: os.environ.get(k) for k in keys}
+    old_temp = tempfile.tempdir
+    try:
+        os.environ.update({k: env[k] for k in keys})
+        tempfile.tempdir = env['TEMP']
+        yield
+    finally:
+        tempfile.tempdir = old_temp
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _divert_stdout():
+    """Give JSON-RPC a private copy of stdout and point fd 1 at stderr for the rest of the process.
+
+    Library prints from jobs, worker threads and child processes then never reach the wire, also after
+    a client disconnects while a job is still finishing. The SDK alone restores fd 1 when it stops serving.
+    """
+    sys.stdout.flush()
+    wire = os.dup(1)
+    try:
+        os.dup2(2, 1)
+    except OSError:
+        sink = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(sink, 1)
+        os.close(sink)
+    if os.name == 'nt':
+        _kernel32.SetStdHandle(wintypes.DWORD(-11 & 0xFFFFFFFF), msvcrt.get_osfhandle(1))
+    return wire
+
+
+def serve(args):
+    paths = Paths(args)
+    anonymous = not args.show_identifiers
+    jobs = Jobs(paths, anonymous)
+    wire = _divert_stdout()
+    try:
+        with ExitStack() as stack:
+            scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=paths.out)))
+            stack.enter_context(paths.hold(scratch))
+            stack.enter_context(_isolated(scratch))
+            # Snapshots and other temporary files go to the held scratch, and working folders below it.
+            stack.enter_context(paths.hold(Path(tempfile.gettempdir())))
+            paths.scratch = scratch
+            try:
+                _server(paths, anonymous, jobs, wire).run(transport='stdio')
+            finally:
+                jobs.close()
+    except KeyboardInterrupt:
+        return 130
+    return 0

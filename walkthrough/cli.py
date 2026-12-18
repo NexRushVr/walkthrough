@@ -216,6 +216,11 @@ def main(argv=None):
     _safe_console()
     parser = argument_parser(argv, prog='walkthrough', description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
+    mcp = commands.add_parser('mcp', help='serve offline tools over stdio (requires the mcp extra)')
+    mcp.add_argument('--root', action='append', type=Path, default=[], help='allowed input folder (repeatable)')
+    mcp.add_argument('--output-root', type=Path, help='writable reports folder (also readable)')
+    mcp.add_argument('--lhtool', type=Path, help='trusted replay executable for offline recordings')
+    mcp.add_argument('--show-identifiers', action='store_true', help='allow private identifiers in results')
     trim.add_command(commands)
     video.add_command(commands)
     ab.add_command(commands)
@@ -246,6 +251,14 @@ def main(argv=None):
         if args.command == 'ab':
             return args.action(args) or 0
         lower_priority()
+        if args.command == 'mcp':
+            try:
+                from .mcp_server import serve
+            except ImportError:
+                print('walkthrough mcp needs the optional SDK. In the source folder containing pyproject.toml, '
+                      'run python -m pip install ".[mcp]".', file=sys.stderr)
+                return 1
+            return serve(args)
         if args.command == 'trim':
             options = vars(args).copy()
             options.pop('command')

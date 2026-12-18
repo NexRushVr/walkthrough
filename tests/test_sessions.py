@@ -1207,3 +1207,7 @@ def test_anonymized_summary_never_reuses_tracker_numbers(run_cli, tmp_path):
         ('session 1 device A', 'right knee'), ('session 1 device B', 'unknown role'),
         ('session 1 device A', 'right knee')]
     assert 'Private Name' not in shared
+    # One entry shown alone keeps its number from the full list.
+    alone, = json.loads(catalog.summary(entries, 2))
+    assert alone['session'] == 2
+    assert {r['device_ref'] for r in alone['worst_intervals']} == {'session 2 device A', 'session 2 device B'}

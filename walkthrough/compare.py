@@ -1,7 +1,7 @@
 """Descriptive A/B comparison of explicitly paired Walkthrough report devices."""
 
 from collections import Counter
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from html import escape
 import json
 import math
@@ -279,14 +279,16 @@ def render(data):
     return report.html_page('Compare sessions', 'A and B', ''.join(parts))
 
 
-def write(data, out):
+def write(data, out, *, hold=nullcontext):
+    """hold(folder) can keep the new folder in place, and check it again, while both files are written."""
     payload = json.dumps(data, allow_nan=False, indent=2) + '\n'
     page = render(data)
     out = catalog.check_location(out, forbid_catalog=True)
     out.mkdir(parents=True, exist_ok=False)
-    for name, text in (('compare.json', payload), ('compare.html', page)):
-        with (out / name).open('x', encoding='utf-8') as handle:
-            handle.write(text)
+    with hold(out):
+        for name, text in (('compare.json', payload), ('compare.html', page)):
+            with (out / name).open('x', encoding='utf-8') as handle:
+                handle.write(text)
 
 
 def load_session(source, linked, tool, stack, anonymous):

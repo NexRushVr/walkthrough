@@ -298,6 +298,12 @@ def load_catalog(folder, *, writing=True):
             time.sleep(.025)
     if original is None:
         return dict(format=FORMAT, version=VERSION, id=uuid4().hex, sessions={}), None
+    return parse(original), original
+
+
+def parse(original):
+    """Validate the stored bytes of sessions.json."""
+    message = 'Unverifiable sessions.json. Choose a supported catalog or rebuild in a new folder.'
     try:
         library = json.loads(original, object_pairs_hook=unique_fields)
         valid = (isinstance(library, dict) and library.keys() == {'format', 'version', 'id', 'sessions'}
@@ -309,7 +315,7 @@ def load_catalog(folder, *, writing=True):
         raise replay.InputError(message) from error
     if not valid:
         raise replay.InputError(message)
-    return library, original
+    return library
 
 
 def read(folder):
@@ -583,10 +589,12 @@ def warning(state):
 ROLE = re.compile(r'(?:(?:left|right) )?(?:foot|knee|waist|chest|elbow|hand|head)')
 
 
-def summary(entries):
-    """Project onto a text-only allowlist. Never copy catalog fields wholesale."""
+def summary(entries, first=1):
+    """Project onto a text-only allowlist. Never copy catalog fields wholesale.
+
+    Sessions are numbered from first, so one entry shown alone keeps its number from the full list."""
     rows = []
-    for number, (key, entry) in enumerate(entries.items(), 1):
+    for number, (key, entry) in enumerate(entries.items(), first):
         state = status(key, entry)
         row = dict(session=number, duration_s=float(entry['duration_s']), device_count=len(entry['devices']),
                    copies=state['copies'], stale_sources=len(state['stale_sources']),
@@ -644,7 +652,7 @@ def run(args):
         if args.operation == 'show':
             key = select(entries, args.hash)
             if args.anonymize:
-                print(summary({key: entries[key]}))
+                print(summary({key: entries[key]}, list(entries).index(key) + 1))
             else:
                 detail = entries[key].copy()
                 state = status(key, detail)

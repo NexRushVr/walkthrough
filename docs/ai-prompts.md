@@ -7,6 +7,8 @@ Use the [Walkthrough index](../README.md#run-one-report) first. For a bad moment
 - [Specialist checks](#specialist-checks) covers P16 through P21.
 - [Worked synthetic example](#worked-synthetic-example) shows what a cautious answer to P09 looks like.
 
+[Walkthrough MCP](mcp.md) offers P01 through P21 with the safety block and links to the relevant local tools. For optional setup, run `python -m pip install ".[mcp]"` from the source folder containing `pyproject.toml`.
+
 ## How to use with Claude Code or Codex
 
 1. Make a fresh folder. Start with copies of existing reports. Include a short note about what happened, what you wore, and which clock you used.
