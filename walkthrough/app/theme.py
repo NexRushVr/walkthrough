@@ -100,13 +100,32 @@ def navigation(label, selected):
 
 
 def mark(size):
-    """Draw Walkthrough's route symbol beside the product name."""
+    """Draw the app icon beside the product name, from the same shapes make_icon renders into walkthrough.ico."""
+    from . import make_icon as icon
+
     p = imgui.get_cursor_screen_pos()
     draw = imgui.get_window_draw_list()
-    draw.add_rect_filled(p, (p.x + size, p.y + size), IM_COL32(33, 47, 69, 255), size * .2)
-    points = [(p.x + size * x, p.y + size * y) for x, y in ((.22, .73), (.43, .38), (.62, .60), (.80, .29))]
-    draw.add_polyline(points, IM_COL32(110, 168, 255, 255), 0, size * .075)
-    for pt in (points[0], points[-1]):
-        draw.add_circle_filled(pt, size * .086, IM_COL32(214, 230, 255, 255))
+    x0, y0, x1, _, radius = icon.TILE
+    k = size / (x1 - x0)
+
+    def at(x, y):
+        return p.x + (x - x0) * k, p.y + (y - y0) * k
+
+    def disc(centre, r, color):
+        draw.add_circle_filled(at(*centre), r * k, IM_COL32(*color))
+
+    draw.add_rect_filled(p, (p.x + size, p.y + size), IM_COL32(*icon.NAVY), radius * k)
+    draw.add_convex_poly_filled([at(*point) for point in icon.beam_on_tile()], IM_COL32(*icon.LIGHT))
+    cx, cy, w, h, corner = icon.STATION
+    draw.add_rect_filled(at(cx - w / 2, cy - h / 2), at(cx + w / 2, cy + h / 2), IM_COL32(*icon.DARK), corner * k)
+    disc((cx, cy), icon.LENS, icon.GREEN)
+    head, head_radius, capsules = icon.figure_parts(*icon.FIGURE)
+    disc(head, head_radius, icon.PALE)
+    for start, end, width in capsules:
+        draw.add_line(at(*start), at(*end), IM_COL32(*icon.PALE), width * k)
+        disc(start, width / 2, icon.PALE)
+        disc(end, width / 2, icon.PALE)
+    for point in icon.POINTS:
+        disc(point, icon.POINT, icon.GREEN)
     imgui.dummy((size, size))
     imgui.same_line()

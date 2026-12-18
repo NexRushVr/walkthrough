@@ -1165,3 +1165,50 @@ def test_progress_names_the_final_folder_not_the_staging_folder(app, tmp_path):
     finally:
         release.set()
     wait(app)
+
+
+@pytest.mark.parametrize('existing', [False, True])
+def test_about_creates_the_start_menu_shortcut_after_confirming(app, tmp_path, monkeypatch, existing):
+    from walkthrough.app import shell
+
+    programs = tmp_path / 'Programs'
+    programs.mkdir()
+    if existing:
+        (programs / shell.SHORTCUT).write_bytes(b'someone else')
+    written = []
+
+    def write(path, *target):
+        written.append(target)
+        path.write_bytes(b'L\0\0\0')
+
+    monkeypatch.setattr(shell, 'available', lambda: True)
+    monkeypatch.setattr(shell, 'programs_folder', lambda: programs)
+    monkeypatch.setattr(shell, 'launch_target', lambda: ('pythonw.exe', '-m walkthrough.app', tmp_path, 'icon'))
+    monkeypatch.setattr(shell, '_write_link', write)
+    with frames(app) as render:
+        press(render, 'About')
+        press(render, 'Create Start menu shortcut')
+        assert app.shortcut_confirm and not written and [p.name for p in programs.iterdir()] == (
+            [shell.SHORTCUT] if existing else [])
+        press(render, 'Create shortcut')
+        render()
+        press(render, 'Close')
+    assert not app.shortcut_confirm and not app.draw_failures
+    assert [p.name for p in programs.iterdir()] == [shell.SHORTCUT]
+    if existing:
+        assert app.shortcut_note == shell.EXISTS and not written
+        assert (programs / shell.SHORTCUT).read_bytes() == b'someone else'
+    else:
+        assert app.shortcut_note.startswith('Added Walkthrough') and len(written) == 1
+
+
+def test_failed_shortcut_shows_only_the_fixed_message(app, tmp_path, monkeypatch):
+    from walkthrough.app import shell
+
+    monkeypatch.setattr(shell, 'available', lambda: True)
+    monkeypatch.setattr(shell, 'programs_folder', lambda: tmp_path)
+    monkeypatch.setattr(shell, 'launch_target', lambda: ('pythonw.exe', '', tmp_path, 'icon'))
+    monkeypatch.setattr(shell, '_write_link', broken)
+    app.create_shortcut()
+    assert app.shortcut_note == safety.MESSAGES['shortcut'] and SECRET not in app.shortcut_note
+    assert 'shortcut' in details() and not any(tmp_path.glob('Walkthrough.lnk*'))

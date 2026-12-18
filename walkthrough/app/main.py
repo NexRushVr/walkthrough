@@ -206,6 +206,8 @@ class App:
         self.previous_failure = None
         self.queued = None  # a drop that waits for the running job
         self.room_check = None  # hold the queued recording until the user continues
+        self.shortcut_confirm = False  # About asks once more before writing to the Start menu
+        self.shortcut_note = None
 
     def show_error(self, message):
         self.status, self.error = message, True
@@ -559,6 +561,20 @@ class App:
             raise FileNotFoundError(f'Folder unavailable: {folder}')
         os.startfile(folder)
 
+    def create_shortcut(self):
+        """Add Walkthrough to the user's Start menu Programs folder. Never replaces an existing file."""
+        from . import shell
+
+        self.shortcut_confirm = False
+        try:
+            shell.create_shortcut(shell.programs_folder())
+        except shell.Refused as refusal:
+            self.shortcut_note = str(refusal)
+        except (Exception, SystemExit) as error:
+            self.shortcut_note = safety.failure('shortcut', error)
+        else:
+            self.shortcut_note = 'Added Walkthrough to the Start menu. Pin it from there to keep its icon.'
+
     @safety.action('folder')
     def open_details(self):
         self.open_folder(safety.folder())
@@ -892,13 +908,30 @@ class App:
 
     def _about(self, title_font):
         from imgui_bundle import imgui
-        from . import theme
+        from . import shell, theme
 
         theme.heading('Walkthrough', title_font)
         imgui.text_unformatted('A walkthrough of your openhouse sessions.')
         imgui.text_unformatted('for openhouse, not affiliated')
         if imgui.button('Open details folder'):
             self.open_details()
+        if shell.available():
+            imgui.spacing()
+            if self.shortcut_confirm:
+                imgui.text_unformatted('Add Walkthrough to Start menu > Programs?')
+                if imgui.button('Create shortcut'):
+                    self.create_shortcut()
+                imgui.same_line()
+                if imgui.button('Cancel##shortcut'):
+                    self.shortcut_confirm = False
+            elif imgui.button('Create Start menu shortcut'):
+                self.shortcut_confirm, self.shortcut_note = True, None
+            if imgui.is_item_hovered() and not self.shortcut_confirm:
+                imgui.set_tooltip('Adds a Walkthrough shortcut with this icon, so pinned copies keep it.')
+            if self.shortcut_note:
+                imgui.push_text_wrap_pos(imgui.get_font_size() * 24)
+                imgui.text_unformatted(self.shortcut_note)
+                imgui.pop_text_wrap_pos()
 
 
 def _save_frame(path, width, height):
@@ -912,15 +945,23 @@ def _save_frame(path, width, height):
         image.save(stream, format='PNG')
 
 
+def _window_icon(glfw, window):
+    """Hand every .ico frame to the window so the title bar and taskbar each get a drawn size."""
+    from . import shell
+
+    images = shell.icon_images()
+    glfw.set_window_icon(window, len(images), images)
+
+
 def _run_window(app, screenshots=None, *, smoke=False, capture_scale=1, capture_size=(1200, 735)):
     from imgui_bundle import imgui, implot
     from imgui_bundle.python_backends.glfw_backend import GlfwRenderer
     import glfw
     from OpenGL import GL
-    from PIL import Image
 
-    from . import panels, theme
+    from . import panels, shell, theme
 
+    shell.set_app_id()  # before any window, so the taskbar groups Walkthrough under its own icon
     if not glfw.init():
         raise RuntimeError('Could not initialize the desktop graphics backend.')
     window = context = plot_context = renderer = None
@@ -934,8 +975,7 @@ def _run_window(app, screenshots=None, *, smoke=False, capture_scale=1, capture_
         if window is None or not window:
             raise RuntimeError('Walkthrough needs a desktop graphics driver with OpenGL 3.3.')
         glfw.set_window_size_limits(window, 820, 500, glfw.DONT_CARE, glfw.DONT_CARE)
-        with Image.open(Path(__file__).with_name('walkthrough.ico')) as icon:
-            glfw.set_window_icon(window, 1, icon.convert('RGBA'))
+        _window_icon(glfw, window)
         glfw.make_context_current(window)
         glfw.swap_interval(0 if smoke else 1)
         context = imgui.create_context()

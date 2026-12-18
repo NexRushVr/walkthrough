@@ -35,6 +35,7 @@ MESSAGES = {
     'watch': 'Radio watch stopped unexpectedly.',
     'overlay': 'The live overlay hit a problem. Try starting it again.',
     'tool': 'Could not update the replay tool selection.',
+    'shortcut': 'Could not create the Start menu shortcut.',
     'background': 'A background task stopped unexpectedly.',
 }
 # Preserve known input guidance without trusting arbitrary exception arguments.
