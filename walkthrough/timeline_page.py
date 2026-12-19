@@ -62,7 +62,7 @@ def evidence(row):
     return f'{row["device"]} at {clock(row["start_s"], 2)}, {kind} ({detail})'
 
 
-def _bands(data):
+def _bands(data, *, markers=False):
     duration = data['duration_s'] or 1
     scale = 1000 / duration
     parts = ['<div class="tracks"><span>Recording time</span><div class="ticks">']
@@ -76,6 +76,8 @@ def _bands(data):
             parts.append(f'<a href="#clip-{number}" aria-label="{title}" title="{title}" '
                          f'style="left:{left:.4f}%;width:{width:.4f}%"></a>')
     parts.append('</div>')
+    if markers:
+        return ''.join(parts) + '</div>'
     for name, device in data['devices'].items():
         parts.append(f'<span>{escape(name)}<br><small>{escape(device["kind"])}</small></span>'
                      '<svg viewBox="0 0 1000 24" preserveAspectRatio="none">')
@@ -101,10 +103,13 @@ def _clips(data, clips, first):
         command = (f'walkthrough trim report.zip --clip {number} --pre-roll {data["pre_roll_s"]} '
                    f'--post-roll {data["post_roll_s"]} --out clip-{number}.zip')
         parts.append(f'<article id="clip-{number}"><h3 title="{start:.3f} to {end:.3f} s">#{number} &nbsp; {first_time} to {last_time}</h3>'
-                     f'<p>{escape(evidence(rows[0]))}</p><code>{escape(command)}</code>')
-        if len(rows) > 1:
-            items = ''.join(f'<li>{escape(evidence(e))}</li>' for e in rows[1:])
-            parts.append(f'<details><summary>{len(rows)-1} more markers</summary><ul>{items}</ul></details>')
+                     f'<p>{escape(evidence(rows[0]))}</p>')
+        parts.extend(f'<p>{escape(evidence(row))}</p>' for row in rows[1:] if row['kind'] == 'loss')
+        parts.append(f'<details><summary>Expert · Trim this clip</summary><code>{escape(command)}</code></details>')
+        other = [row for row in rows[1:] if row['kind'] != 'loss']
+        if other:
+            items = ''.join(f'<li>{escape(evidence(e))}</li>' for e in other)
+            parts.append(f'<details><summary>{len(other)} more markers</summary><ul>{items}</ul></details>')
         parts.append('</article>')
     return ''.join(parts) or '<p>None found.</p>'
 
@@ -130,20 +135,23 @@ article{{padding:10px 0;border-top:1px solid var(--line)}}code{{display:block;us
 overflow-wrap:anywhere;background:var(--bg);padding:10px}}a{{color:var(--blue)}}
 </style><p><strong>{summary(data)}</strong> <a href="#suggestions">Problems</a> &middot;
 <a href="#fast">Fast movement</a> &middot; <a href="#quiet">Skip quiet stretches</a></p>
-<section><h2>Motion by second</h2><p>{key}</p>{_bands(data)}
-<p class="sub">Hover for sensor and replay measurements. Select an orange marker to see its clip.
-Only events on the recording clock appear here. Split markers show peak doubled sweeps in a minute
-on a pair flagged by Laser planes.</p>
-<details><summary>Time in each class</summary>{shares}</details></section>
 <section id="suggestions"><h2>Suggested problem clips</h2>
+{_bands(data, markers=True)}
+<p>Select an orange marker to see its clip. Only timed problems appear here.{unplaced_note(data)}</p>
+{_clips(data, data['clips'], 1)}
+<details><summary>Details · How to trim and verify a clip</summary>
 <p>Ranked by strongest evidence. Overlapping windows include {data['pre_roll_s']:g} s before
 and {data['post_roll_s']:g} s after events where available. Replace <b>report.zip</b> with the original input.
 Trim checks the entire displayed range. It adds 15 s of replay warm-up where available and extends it
 back to the recording start if needed. The command reports the warm-up saved in the private ZIP.
 This extra time does not change clip numbers or merge clips.</p>
-{_clips(data, data['clips'], 1)}</section>
+</details></section>
+<section><h2>Motion by second</h2><p>{key}</p>{_bands(data)}
+<p class="sub">Hover for sensor and replay measurements. Split markers show peak doubled sweeps in a minute
+on a pair flagged by Laser planes.</p>
+<details><summary>Time in each class</summary>{shares}</details></section>
 <section id="fast"><h2>Fast movement</h2><p>Highlights are ranked separately and can overlap problem clips.</p>
 <details><summary>Fastest one-second windows</summary>{fastest}</details>
 {_clips(data, data['highlights'], len(data['clips']) + 1)}</section>
 <section id="quiet"><h2>Longest quiet stretches</h2><p>All measured devices were still,
-allowing light headset motion, and no timed problem evidence fell in them.{unplaced_note(data)}</p>{quiet}</section>"""
+allowing light headset motion, and no timed problem evidence fell in them.</p>{quiet}</section>"""

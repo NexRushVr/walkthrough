@@ -5,7 +5,7 @@ from html import escape
 from . import role_map, verdicts as v
 from .body_roles import placement
 from .light_planes import LH2_REQUIRED, MIN_PAIRS, MIN_SWEEPS, base_name
-from .occlusion_map import MIN_EXPECTED, SHADOW_MAX
+from .occlusion_map import INCOMPLETE, MIN_EXPECTED, SHADOW_MAX, ranked_stations
 from .report import SCHEMA_TAG, STYLE, load_optional, load_report_set, load_reports, recording_time, write_page
 from .timeline_page import summary as timeline_summary
 
@@ -201,8 +201,11 @@ def coverage(optical, *, has_sweeps=True):
     i, j, name, row = min(rows, key=lambda x: x[3]['adjusted_seen']/x[3]['adjusted_expected'])
     seen, expected = row['adjusted_seen'], row['adjusted_expected']
     weak = seen / expected <= SHADOW_MAX
-    if not weak and any(not base['devices'] or not all(map(v.measured_passes, base['devices']))
-                        for base in optical['bases'].values()):
+    rank, station_index, station, note = ranked_stations(optical)[0]
+    if not weak and rank < INCOMPLETE:
+        return Finding(source, f'{station}. {note}.', 'Repeat the route facing the station and compare coverage.',
+                       f'occlusion_map.html#station-{station_index}', state=FINDING)
+    if not weak and rank == INCOMPLETE:
         return Finding(source, 'Not enough data to verify coverage at every station.',
                        'Record more movement in view of the stations.', 'occlusion_map.html', state=UNKNOWN)
     label = 'Low coverage' if weak else 'Lowest sampled coverage'
@@ -275,7 +278,7 @@ def notices(driver, planes, optical, roles):
     return warnings
 
 
-def _intro(result, timeline):
+def _intro(result, timeline, roles=None):
     symbol, color = {v.GOOD: ('&#10003;', 'var(--lit)'), v.CHECK: ('&#9888;', 'var(--hot)'),
                      v.PROBLEM: ('&#10006;', '#e34545'), v.UNKNOWN: ('&minus;', 'var(--muted)')}[result.rating]
     facts = ''.join(f'<div><dt>{escape(key)}</dt><dd>{escape(value)}</dd></div>' for key, value in result.facts)
@@ -286,7 +289,8 @@ def _intro(result, timeline):
         link = f'#clip-{result.clip}' if result.clip else ''
         actions.append(f'<a href="timeline.html{link}">Show on timeline</a>')
     if result.spot:
-        actions.append(f'<a href="role_map.html#role-{escape(result.spot)}">See last known spot</a>')
+        target = role_map.spot_id(roles, result.device, result.moment) if roles else None
+        actions.append(f'<a href="role_map.html#{target or "role-" + escape(result.spot)}">See last known spot</a>')
     warning = f'<p class="warn">{escape(result.warning)}</p>' if result.warning else ''
     return f"""<section class="answer">
 <span class="badge" style="color:{color}">{symbol} {result.rating}</span> &nbsp; Replay tracking
@@ -296,6 +300,8 @@ def _intro(result, timeline):
 
 
 def write_index(path, recording, note=None):
+    from .glossary import annotate, section
+
     reports, timeline = load_report_set(path.parent)
     layer = load_optional(path.parent, 'role_map')
     body, radio, optical, planes, driver = reports
@@ -327,15 +333,16 @@ border:1px solid;padding:7px 14px}}.actions{{display:flex;gap:12px;flex-wrap:wra
 .actions a:first-child{{background:var(--blue);color:var(--card)}}dl{{display:grid;gap:18px;background:var(--bg);
 grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));padding:18px;border-radius:12px}}
 dt{{color:var(--muted)}}dd{{font-size:1.4rem;font-weight:600;margin:0}}main{{overflow-wrap:anywhere}}
+#glossary dl{{display:block}}#glossary dt{{font-weight:bold}}#glossary dd{{font-size:1rem;margin:0 0 12px}}
 </style></head><body><main><header><p class="sub">{escape(recording)}</p></header>
-{_intro(result, timeline)}{warning}
+{annotate(_intro(result, timeline, usable))}{warning}
 <nav aria-label="Analysis pages"><ul>{links}</ul></nav>
 <details><summary>Details &middot; Other checks and recording information</summary>
 {line}<p>Missing motion samples are gaps in movement data. Failed radio exchanges are reported by the receiver.
-Neither count measures tracking interruptions.</p>{''.join(rows)}</details>
+Neither count measures tracking interruptions.</p>{annotate(''.join(rows))}</details>
 <details><summary>Expert &middot; Driver events and laser timing</summary>
 <p>{CLOCKS} Check guessed placements against what you wore.</p>
 <p><a href="driver_log.html">Driver log and precise times</a> &middot;
-<a href="light_planes.html">Laser timing by device</a></p></details></main></body></html>
+<a href="light_planes.html">Laser timing by device</a></p></details>{section()}</main></body></html>
 '''
     write_page(path, page, reports[0].get('session_id', ''))

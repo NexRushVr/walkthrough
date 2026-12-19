@@ -247,10 +247,41 @@ def projection(base, station, horiz, vertical, floor, *, short_stations=True):
     pts = [(style, [((x+.5)*VOXEL, (y+.5)*VOXEL-shift, VOXEL, .35 if style == 'visit' else .83, title)
                     for (x,y), (_, title) in group.items()]) for style, group in series.items()]
     p = base['base_xyz_m']
-    axes = ['Room x (m)', 'Height above floor (m)' if floor is not None else 'Room y (m)'] if vertical == 1 else [
-        'Room x (m)', 'Room z (m)']
+    height_label = 'Height above the floor (m)' if floor is not None else 'Room height coordinate (m)'
+    axes = ['Across the room (m)', height_label if vertical == 1 else 'Along the room (m)']
     return map_svg(pts, [(p[horiz], p[vertical]-shift, station[-4:] if short_stations else station)],
                    axes, flip_y=vertical == 1)
+
+
+DARK, BLOCKED, WEAK, SHADOWED, INCOMPLETE, CLEAR = range(6)
+
+
+def ranked_stations(data, *, supported=True):
+    """One order of concern for the verdict, findings and station list."""
+    from .verdicts import _dict, _rows, measured_passes
+
+    rows = []
+    for i, (name, base) in enumerate(_dict(_dict(data).get('bases')).items()):
+        base = _dict(base)
+        devices = _rows(base.get('devices')) if supported else []
+        measured = [d for d in devices if measured_passes(d)]
+        ratios = [d['adjusted_seen'] / d['adjusted_expected'] for d in measured]
+        blocked = any(_dict(row).get('confidence') == 'probable' for row in _rows(base.get('blockers')))
+        if ratios and not any(ratios) and len(ratios) == len(devices):
+            rank, note = DARK, 'No expected light detected'
+        elif blocked:
+            rank, note = BLOCKED, 'Possible obstruction'
+        elif ratios and min(ratios) <= SHADOW_MAX:
+            rank, note = WEAK, 'Very little light on at least one device'
+        elif supported and base.get('shadow_voxels'):
+            rank, note = SHADOWED, 'Some areas received little light'
+        elif not ratios or len(ratios) < len(devices):
+            rank, note = INCOMPLETE, 'Too little data for a full check'
+        else:
+            rank, note = CLEAR, 'No low coverage found'
+        label = f'Base station {base["channel"]}' if base.get('channel') else str(name).replace('Base ch ', 'Base station ')
+        rows.append((rank, i, label, note))
+    return sorted(rows)
 
 
 def render(data, *, short_stations=True):
@@ -277,7 +308,7 @@ def render(data, *, short_stations=True):
         dev = [(d['device'], d['expected'], d['seen'], d['adjusted_expected'], d['adjusted_seen'],
                 d['body_discount'], d['body_unseen_discount'], d['radio_discount'],
                 d['expected_without_head_pose']) for d in base['devices']]
-        sections.append(f'<section><h2>{escape(station)} · channel {base["channel"] or "unmapped"}</h2>'
+        sections.append(f'<section id="station-{i}"><h2>{escape(station)} · station channel {base["channel"] or "unmapped"}</h2>'
                         '<div class="maps"><div><h3>Top-down</h3>'
                         + projection(base, station, 0, 2, f, short_stations=short_stations)
                         + '</div><div><h3>Side view along z</h3>'
@@ -294,7 +325,13 @@ def render(data, *, short_stations=True):
         '<p>Not enough data to classify any voxels as lit or shadowed.</p>')
     if not any(base['active_s'] for base in data['bases'].values()):
         note = f'<p>Not enough data to measure coverage. {LH2_REQUIRED}</p>'
-    return ('<section><h2>Optical coverage</h2>' + note + '<p>Measured light hits are grouped by base, device and sweep. '
+    order = ranked_stations(data)
+    ranked = ''.join(f'<li><a href="#station-{i}">{escape(label)}</a> · {text}</li>'
+                     for _, i, label, text in order)
+    return ('<section><h2>Base station coverage</h2>' + note + '<ol>' + ranked + '</ol>'
+            '<p>Check the highlighted areas while facing each station. These whole-recording estimates '
+            'cannot tell us what caused a particular tracking interruption.</p>'
+            '<details><summary>Details · Optical coverage and counts</summary><p>Measured light hits are grouped by base, device and sweep. '
             'A sweep is a half turn of the rotor. Coverage counts it as seen when at least two sensors detect light. '
             'Seen % divides those sweeps by expected sweeps. Expected counts are modeled '
             f'from rotor cadence in 0.1-second bins where at least {data["min_facing_sensors"]} sensors face '
@@ -306,11 +343,11 @@ def render(data, *, short_stations=True):
             '<span class="key" style="background:var(--lit)"></span> Well-lit '
             '<span class="key" style="background:var(--hot)"></span> Shadowed '
             '<span class="key" style="background:var(--block)"></span> Possible blocker.</p>'
-            + table(['Base', 'Ch', 'Expected', 'Seen %', 'Adjusted seen %', 'Unseen body removed',
+            + table(['Base', 'Station channel', 'Expected', 'Seen %', 'Adjusted seen %', 'Unseen body removed',
                      'Share of raw misses %', 'Areas with very little detected light', 'Lit voxels', 'Carved voxels'], rows)
             + '<p>Shadows and obstacles are inferred. A single base can constrain a direction more tightly than '
             'a depth. Sensitive sensor orientations, missing motion samples and imperfect poses can resemble a shadow. '
-            'Untested space has no coverage estimate.</p></section>' + ''.join(sections))
+            'Untested space has no coverage estimate.</p></details></section>' + ''.join(sections[i] for _, i, _, _ in order))
 
 
 def half_angle(value):

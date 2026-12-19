@@ -4,14 +4,34 @@ from functools import partial
 
 from imgui_bundle import IM_COL32, imgui
 
-from walkthrough import verdicts as v
+from walkthrough import glossary, verdicts as v
 from walkthrough.report import recording_time
-from . import theme
+from . import theme, tips
 
 DESTINATIONS = dict(zip(v.CARDS, ('Overview', 'Timeline', 'Base stations', 'Body', 'Wireless loss', 'Reflections')))
-LABELS = {'Base stations': 'Room coverage', 'Body': 'Trackers', 'Wireless loss': 'Wireless',
-          'Export/Share': 'Save a copy'}
+# Internal route names also identify saved panel state and drawing failures.
+LABELS = {'Base stations': 'Room map', 'Body': 'Trackers', 'Wireless loss': 'Wireless',
+          'Radio over time': 'Radio history', 'Sessions': 'Compare sessions', 'Export/Share': 'Save a copy'}
 GROUPS = {'Overview': 'RECORDING', 'Live overlay': 'TOOLS'}
+PRIMARY = ('Home', 'Overview', 'Timeline', 'Base stations', 'Body', 'Wireless loss', 'Live overlay', 'Export/Share')
+ADVANCED = ('Radio over time', 'Sessions', 'Base station details', 'Reflections', 'Laser timing',
+            'Driver events', 'Replay settings')
+HELP = 'Help & glossary'
+ROOM = {'Base stations': 'Coverage', 'Body map': 'By tracker', '3D room': '3D', 'Reflections': 'Reflections'}
+TRACKERS = {'Body': 'Placement', 'Tracker map': 'By tracker'}
+WIRELESS = {'Wireless loss': 'This recording', 'Radio over time': 'History'}
+VIEWS = {tab: group for group in (ROOM, TRACKERS, WIRELESS) for tab in group}
+
+
+def parent(tab):
+    return next(iter(VIEWS[tab])) if tab in VIEWS else tab
+
+
+def title(tab):
+    root = parent(tab)
+    return LABELS.get(root, root)
+
+
 INK = IM_COL32(245, 247, 255, 255)
 MUTED = IM_COL32(177, 191, 213, 255)
 BLUE = IM_COL32(139, 191, 255, 255)
@@ -45,7 +65,9 @@ PATHS = {
 
 def icon(label, draw, x, y, size, color):
     label = {'Overview': 'Tracking', 'Body map': 'Trackers', '3D room': 'Room coverage',
-             'Radio over time': 'Wireless', 'Sessions': 'Open recording'}.get(label, label)
+             'Room map': 'Room coverage', 'Radio history': 'Wireless', 'Compare sessions': 'Open recording',
+             'Base station details': 'Room coverage', 'Driver events': 'Timeline', 'Laser timing': 'Tracking',
+             'Replay settings': 'Save a copy'}.get(label, label)
     unit = size / 24
     for path in PATHS.get(label, []):
         draw.add_polyline([(x + (a - 12) * unit, y + (b - 12) * unit) for a, b in path], color, 0, max(1.4, unit * 1.6))
@@ -60,7 +82,9 @@ def icon(label, draw, x, y, size, color):
 
 def navigate(tab, selected):
     label = LABELS.get(tab, tab)
-    return theme.navigation(label, selected, partial(icon, label))
+    pressed = theme.navigation(label, selected, partial(icon, label))
+    tips.hint(label)
+    return pressed
 
 
 def _width(text, font):
@@ -147,6 +171,7 @@ def _action(app, live, width):
     enabled = live or not (app.busy or app.dialog is not None)
     h = 128*k
     clicked, active = _button(title, width, h, enabled)
+    tips.hint(note)
     draw = imgui.get_window_draw_list()
     color = IM_COL32(192, 172, 255, 255) if live else BLUE
     fill = (36, 39, 68) if live else (29, 51, 84)
@@ -185,7 +210,8 @@ def _check(app, name, result, first, width):
         badge(draw, result.rating, x+width-16*k, y+42*k, right=True)
         icon('arrow', draw, x+width-29*k, y+97*k, 18*k, color if first else MUTED)
         if active:
-            imgui.set_tooltip(result.headline + '\n' + result.meaning + '\n' + result.attempt)
+            details = result.headline + '\n' + result.meaning + '\n' + result.attempt
+            imgui.set_tooltip((details + '\n\n' + glossary.tooltip(name + ' ' + details)).strip())
     else:
         icon('lock', draw, x+width-29*k, y+42*k, 20*k, MUTED)
     font = theme.emphasis()

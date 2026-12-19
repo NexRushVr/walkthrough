@@ -159,16 +159,15 @@ def test_activity_draws_only_visible_rows_and_crops_partial_second(monkeypatch):
     imgui.is_item_visible.side_effect = [False, True]
     imgui.is_item_hovered.return_value = True
     imgui.get_mouse_pos.return_value.x = 130
-    imgui.slider_float.side_effect = lambda label, value, *args: (False, value)
-    imgui.button.return_value = False
     monkeypatch.setattr(panels, 'imgui', imgui)
     devices = {key: dict(kind='sample', bins=[dict(activity='still'), dict(activity='light')])
                for key in ('A', 'B')}
     activity = dict(devices=devices, duration_s=1.5, clips=[], highlights=[], quiet=[], quiet_pct=0)
     data = panels.PanelData({}, {}, {}, {}, {}, [], activity, {})
-    app = SimpleNamespace(data=data, textures=Mock(), result=SimpleNamespace(source=None), clip_roll=(0, 0))
+    app = SimpleNamespace(data=data, textures=Mock(), all_devices=True)
+    monkeypatch.setattr(panels.tips, 'text', imgui.text_wrapped)
     app.textures.get.return_value = 11
-    panels.activity(app)
+    panels._movement(app, 0, activity['duration_s'])
     imgui.get_window_draw_list.return_value.add_image.assert_called_once_with(
         11, imgui.get_cursor_screen_pos.return_value, (150, 8), (0, .75), (.75, .75))
     imgui.set_tooltip.assert_called_once_with('0:01, light')

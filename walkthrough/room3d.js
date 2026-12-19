@@ -90,7 +90,9 @@ function setUpLegend() {
   byId('reflection-note').textContent = summary + refl.note;
   fillSelect(baseSelect, [...new Set([...Object.keys(data.bases), ...Object.keys(data.coverage.bases)])]
     .map(id => [id, baseName(id)]), 'All bases');
-  fillSelect(pathSelect, data.paths.filter(path => path.samples).map(path => [path.id, pathName(path.id)]), 'All devices');
+  fillSelect(pathSelect, data.paths.map(path => [
+    path.id, pathName(path.id) + (path.samples ? '' : ' (no fresh poses)')
+  ]), 'All devices');
   fillSelect(signalSelect, data.radio.signals.map(signal => [signal.id, signal.label]),
     data.radio.signals.length ? null : 'No radio data');
   setRadioDevices();
@@ -559,12 +561,41 @@ function pick() {
   tip.style.top = `${Math.max(4, y)}px`;
 }
 
+function startView(view, index) {
+  const layers = {
+    movement: ['paths'],
+    problems: ['paths', 'blockers'],
+    coverage: ['coverage', 'blockers'],
+    reflections: ['reflections'],
+  };
+  if (!Object.hasOwn(layers, view)) view = 'movement';
+  const visible = new Set(['room', 'stations', ...layers[view]]);
+  const requested = index !== undefined;
+  const path = requested ? data.paths[index] :
+    data.paths.find(p => p.id === pathSelect.value) || data.paths.find(p => p.samples);
+  pathSelect.value = path?.id || '';
+  if (!path) visible.delete('paths');
+  switches.forEach(input => { input.checked = visible.has(input.dataset.layer); });
+  if (view === 'coverage' && !baseSelect.value && baseSelect.options.length > 1) {
+    const bases = Object.entries(data.coverage.bases);
+    const first = bases.find(([, b]) => b.blockers.length) || bases.find(([, b]) => b.cells.length);
+    baseSelect.value = first ? first[0] : baseSelect.options[1].value;
+  }
+  let note = view === 'problems' ?
+    'Path gaps and possible obstructions are clues. Check Timeline for confirmed interruptions.' : '';
+  if (!path?.samples && (requested || layers[view].includes('paths'))) {
+    note = (path ? path.id : 'Selected tracker') + ' path unavailable. No fresh positions to show.';
+  }
+  byId('view-note').textContent = note;
+  rebuild();
+}
+
 function initialize() {
   setUpLegend();
   try {
     renderer = new THREE.WebGLRenderer({ antialias: true });
   } catch (failure) {
-    error.textContent = 'This room requires WebGL 2. Enable browser graphics acceleration and reopen the file.';
+    error.textContent = 'This room requires WebGL 2. Use the two-dimensional tracker or coverage map in your report instead.';
     console.error(failure);
     return;
   }
@@ -600,7 +631,11 @@ function initialize() {
   switches.forEach(input => input.addEventListener('change', syncVisibility));
   presets.forEach(button => button.addEventListener('click', () => fitCamera(button.dataset.camera)));
   baseSelect.addEventListener('change', rebuild);
-  pathSelect.addEventListener('change', rebuild);
+  pathSelect.addEventListener('change', () => {
+    const path = data.paths.find(p => p.id === pathSelect.value);
+    byId('view-note').textContent = path && !path.samples ? path.id + ' path unavailable. No fresh positions to show.' : '';
+    rebuild();
+  });
   signalSelect.addEventListener('change', () => { setRadioDevices(); rebuild(); });
   deviceSelect.addEventListener('change', rebuild);
   byId('theme').addEventListener('click', event => {
@@ -614,7 +649,13 @@ function initialize() {
   new ResizeObserver(resize).observe(stage);
   resize();
   fitCamera('free');
-  rebuild();
+  byId('reset').addEventListener('click', () => fitCamera('free'));
+  document.querySelectorAll('[data-view]').forEach(button => {
+    button.addEventListener('click', () => startView(button.dataset.view));
+  });
+  const [view, ...parts] = location.hash.slice(1).split('-');
+  const index = parts.join('-');
+  startView(view, !parts.length ? undefined : /^\d+$/.test(index) ? Number(index) : -1);
   error.hidden = true;
   stage.dataset.loaded = 'true';
 }

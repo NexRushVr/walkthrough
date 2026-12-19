@@ -5,6 +5,8 @@ from pathlib import Path
 
 from imgui_bundle import IM_COL32, imgui
 
+from . import tips
+
 # Palette, sizing, and sidebar selection treatment adapted from openhouse (MIT),
 # Copyright (c) 2026 YusufOzmen01. See NOTICE for the openhouse license.
 ACCENT = (110 / 255, 168 / 255, 1, 1)
@@ -40,6 +42,7 @@ def table(name, columns, rows, weights=None):
                 imgui.push_text_wrap_pos(0.)
                 imgui.text_unformatted(str(item))
                 imgui.pop_text_wrap_pos()
+                tips.hint(str(item))
 
         imgui.table_next_row(imgui.TableRowFlags_.headers)
         cells(columns)
@@ -132,6 +135,7 @@ def heading(label, font):
     imgui.push_font(font)
     imgui.text_unformatted(label)
     imgui.pop_font()
+    tips.hint(label)
 
 
 def navigation(label, selected, icon=None):

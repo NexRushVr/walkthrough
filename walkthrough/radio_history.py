@@ -48,7 +48,7 @@ FUTURE_SLACK = timedelta(days=1)  # rows stamped later than this after the compu
 ZIP_MEMBERS = 8  # openhouse logs read from one bug-report zip
 ZIP_SCAN_LIMIT = 256 * 2**20  # bytes unpacked from one bug-report zip at most, over all its openhouse logs
 LOCK_SECONDS = 10
-MIN_PERIOD_WINDOWS = 20  # channel readings (30 s each) per receiver before a period gets a suggestion
+MIN_PERIOD_WINDOWS = 20  # reporting windows (30 s each) per receiver before a period gets a suggestion
 LOG_NAMES = ('openhouse.previous.txt', 'openhouse.txt')
 DRIVER_ROW = re.compile(
     r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}) \[\w+\] "
@@ -1324,7 +1324,7 @@ def suggest_split(events, policy: dict, *, morning: clock_time = clock_time(6),
                   min_windows: int = MIN_PERIOD_WINDOWS) -> dict:
     """Score disjoint homes for daytime and overnight using only measured loss.
 
-    A period whose receivers have fewer than min_windows channel readings each says so instead of suggesting.
+    A period whose receivers have fewer than min_windows reporting windows each says so instead of suggesting.
     """
     if morning >= evening:
         raise replay.InputError("The morning must come before the evening.")
@@ -1378,7 +1378,7 @@ def suggest_split(events, policy: dict, *, morning: clock_time = clock_time(6),
         if counts and min(counts) < min_windows:
             reason = (f"Too little data for {'a day' if period == 'day' else 'an evening'} suggestion yet: "
                       f"each receiver needs at least {min_windows} "
-                      f"channel readings in this period, and the fewest so far is {min(counts)}.")
+                      f"reporting windows in this period, and the fewest so far is {min(counts)}.")
         split["reasons"][period] = reason
     return split
 

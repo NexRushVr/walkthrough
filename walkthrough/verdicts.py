@@ -279,45 +279,28 @@ def timeline(activity, section, result):
 
 
 def coverage(optical, supported, paired):
-    from .occlusion_map import MIN_EXPECTED, SHADOW_MAX
+    from .occlusion_map import BLOCKED, DARK, INCOMPLETE, MIN_EXPECTED, ranked_stations
 
     if not paired:
         return Verdict(UNKNOWN, 'Room map may not match.', 'The station positions may have changed.',
                        'Open the recording with its original room map.')
-    bases = _dict(_dict(optical).get('bases'))
-    dark, weak, blocked, incomplete = [], [], [], False
-    for name, base in bases.items():
-        base = _dict(base)
-        channel = base.get('channel')
-        station = f'Base station {channel}' if channel else str(name).replace('Base ch ', 'Base station ')
-        if any(_dict(b).get('confidence') == 'probable' for b in _rows(base.get('blockers'))):
-            blocked.append(station)
-        if not supported:
-            continue
-        devices = _rows(base.get('devices'))
-        ratios = [r['adjusted_seen'] / r['adjusted_expected'] for r in devices if measured_passes(r)]
-        if not ratios or len(ratios) != len(devices):
-            incomplete = True
-        if not ratios:
-            continue
-        if not any(ratios) and len(ratios) == len(devices):
-            dark.append(station)
-        elif min(ratios) <= SHADOW_MAX:
-            weak.append(station)
-    if dark:
+    stations = ranked_stations(optical, supported=supported)
+    rank, _, station, _ = stations[0] if stations else (INCOMPLETE, None, '', '')
+    if rank == DARK:
         meaning = 'None of the devices with enough measurements detected its expected light.'
+        blocked = next((name for level, _, name, _ in stations if level == BLOCKED), None)
         if blocked:
-            meaning += f' {blocked[0]} may be blocked.'
-        return Verdict(PROBLEM, f'No light detected from {dark[0].replace("Base station", "base station")}.',
+            meaning += f' {blocked} may be blocked.'
+        return Verdict(PROBLEM, f'No light detected from {station.replace("Base station", "base station")}.',
                        meaning, 'Check that the station is on, facing the play area and in view.')
-    if blocked or weak:
-        line = f'{blocked[0]} may be blocked.' if blocked else f'Limited light from {weak[0]}.'
+    if rank < INCOMPLETE:
+        line = f'{station} may be blocked.' if rank == BLOCKED else f'Limited light from {station}.'
         return Verdict(CHECK, line, 'Limited light can come from your own body or an object in the room.',
                        'Repeat the route facing the station and compare coverage.')
     if not supported:
         return Verdict(UNKNOWN, 'No usable Lighthouse 2.0 light data.', 'This check needs Lighthouse 2.0 laser passes.',
                        'Check replay tracking instead.')
-    if incomplete or not bases:
+    if rank == INCOMPLETE:
         return Verdict(UNKNOWN, 'Some station measurements are missing or too short.',
                        f'Each check needs counts for at least {MIN_EXPECTED} expected passes.',
                        'Record more movement in view of the stations.')

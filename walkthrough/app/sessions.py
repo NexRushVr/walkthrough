@@ -4,7 +4,7 @@ from imgui_bundle import imgui, portable_file_dialogs
 
 from walkthrough import catalog, compare, replay, report
 
-from . import safety
+from . import safety, tips
 from .output import staged_output
 
 
@@ -76,13 +76,13 @@ class Sessions:
         return labels
 
     def details(self):
-        changed, index = imgui.combo('Recording', self.selection, self.labels)
+        changed, index = tips.combo('Recording', self.selection, self.labels)
         if changed:
             self.select(index)
         entry, state = self.entries[self.key], self.states[self.key]
         imgui.text_unformatted(f"Verified copies: {state['copies']}   Devices: {len(entry['devices'])}")
         if catalog.invalid_map(entry):
-            imgui.text_wrapped(catalog.map_reason(entry))
+            tips.text(catalog.map_reason(entry))
         for item in entry['copies']:
             for field, stale in [('source', 'stale_sources'), ('report', 'unverifiable_reports')]:
                 if field in item:
@@ -94,7 +94,7 @@ class Sessions:
                     label = {'tracking loss': 'Tracking interruption',
                              'missing samples': 'Missing motion samples'}.get(row['metric'], row['metric'])
                     when = report.recording_time(row.get('start_s'), 2)
-                    imgui.text_wrapped(shown(f"{row['device']}   {label}   {when}"))
+                    tips.text(shown(f"{row['device']}   {label}   {when}"))
 
     def load_link(self, path):
         reports = catalog.linked_report(*self.bindings[path])
@@ -121,7 +121,7 @@ class Sessions:
 
     def choose_device(self, app, side):
         label = 'AB'[side]
-        changed, index = imgui.combo('Report ' + label, self.reports[side], self.link_labels)
+        changed, index = tips.combo('Report ' + label, self.reports[side], self.link_labels)
         if changed and not app.busy:
             path = self.links[index]
             if path in self.devices:
@@ -137,7 +137,7 @@ class Sessions:
                 _start(app, load)
         folder = self.links[self.reports[side]]
         devices, labels = self.device_labels[folder]
-        changed, self.trackers[side] = imgui.combo('Device ' + label, self.trackers[side], labels)
+        changed, self.trackers[side] = tips.combo('Device ' + label, self.trackers[side], labels)
         if changed:
             self.output = None
         return folder, devices[self.trackers[side]]
@@ -145,12 +145,12 @@ class Sessions:
     def comparison(self, app):
         imgui.separator()
         imgui.text_unformatted('Compare two linked reports')
-        imgui.text_wrapped('Check both devices against what you wore. Roles can be guesses.')
+        tips.text('Check both devices against what you wore. Roles can be guesses.')
         a, x = self.choose_device(app, 0)
         b, y = self.choose_device(app, 1)
         imgui.begin_disabled(a == b)
         try:
-            confirmed = imgui.button('Confirm pair and compare')
+            confirmed = tips.button('Confirm pair and compare')
         finally:
             imgui.end_disabled()
         if confirmed and not app.busy:
@@ -177,7 +177,7 @@ class Sessions:
             _start(app, compare_pair)
         if self.output:
             imgui.same_line()
-            if imgui.button('Open comparison folder'):
+            if tips.button('Open comparison folder'):
                 app.open_folder(self.output)
 
 
@@ -236,26 +236,27 @@ def _pick_catalog(app):
 
 def draw(app):
     if app.anonymize:
-        imgui.text_wrapped('Private sessions are hidden in anonymous mode.')
+        tips.text('Private sessions are hidden in anonymous mode.')
         return
     if app.sessions is None:
         app.sessions = Sessions(app.reports / 'catalog')
     panel = app.sessions
-    imgui.text_wrapped('Open a local recording library created with catalog add. Update it to check the linked files again.')
-    imgui.text_wrapped(shown(panel.folder))
+    tips.text('Compare a recording from before a change with one from afterwards. Open a local recording '
+                       'library created with catalog add. Update it to check the linked files again.')
+    tips.text(shown(panel.folder))
     imgui.begin_disabled(app.busy or app.dialog is not None)
     try:
         compact = imgui.get_content_region_avail().x < 29 * imgui.get_font_size()
-        if imgui.button('Refresh' if compact else 'Open or update recording library'):
+        if tips.button('Refresh' if compact else 'Open or update recording library'):
             _refresh(app)
         if not compact:
             imgui.same_line()
-        if imgui.button('Choose folder' if compact else 'Choose catalog folder'):
+        if tips.button('Choose folder' if compact else 'Choose catalog folder'):
             _pick_catalog(app)
         if compact and imgui.is_item_hovered():
             imgui.set_tooltip('Choose catalog folder')
         if panel.notice:
-            imgui.text_wrapped(panel.notice)
+            tips.text(panel.notice)
         if panel.entries:
             panel.details()
             if len(panel.links) > 1:

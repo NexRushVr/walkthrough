@@ -386,7 +386,9 @@ def script_json(payload):
 
 def render(payload):
     template = (HERE / 'room3d_template.html').read_text(encoding='utf-8')
-    template = template.replace('<head>', '<head>' + SCHEMA_TAG, 1)
+    from .glossary import annotate
+
+    template = annotate(template.replace('<head>', '<head>' + SCHEMA_TAG, 1))
     vendor = HERE / 'vendor'
     modules = {'imports': {'three': module_uri(vendor / 'three.module.min.js'),
                            'orbit-controls': module_uri(vendor / 'OrbitControls.js')}}

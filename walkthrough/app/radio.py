@@ -18,7 +18,7 @@ import numpy as np
 
 from walkthrough import radio_cli, radio_history, radio_page, replay
 
-from . import safety, theme
+from . import safety, theme, tips
 from .textures import Image
 
 
@@ -172,14 +172,19 @@ class RadioView:
         clock = {data['dongle']: RadioChart.build(data) for data in
                  radio_page.clock_maps(events, names, anonymous=anonymous, morning=morning, evening=evening)}
         replay.check_cancel(cancel)
+        visible = []
         if anonymous:
-            maps, trimmed = radio_page.period_timeline_maps(events, names, morning=morning, evening=evening), set()
+            maps = radio_page.period_timeline_maps(events, names, morning=morning, evening=evening, visible=visible)
+            trimmed = set()
         else:
-            maps, trimmed = radio_page.timeline_maps(radio_page.timeline_events(events), names, options.bin_minutes)
+            maps, trimmed = radio_page.timeline_maps(radio_page.timeline_events(events), names, options.bin_minutes,
+                                                     visible=visible)
         timeline = {data['dongle']: RadioChart.build(data, data['dongle'] in trimmed) for data in maps}
         replay.check_cancel(cancel)
         summary = radio_history.summary(events, morning=morning, evening=evening)
         summary['receivers'] = {names[serial]: row for serial, row in summary['receivers'].items()}
+        summary['interpretations'] = radio_page.interpretations(events, names, morning, evening)
+        summary['timeline_interpretations'] = radio_page.interpretations(visible, names, morning, evening)
         split, split_error, settings = None, None, {}
         receivers = [serial for serial in options.receivers or () if serial in names]
         dongles = receivers or radio_history.recent_dongles(events)
@@ -534,7 +539,8 @@ def _heatmap(chart, textures):
     rows, width = chart.colors.shape
     dated = 'bin_minutes' in data
     font = imgui.get_font_size()
-    imgui.text_wrapped(chart.description)
+    tips.text(chart.description)
+    tips.hint('MHz, radio channel, failed radio exchange')
     step, labels = chart.ticks
     first = .5
     if data.get('periods'):
@@ -583,12 +589,13 @@ def _heatmap(chart, textures):
         imgui.color_button('##' + text, tuple(_PALETTE[index]), imgui.ColorEditFlags_.no_tooltip, (font, font))
         imgui.same_line()
         imgui.text_unformatted(text)
+        tips.hint(text)
     imgui.color_button('##missing', tuple(_PALETTE[_MISSING]), imgui.ColorEditFlags_.no_tooltip, (font, font))
     imgui.same_line()
     faint = radio_page.FAINT_NOTE + ' ' if 'days' in data else ''
-    imgui.text_wrapped(f'{radio_page.EMPTY_NOTE} {faint}Hover for details.')
+    tips.text(f'{radio_page.EMPTY_NOTE} {faint}Hover for details.')
     if chart.note:
-        imgui.text_wrapped(chart.note)
+        tips.text(chart.note)
 
 
 def _percent(value):
@@ -596,31 +603,31 @@ def _percent(value):
 
 
 def _split(app, view):
-    imgui.separator_text('Suggested channels')
+    tips.separator('Suggested channels')
     if view.split_error:
-        imgui.text_wrapped(view.split_error)
+        tips.text(view.split_error)
         return
     if view.split is None:
-        imgui.text_wrapped('No suggestion: there are no channel readings yet.')
+        tips.text('No suggestion: there are no channel readings yet.')
         return
     if any(reason is None for reason in view.split['reasons'].values()):
-        imgui.text_wrapped(radio_page.estimate_note(view.split))
+        tips.text(radio_page.estimate_note(view.split))
     names = radio_page.split_names(view.split, view.names)
     # The hours the split was computed for, not the sliders' current position.
     morning, evening = view.morning, view.evening
     for period, hours in (('day', f'{morning:%H:%M}-{evening:%H:%M}'), ('evening', f'{evening:%H:%M}-{morning:%H:%M}')):
-        imgui.text_colored(theme.ACCENT, f'{period.title()} ({hours} local)')
+        tips.colored(theme.ACCENT, f'{period.title()} ({hours} local)')
         columns = ['Receiver', 'Current (MHz)', 'Estimated failed radio exchanges', 'Observed failed radio exchanges (windows)']
         reason = view.split['reasons'][period]
         if reason:
-            imgui.text_wrapped(reason)
+            tips.text(reason)
         else:
             columns += ['Suggested (MHz)', 'Estimated failed radio exchanges']
             if app.anonymize:
-                imgui.text_wrapped('Settings to paste contain receiver serials, so they are hidden in anonymous mode.')
+                tips.text('Settings to paste contain receiver serials, so they are hidden in anonymous mode.')
             else:
                 theme.continue_row(f'Copy {period} settings', button=True)
-                if imgui.button(f'Copy {period} settings'):
+                if tips.button(f'Copy {period} settings'):
                     copy_settings(app, period)
                 if imgui.is_item_hovered():
                     imgui.set_tooltip('Contains receiver serials. Keep these settings private.')
@@ -637,15 +644,15 @@ def _split(app, view):
             theme.table(f'split-{period}', columns, rows)
         for note in radio_page.worse_notes(view.split, period, view.names):
             imgui.push_style_color(imgui.Col_.text, theme.WARN)
-            imgui.text_wrapped(note)
+            tips.text(note)
             imgui.pop_style_color()
 
 
 def _health(view):
-    imgui.separator_text('Receiver history and timing problems')
+    tips.separator('Receiver history and timing problems')
     rows = view.health_rows
     if rows:
-        theme.table('radio-health', ('Receiver', 'Day readings (days)', 'Evening readings (evenings)', 'Sync windows',
+        theme.table('radio-health', ('Receiver', 'Day reporting windows (days)', 'Evening reporting windows (evenings)', 'Sync windows',
                                 'Timing interruptions', 'Per monitored hour', 'Cycle restarts'), rows)
     else:
         imgui.text_disabled('No readings yet.')
@@ -666,7 +673,7 @@ def _options(app):
     if not app.anonymize:
         theme.continue_row('Timeline bins', extra=imgui.get_font_size() * 8 + imgui.get_style().item_inner_spacing.x)
         imgui.set_next_item_width(imgui.get_font_size() * 8)
-        moved, state.bins = imgui.combo('Timeline bins', state.bins, list(BIN_LABELS))
+        moved, state.bins = tips.combo('Timeline bins', state.bins, list(BIN_LABELS))
         changed |= moved
     for label, name, low in (('Day starts', 'morning', 0), ('Evening starts', 'evening', 1)):
         if low:
@@ -682,9 +689,9 @@ def _split_options(app, view):
     """suggest --dongle, --exclude and --settings. Returns whether the view must be rebuilt."""
     state = app.radio
     changed = False
-    if not imgui.collapsing_header('Suggestion options'):
+    if not tips.header('Advanced   /   Suggestion options'):
         return False
-    imgui.text_wrapped('Receivers in the split (none ticked: the receivers seen in the last week):')
+    tips.text('Receivers in the split (none ticked: the receivers seen in the last week):')
     for serial, name in sorted(view.names.items(), key=lambda item: item[1]):
         ticked = state.receivers is not None and serial in state.receivers
         moved, ticked = imgui.checkbox(f'{name}##receiver', ticked)
@@ -693,7 +700,7 @@ def _split_options(app, view):
             chosen.symmetric_difference_update({serial})
             state.receivers = chosen or None
             changed = True
-    imgui.text_wrapped('Channels to leave out (MHz):')
+    tips.text('Channels to leave out (MHz):')
     for index, freq in enumerate(radio_history.FREQUENCIES):
         if index % 8:
             theme.continue_row(str(freq), extra=imgui.get_frame_height() + imgui.get_style().item_inner_spacing.x)
@@ -701,16 +708,16 @@ def _split_options(app, view):
         if moved:
             state.exclude.symmetric_difference_update({freq})
             changed = True
-    if imgui.button('Choose channel settings file'):
+    if tips.button('Choose channel settings file'):
         pick_settings(app)
     if state.settings is not None:
         theme.continue_row("Use openhouse's settings", button=True)
-        if imgui.button("Use openhouse's settings"):
+        if tips.button("Use openhouse's settings"):
             use_openhouse_settings(app)
-        imgui.text_wrapped('Channel rules from a chosen file' if app.anonymize else
+        tips.text('Channel rules from a chosen file' if app.anonymize else
                            f'Channel rules from {state.settings}')
     else:
-        imgui.text_wrapped("Channel rules from openhouse's settings, read only, when there are any.")
+        tips.text("Channel rules from openhouse's settings, read only, when there are any.")
     return changed
 
 
@@ -720,16 +727,16 @@ def _watch_options(app):
     label = 'Stop after (min, 0 = when you stop it)'
     width = imgui.get_font_size() * 6
     if width + imgui.calc_text_size(label).x + imgui.get_style().item_inner_spacing.x > imgui.get_content_region_avail().x:
-        imgui.text_wrapped(label)
+        tips.text(label)
         label = '##watch-minutes'
     imgui.set_next_item_width(width)
     _, minutes = imgui.input_int(label, state.watch_minutes, 15, 60)
     state.watch_minutes = max(0, min(minutes, 7 * 24 * 60))
     theme.continue_row('Also save a watch file', button=True)
-    if imgui.button('Also save a watch file'):
+    if tips.button('Also save a watch file'):
         pick_watch_file(app)
     if state.watch_file is not None:
-        imgui.text_wrapped('Watch file chosen' if app.anonymize else str(state.watch_file.name))
+        tips.text('Watch file chosen' if app.anonymize else str(state.watch_file.name))
     imgui.end_disabled()
 
 
@@ -738,91 +745,107 @@ def _clear_popup(app):
         imgui.open_popup('Clear radio history')
     visible, _ = imgui.begin_popup_modal('Clear radio history', flags=imgui.WindowFlags_.always_auto_resize)
     if visible:
-        imgui.text_wrapped('Remove every saved radio reading? This cannot be undone. The next update reads '
+        tips.text('Remove every saved radio reading? This cannot be undone. The next update reads '
                            'openhouse\'s two current logs again.')
-        if imgui.button('Clear history'):
+        if tips.button('Clear history'):
             clear(app)
             imgui.close_current_popup()
         imgui.same_line()
-        if imgui.button('Keep it'):
+        if tips.button('Keep it'):
             app.radio.confirm_clear = False
             imgui.close_current_popup()
         imgui.end_popup()
 
 
-def draw(app):
+def _collection(app, view):
     state = app.radio
-    view = state.view
     imgui.begin_disabled(app.busy or app.dialog is not None or state.loading is not None)
-    if imgui.button('Update from openhouse logs'):
+    if tips.button('Update from openhouse logs'):
         update(app)
     theme.continue_row('Import logs or bug reports', button=True)
-    if imgui.button('Import logs or bug reports'):
+    if tips.button('Import logs or bug reports'):
         pick_import(app)
     theme.continue_row('Open wireless details', button=True)
-    if imgui.button('Open wireless details') and view is not None:
+    if tips.button('Open wireless details') and view is not None:
         open_report(app)
-    theme.continue_row('Clear history', button=True)
-    if imgui.button('Clear history'):
-        request_clear(app)
+        app.wake()
     imgui.end_disabled()
-    if imgui.button('Stop watching' if state.watch is not None else 'Watch while playing'):
+    if state.watch is None and tips.button('Watch while playing'):
         toggle_watch(app)
-    if imgui.is_item_hovered():
+    if state.watch is None and imgui.is_item_hovered():
         imgui.set_tooltip('Saves new readings from openhouse\'s log while Walkthrough stays open. '
                           'Stops when you click again or close Walkthrough.')
     _watch_options(app)
+    imgui.separator()
+    imgui.begin_disabled(app.busy or app.dialog is not None or state.loading is not None)
+    if tips.button('Clear history'):
+        request_clear(app)
+    imgui.end_disabled()
     _clear_popup(app)
     if state.watch_note:
-        imgui.text_wrapped(state.watch_note)
+        tips.text(state.watch_note)
+
+
+def draw(app):
+    state = app.radio
+    view = state.view
+    if state.watch is not None:
+        tips.colored(theme.GOOD, 'Watching for new receiver readings while Walkthrough is open.')
+        if tips.button('Stop watching'):
+            toggle_watch(app)
+    if not view or not view.clock:
+        tips.text("There isn't enough wireless history to compare yet.")
+        tips.text('Import receiver logs or watch while playing to compare different times of day.')
     if state.error:
         imgui.push_style_color(imgui.Col_.text, theme.BAD)
-        imgui.text_wrapped(state.error)
+        tips.text(state.error)
         imgui.pop_style_color()
-    if view is None:
-        imgui.text_wrapped('Loading radio history...' if app.busy or state.loading is not None else
+    if view is None:  # A first import is available even before history is loaded.
+        tips.text('Loading radio history...' if app.busy or state.loading is not None else
                            'Use Update from openhouse logs to read the radio history.')
-        imgui.text_wrapped(KEEP_OPENING)
-        return
-    for line in view.lines:
-        imgui.text_wrapped(line)
-    if view.limited:
-        imgui.text_wrapped(f'Showing the newest {radio_page.days_label(view.options.days)}.')
-    imgui.begin_disabled(app.busy or state.loading is not None)
-    changed = _options(app)
-    imgui.end_disabled()
-    if not view.events:
-        imgui.text_wrapped(NO_HISTORY)
-        imgui.text_wrapped(KEEP_OPENING)
-        if changed:
-            rebuild(app)
-        return
-    if not view.clock:
-        imgui.text_wrapped(radio_page.NO_ROWS + '. ' + radio_page.NO_ROWS_HELP)
     else:
+        for line in view.lines:
+            tips.text(line)
+        if view.limited:
+            tips.text(f'Showing the newest {radio_page.days_label(view.options.days)}.')
+        if not view.events:
+            tips.text(NO_HISTORY)
+        elif not view.clock:
+            tips.text(radio_page.NO_ROWS + '. ' + radio_page.NO_ROWS_HELP)
+    if view and view.clock:
         names = view.receivers
         state.receiver = min(state.receiver, len(names) - 1)
         imgui.set_next_item_width(imgui.get_font_size() * 12)
-        _, state.receiver = imgui.combo('Receiver', state.receiver, names)
+        _, state.receiver = tips.combo('Receiver', state.receiver, names)
         label = 'Day and evening' if app.anonymize else 'Hour of day'
         extra = imgui.get_frame_height() + imgui.get_style().item_inner_spacing.x
-        theme.continue_row(label, extra=extra)
         if imgui.radio_button(label, not state.timeline):
             state.timeline = False
         theme.continue_row('Timeline', extra=extra)
         if imgui.radio_button('Timeline', state.timeline):
             state.timeline = True
+        key = 'timeline_interpretations' if state.timeline else 'interpretations'
+        for line in view.summary.get(key, {}).get(names[state.receiver], ()):
+            tips.text(line)
+        tips.text(radio_page.BIAS)
         chart = (view.timeline if state.timeline else view.clock).get(names[state.receiver])
         if chart:
             _heatmap(chart, app.textures)
         else:
-            imgui.text_wrapped('No channel readings in this period.')
-    _health(view)
-    imgui.begin_disabled(app.busy or state.loading is not None or app.dialog is not None)
-    changed |= _split_options(app, view)
+            tips.text('No channel readings in this period.')
+    _collection(app, view)
+    imgui.begin_disabled(app.busy or state.loading is not None)
+    changed = _options(app)
     imgui.end_disabled()
-    _split(app, view)
+    if view and view.events:
+        if state.timeline:
+            tips.text('Receiver history and suggestions use all days in the selected period.')
+        _health(view)
+        imgui.begin_disabled(app.busy or state.loading is not None or app.dialog is not None)
+        changed |= _split_options(app, view)
+        imgui.end_disabled()
+        _split(app, view)
     imgui.spacing()
-    imgui.text_wrapped(KEEP_OPENING)
+    tips.text(KEEP_OPENING)
     if changed:
         rebuild(app)

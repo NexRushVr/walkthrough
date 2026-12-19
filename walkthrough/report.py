@@ -197,7 +197,7 @@ def table(head, rows, anchor=None):
     return f'<div class="scroll"><table><thead><tr>{header}</tr></thead><tbody>{body}</tbody></table></div>'
 
 
-def map_svg(series, markers, labels, flip_y=False):
+def map_svg(series, markers, labels, flip_y=False, *, spots=()):
     """Scaled engineering drawing. Series contain (x, y, width, opacity, hover text)."""
     xy = [(x, y) for _, pts in series for x, y, _, _, _ in pts] + [(x, y) for x, y, _ in markers]
     if not xy:
@@ -234,6 +234,13 @@ def map_svg(series, markers, labels, flip_y=False):
         parts.append(f'<circle class="base" cx="{px(x):.1f}" cy="{py(y):.1f}" r="5">'
                      f'<title>{escape(label)}</title></circle><text class="base-label" x="{px(x)+8:.1f}" '
                      f'y="{py(y)-7:.1f}">{escape(label)}</text>')
+    for i, x, y, label, old in spots:
+        cx, cy = px(x), py(y)
+        right = cx < width / 2 + 54
+        fill = 'var(--card)' if old else '#e34545'
+        parts.append(f'<g id="spot-{i}" class="pin"><circle cx="{cx:.1f}" cy="{cy:.1f}" r="7" fill="{fill}" stroke="#e34545" stroke-width="3"/>'
+                     f'<text class="base-label" x="{cx + (12 if right else -12):.1f}" y="{cy-9:.1f}" '
+                     f'text-anchor="{"start" if right else "end"}" style="font-weight:bold">{escape(label)}</text></g>')
     parts.append(f'<text x="{width/2+54:.1f}" y="{height+65:.1f}" text-anchor="middle">{escape(labels[0])}</text>'
                  f'<text x="10" y="16">{escape(labels[1])}</text></svg>')
     return ''.join(parts)
@@ -263,6 +270,9 @@ th{white-space:nowrap}.maps{display:grid;grid-template-columns:repeat(auto-fit,m
 
 
 def html_page(title, recording, body):
+    from .glossary import annotate
+
+    body = annotate(body)
     return f'''<!doctype html><html lang="en"><meta charset="utf-8">{SCHEMA_TAG}
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>{escape(title)}</title>
 <style>{STYLE}</style><body><button id="theme" type="button">Toggle theme</button>

@@ -106,7 +106,12 @@ h1 { font-size: clamp(1.3rem, 2vw, 1.7rem); letter-spacing: -.035em; font-weight
 </header>
 <main class="workspace">
   <section class="viewer" aria-label="Interactive 3D room">
-    <div class="bar"><strong>Room view</strong>
+    <div class="bar"><div class="preset" role="group" aria-label="Starting layers">
+        <button type="button" data-view="movement">My movement</button>
+        <button type="button" data-view="problems">Tracking problems</button>
+        <button type="button" data-view="coverage">Base station coverage</button>
+        <button type="button" id="reset">Reset view</button>
+      </div>
       <div class="preset" role="group" aria-label="Camera preset">
         <button type="button" data-camera="free" aria-pressed="true">Free</button>
         <button type="button" data-camera="top" aria-pressed="false">Top</button>
@@ -127,6 +132,7 @@ h1 { font-size: clamp(1.3rem, 2vw, 1.7rem); letter-spacing: -.035em; font-weight
     <section class="layer">
       <label class="layer-title"><input type="checkbox" data-layer="room" checked> Floor and room bounds</label>
       <p id="floor-note"></p>
+      <p id="view-note"></p>
     </section>
     <section class="layer">
       <label class="layer-title"><input type="checkbox" data-layer="stations" checked> Base stations and facing</label>
@@ -134,7 +140,7 @@ h1 { font-size: clamp(1.3rem, 2vw, 1.7rem); letter-spacing: -.035em; font-weight
       <p>Local −Z faces forward. FOV guide ±80° H / ±57.5° V.</p>
     </section>
     <section class="layer">
-      <label class="layer-title"><input type="checkbox" data-layer="coverage" checked> Optical coverage</label>
+      <label class="layer-title"><input type="checkbox" data-layer="coverage"> Optical coverage</label>
       <label class="filter">Base <select id="base"></select></label>
       <div class="swatches">
         <span><i class="swatch" style="--swatch: var(--lit)"></i>Lit</span>
@@ -143,7 +149,7 @@ h1 { font-size: clamp(1.3rem, 2vw, 1.7rem); letter-spacing: -.035em; font-weight
       <p id="coverage-note"></p>
     </section>
     <section class="layer">
-      <label class="layer-title"><input type="checkbox" data-layer="blockers" checked> Possible obstructions</label>
+      <label class="layer-title"><input type="checkbox" data-layer="blockers"> Possible obstructions</label>
       <div class="swatches">
         <span><i class="swatch" style="--swatch: var(--probable)"></i>Probable</span>
         <span><i class="swatch outline" style="--swatch: var(--weak)"></i>Weak</span>
@@ -151,7 +157,7 @@ h1 { font-size: clamp(1.3rem, 2vw, 1.7rem); letter-spacing: -.035em; font-weight
       <p id="blocker-note"></p>
     </section>
     <section class="layer">
-      <label class="layer-title"><input type="checkbox" data-layer="radio" checked> Wireless problem areas</label>
+      <label class="layer-title"><input type="checkbox" data-layer="radio"> Wireless problem areas</label>
       <label class="filter">Signal <select id="signal"></select></label>
       <label class="filter">Device <select id="radio-device"></select></label>
       <div class="scale" aria-hidden="true"></div>
@@ -165,7 +171,7 @@ h1 { font-size: clamp(1.3rem, 2vw, 1.7rem); letter-spacing: -.035em; font-weight
       <details class="device-key"><summary>Body roles and colors</summary><ul id="path-key"></ul></details>
     </section>
     <section class="layer">
-      <label class="layer-title"><input type="checkbox" data-layer="reflections" checked> Reflections</label>
+      <label class="layer-title"><input type="checkbox" data-layer="reflections"> Reflections</label>
       <div class="swatches">
         <span><i class="swatch outline" style="--swatch: var(--reflection)"></i>Fitted surface</span>
         <span><i class="swatch" style="--swatch: var(--hit)"></i>Hit location</span>

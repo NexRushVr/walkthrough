@@ -313,6 +313,27 @@ def analyze(info, a):
     return out
 
 
+def placements(data):
+    """Report every duplicate, keeping confirmed assignments distinct from guesses."""
+    labels = {}
+    groups = {}
+    for device, item in data['devices'].items():
+        confirmed = item.get('confirmed_role')
+        role = placement(confirmed or item.get('guess'))
+        if role == 'unknown':
+            labels[device] = 'Placement unknown'
+            continue
+        labels[device] = f'Confirmed {role}' if confirmed else f'Possibly your {role}'
+        groups.setdefault(role, []).append(device)
+    warnings = []
+    for role, devices in groups.items():
+        if len(devices) > 1:
+            assigned = sum(bool(data['devices'][d].get('confirmed_role')) for d in devices)
+            warning = 'Conflicting assignments' if assigned > 1 else 'Possible duplicate'
+            warnings.append(f'{warning} for {role} - {", ".join(devices)}. Check what you wore.')
+    return labels, warnings
+
+
 def render(data):
     rows = []
     interpretations = []
@@ -332,14 +353,21 @@ def render(data):
                                    f'with {pair["agreement_pct"]:.1f}% agreement over {pair["seconds"]:.0f} s.</p>')
     f = data['floor']
     note = '' if data['head_device'] else '<p>Not enough data to identify a moving head reference.</p>'
-    return (f'<section><h2>Role guesses</h2><p>Inferred floor at room y = {fmt(f["y_m"])} m. '
+    labels, conflicts = placements(data)
+    warnings = ''.join(f'<p><strong>{escape(w)}</strong></p>' for w in conflicts)
+    return ('<section><h2>Check tracker placement</h2>' + warnings + note
+            + '<p>Guesses come from movement. Placement confidence is a matching score, '
+            'not the chance that a guess is correct.</p>'
+            + table(['Device', 'Body placement'], labels.items())
+            + '</section><details><summary>Details · Role guesses and motion evidence</summary>'
+            + f'<p>Inferred floor at room y = {fmt(f["y_m"])} m. '
             f'{escape(f["evidence"])} {escape(data["head_reason"])} '
             f'{escape(data["head_yaw"].get("method", ""))}</p>'
-            + note + table(['Device', 'Hardware', 'Guess', 'Placement confidence', 'Time with a known position (s)', 'Height m', 'Below head m',
+            + table(['Device', 'Hardware', 'Guess', 'Placement confidence', 'Time with a known position (s)', 'Height m', 'Below head m',
                      'Forward m', 'Right m', 'Swing m', 'Typical rotation speed (°/s)', 'Accel g', 'Step Hz', 'First / middle / last'],
                            rows, 'role')
             + ''.join(interpretations)
-            + '</section><section><h2>What the numbers mean</h2><p>The recording supplies IMU motion and hardware '
+            + '</details><section><h2>What the numbers mean</h2><p>The recording supplies IMU motion and hardware '
             'identity. Openhouse supplies the pose estimates; the table uses medians of fresh pose bins. Negative right '
             'means left. Swing is the 80th-percentile horizontal spread around the device’s usual position in the '
             'headset frame. Gyro and acceleration are RMS values, and acceleration is the deviation of its magnitude from '

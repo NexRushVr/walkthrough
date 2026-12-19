@@ -461,7 +461,10 @@ def render_radio(row, markers, duration):
             return '<p>No Doorman radio-exchange reports could be assigned to this tracker during the capture.</p>'
         return ''
     radio = row['radio_exchange']
-    cap = max(1., radio['mean_loss_pct'] * 2)
+    mean = exchange_percentage(row)
+    if mean is None:
+        return '<p>Receiver readings unavailable for this device.</p>'
+    cap = max(1., mean * 2)
     dots = [((x+.5)*CELL, (z+.5)*CELL, CELL, .12 + .88 * min(1., loss/cap),
              f'({(x+.5)*CELL:.2f}, {(z+.5)*CELL:.2f}) m: {loss:.2f}% failed radio exchanges on average, '
              f'{seconds:.1f} s of poses across {n} reports') for x, z, seconds, loss, n in radio['floor_cells']]
@@ -471,10 +474,10 @@ def render_radio(row, markers, duration):
     cadence_text = (f'Median interval between same-slot reports {cadence:.3f} s.' if cadence is not None else
                     'The capture has no consecutive reports on a slot for a cadence estimate.')
     return ('<h3>Doorman failed radio exchanges</h3>'
-            f'<p>Mean share of failed radio exchanges {radio["mean_loss_pct"]:.2f}% across {len(windows)} slot reports. '
+            f'<p>Mean share of failed radio exchanges {mean:.2f}% across {len(windows)} slot reports. '
             f'{cadence_text}</p>'
             '<div class="maps"><div><h3>Floor grid</h3>' +
-            (map_svg([('loss', dots)], markers, ['Room x (m)', 'Room z (m)']) if dots else
+            (map_svg([('loss', dots)], markers, ['Across the room (m)', 'Along the room (m)']) if dots else
              '<p>No fresh poses overlapped the assigned radio windows.</p>') +
             '</div><div><h3>Failed radio exchanges over time</h3>' + radio_timeline(windows, duration) +
             '<h3>Signal strength (dBm)</h3><p><span class="key" style="background:var(--blue)"></span> Dongle hears tracker '
@@ -483,7 +486,45 @@ def render_radio(row, markers, duration):
             table(['Receiver', *RADIO_FIT_COLUMNS], fits))
 
 
+def percentage(value):
+    """Only measured, finite percentages are comparable. Exclude booleans too."""
+    return value if type(value) in (int, float) and 0 <= value <= 100 else None
+
+
+def exchange_percentage(row):
+    radio = row.get('radio_exchange')
+    return percentage(radio.get('mean_loss_pct')) if isinstance(radio, dict) else None
+
+
+def most_missing(data):
+    rows = data['devices'].items()
+    measured = [(name, value) for name, row in rows
+                if row.get('motion_measured', True) and (value := percentage(row.get('missing_pct'))) is not None]
+    return max(measured, key=lambda pair: pair[1])[0] if measured else None
+
+
+DEVICE_LINKS = """
+<script>
+{
+  function showDevice() {
+    const id = location.hash.slice(1);
+    if (!id.startsWith('wireless-')) return;
+    const selected = document.getElementById(id);
+    if (!selected) return;
+    document.querySelectorAll('details[id^="wireless-"]').forEach(section => {
+      section.open = section === selected;
+    });
+    selected.scrollIntoView();
+  }
+  addEventListener('hashchange', showDevice);
+  showDevice();
+}
+</script>
+"""
+
+
 def render(data, *, short_stations=True):
+    lead = most_missing(data)
     summary = []
     parts = []
     markers = [(p[0], p[2], s[-4:] if short_stations else s) for s, p in data['stations'].items()]
@@ -491,16 +532,18 @@ def render(data, *, short_stations=True):
         if not row.get('motion_measured', True):
             summary.append((d, row['receiver'] or '-', f'{row["received"]:,}', '-', 'Not measured',
                             '-', '-', '-', '-'))
-            parts.append(f'<details><summary>{escape(d)} · {escape(row["model"])}</summary><p>{UNMEASURED}</p>'
+            parts.append(f'<details id="wireless-{len(parts)}"><summary>{escape(d)} · {escape(row["model"])}</summary><p>{UNMEASURED}</p>'
                          + render_radio(row, markers, data['duration_s']) + '</details>')
             continue
         dr = row['direction']
         shown = shown_bearing(dr)
+        missing = percentage(row.get('missing_pct'))
         summary.append((d, row['receiver'] or '—', f'{row["received"]:,}', f'{row["missing"]:,}',
-                        fmt(row['missing_pct'], 4), fmt(row['first_half_pct'], 4), fmt(row['second_half_pct'], 4),
+                        fmt(missing, 4), fmt(percentage(row.get('first_half_pct')), 4),
+                        fmt(percentage(row.get('second_half_pct')), 4),
                         shown, dr['confidence']))
         dots = {'loss': [], 'hot': []}
-        cap = max(row['hotspot_threshold_pct'], 2*(row['missing_pct'] or 0.), 1.)
+        cap = max(percentage(row.get('hotspot_threshold_pct')) or 0., 2*(missing or 0.), 1.)
         for x, z, r, m, hot in row['floor_cells']:
             color = 'hot' if hot else 'loss'
             share = pct(m, r+m)
@@ -522,19 +565,20 @@ def render(data, *, short_stations=True):
             cross += f'<p>Receiver identity: {escape(row["receiver_source"])}.</p>'
         angular = [(i*30, f'{mr:,}', fmt(pct(mr, rr+mr)), f'{mb:,}', fmt(pct(mb, rb+mb)))
                    for (i, rr, mr), (_, rb, mb) in zip(row['room_bearing_counts'], row['body_bearing_counts'])]
-        parts.append(f'<details><summary>{escape(d)} · {escape(row["model"])}</summary>'
+        parts.append(f'<details{" open" if d == lead else ""} id="wireless-{len(parts)}">'
+                     f'<summary>{escape(d)} · {escape(row["model"])}</summary>'
                      '<h3>Missing motion samples</h3><div class="maps"><div><h3>Floor grid</h3>'
-                     + map_svg(list(dots.items()), markers, ['Room x (m)', 'Room z (m)'])
+                     + map_svg(list(dots.items()), markers, ['Across the room (m)', 'Along the room (m)'])
                      + '</div><div><h3>Missing motion samples over time</h3>' + timeline_svg(row['minute_counts'])
                      + f'<p>{row["mapped_missing"]:,} of {row["missing"]:,} missing samples mapped. '
                      f'{row["long_gap_missing"]:,} were in gaps longer than 0.2 s.</p>{cross}</div></div>'
-                     f'<h3>Inferred receiver bearing {shown} · {escape(dr["confidence"])}</h3><p>{escape(details)}</p>'
+                     f'<details><summary>Expert · Receiver direction and counts</summary><h3>Inferred receiver bearing {shown} · {escape(dr["confidence"])}</h3><p>{escape(details)}</p>'
                      '<h3>Bearing counts</h3>'
                      + table(['Bearing °', 'Room missing', 'Room samples missing (%)', 'Body missing', 'Body samples missing (%)'], angular)
                      + '<h3>Areas with more missing motion samples</h3>'
                      + (table(['x m', 'z m', 'Missing motion samples (%)', 'Missing', 'Expected'], hot_rows) if hot_rows else
                         '<p>No cells passed the threshold for missing samples.</p>')
-                     + render_radio(row, markers, data['duration_s']) + '</details>')
+                     + '</details>' + render_radio(row, markers, data['duration_s']) + '</details>')
     radio_section = ''
     if data['doorman_receivers']:
         radio_summary = [(receiver, ', '.join(row['trackers']), *radio_fit_row(row['direction']))
@@ -554,6 +598,11 @@ def render(data, *, short_stations=True):
     elif all(row['direction']['confidence'] == 'insufficient' for row in data['devices'].values()):
         note = '<p>Not enough data to fit a receiver bearing from motion samples.</p>'
     positions = escape(data.get('position_note', 'Position comes from fresh replay poses.'))
+    if lead is not None:
+        value = data['devices'][lead]['missing_pct']
+        note = (f'<p>{escape(lead)} had the highest share of missing motion samples ({value:.2f}%). '
+                'Compare the same movement closer to the receiver.</p>') + note
+        parts.insert(0, parts.pop(list(data['devices']).index(lead)))
     return ('<section><h2>Wireless motion samples</h2>' + note +
             '<p>Missing motion samples are counted as a share of expected samples (received plus missing). '
             'Failed radio exchanges are counted as a share of attempts in each reported window. '
@@ -562,13 +611,15 @@ def render(data, *, short_stations=True):
             f'{positions} Darker squares show a higher missing share. '
             'Orange squares are inferred candidates above the device’s own median. The counts alone cannot '
             'identify a desk, phone, PC or other source. Time starts at the first recorded report.</p>'
+            + ''.join(parts) + DEVICE_LINKS + '<details><summary>Details · All devices</summary>'
             + table(['Device', 'Receiver', 'Received', 'Missing', 'Missing motion samples (%)', 'First half %', 'Second half %',
                      'Fit bearing', 'Fit confidence'], summary)
-            + '</section>' + radio_section + '<section><h2>How to read the bearings</h2><p>Both bearings point from the head '
+            + '</details></section><details><summary>Expert · Receiver measurements</summary>'
+            + radio_section + '<section><h2>How to read the bearings</h2><p>Both bearings point from the head '
             'toward the device. Room 0° is −z and 90° is +x. Body 0° is forward and 90° is to the player’s right. '
             'The fit looks for fewer missing samples when the device is on the receiver-facing side of the player. '
             'It compares similar places and times, then resamples minute blocks and compares session halves. '
-            'Weak estimates are too uncertain to recommend moving a receiver.</p></section>' + ''.join(parts))
+            'Weak estimates are too uncertain to recommend moving a receiver.</p></section></details>')
 
 
 def main(*, priority=lower_priority):

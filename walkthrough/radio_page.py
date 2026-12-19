@@ -136,8 +136,8 @@ def timeline_events(events, days=TIMELINE_DAYS):
     return [event for event in events if event['time'].date() >= cutoff]
 
 
-def timeline_maps(events, names, bin_minutes=None):
-    """Private timeline: local time bins per receiver, trimmed to the newest MAX_COLUMNS bins."""
+def timeline_maps(events, names, bin_minutes=None, *, visible=None):
+    """Trim per receiver and optionally collect the exact rows used in the chart."""
     data, trimmed = [], set()
     # Automatic grids can grow to hourly bins. Keep that resolution after
     # trimming even if only a few recent readings survive a long gap.
@@ -152,6 +152,8 @@ def timeline_maps(events, names, bin_minutes=None):
             rows = [row for row in rows if row['time'] >= cutoff]
             size = minutes
             trimmed.add(names[serial])
+        if visible is not None:
+            visible.extend(rows)
         starts, size = radio_history.channel_bins(rows, size)
         start, step = starts[0], timedelta(minutes=size)
         data.append(_map(names[serial], [when.isoformat(' ', timespec='minutes') for when in starts], rows,
@@ -159,7 +161,7 @@ def timeline_maps(events, names, bin_minutes=None):
     return data, trimmed
 
 
-def period_timeline_maps(events, names, *, days=7, morning=clock_time(6), evening=clock_time(20)):
+def period_timeline_maps(events, names, *, days=7, morning=clock_time(6), evening=clock_time(20), visible=None):
     """Anonymous timeline: a day and an evening column for each of the newest numbered days."""
     numbers = radio_history.relative_days(events, morning) if events else {}
     if not numbers:
@@ -172,8 +174,13 @@ def period_timeline_maps(events, names, *, days=7, morning=clock_time(6), evenin
         n = numbers[radio_history.period_day(when, morning)]
         return None if n < first else 2 * (n - first) + int(radio_history.in_evening(when, morning, evening))
 
-    return [_map(names[serial], columns, rows, column, periods=True)
-            for serial, rows in sorted(radio_history._channel_groups(events).items())]
+    maps = []
+    for serial, rows in sorted(radio_history._channel_groups(events).items()):
+        rows = [row for row in rows if column(row['time']) is not None]
+        if visible is not None:
+            visible.extend(rows)
+        maps.append(_map(names[serial], columns, rows, column, periods=True))
+    return maps
 
 
 def days_label(count):
@@ -266,6 +273,40 @@ def summary_rows(events, names):
                           sum(row['restarts'] for row in sync[dongle]), len(repeaters[dongle]),
                           ' / '.join(f'0x{mask:X}' for mask in masks) or '-'))
     return links, sync_rows
+
+
+def interpretations(events, names, morning=clock_time(6), evening=clock_time(20)):
+    """Compare measured channel percentages with equal weight, like the heatmap."""
+    result = {}
+    for serial, rows in radio_history._channel_groups(events).items():
+        totals, counts, windows, dates = [0., 0.], [0, 0], [0, 0], [set(), set()]
+        off = 0
+        for row in rows:
+            period = int(radio_history.in_evening(row['time'], morning, evening))
+            windows[period] += 1
+            dates[period].add(radio_history.period_day(row['time'], morning))
+            for value in row['loss'].values():
+                if value is None:
+                    off += 1
+                else:
+                    totals[period] += value
+                    counts[period] += 1
+        means = [round(total / count, 2) if count else None for total, count in zip(totals, counts)]
+        if None in means:
+            lead = 'There are too few readings to compare day and evening.'
+        elif means[0] == means[1]:
+            lead = 'Day and evening had the same average to two decimal places.'
+        else:
+            higher = 'Daytime' if means[0] > means[1] else 'Evening'
+            lead = f'{higher} readings had a higher share of failed radio exchanges.'
+        lines = [lead]
+        for title, mean, count, reports, days in zip(('Day', 'Evening'), means, counts, windows, dates):
+            value = 'No readings' if mean is None else f'{mean:.2f}% failed'
+            lines.append(f"{title}   {value}   /   {count:,} frequency measurement{'s' if count != 1 else ''} "
+                         f"in {reports:,} reporting window{'s' if reports != 1 else ''} across {days_label(len(days))}")
+        lines.append(f'{off:,} switched-off readings excluded. Compare the same hours on several days.')
+        result[names[serial]] = lines
+    return result
 
 
 def coverage_rows(events, names, morning=clock_time(6), evening=clock_time(20)):
@@ -446,6 +487,9 @@ def _report(events, bin_minutes, anonymous, timeline_days, limited, notes, morni
     if limited:
         body.append(f'<p>{LIMIT_NOTE}</p>')
     if clocks:
+        body.append('<h2>Comparison across all days in this report</h2>')
+        for name, lines in interpretations(events, names, morning, evening).items():
+            body.append(f'<section><h2>{escape(name)}</h2><p>' + '<br>'.join(map(escape, lines)) + '</p></section>')
         if anonymous:
             body.append('<h2>Day and evening</h2><p>Each column averages all days. Each reading counts equally. '
                         f'Switched-off channels and gaps are skipped. {BIAS}</p>')
@@ -466,9 +510,10 @@ def _report(events, bin_minutes, anonymous, timeline_days, limited, notes, morni
     else:
         body.append(f'<p>{NO_ROWS}.</p><p>{NO_ROWS_HELP}</p>')
     if details is not None or split_error:
-        body.append(split_section(details, split_error, morning, evening))
+        body.append('<details><summary>Advanced · Suggested radio channels</summary>'
+                    + split_section(details, split_error, morning, evening) + '</details>')
     body.extend(['<section><h2>Receiver history and timing problems</h2>',
-                 table(('Receiver', 'Day readings', 'Days', 'Evening readings', 'Evenings', 'Sync windows',
+                 table(('Receiver', 'Day reporting windows', 'Days', 'Evening reporting windows', 'Evenings', 'Sync windows',
                         'Timing interruptions', 'Timing interruptions per monitored hour', 'Cycle restarts'), coverage),
                  '</section><section><h2>Tracker links</h2>',
                  table(('Receiver', 'Slot', 'Windows', 'Mean failed radio exchanges', 'Peak failed radio exchanges', 'Signal at receiver / tracker (dBm)',
@@ -476,7 +521,9 @@ def _report(events, bin_minutes, anonymous, timeline_days, limited, notes, morni
                  '</section><section><h2>Sync and repeaters</h2>',
                  table(('Receiver', 'Sync windows', 'Timing interruptions', 'Cycle restarts', 'Repeater events',
                         'Repeater masks'), sync), '</section></main></body></html>'])
-    contents = '\n'.join(body), json.dumps(data, allow_nan=False)
+    from .glossary import annotate
+
+    contents = annotate('\n'.join(body)), json.dumps(data, allow_nan=False)
     if anonymous:
         for content in contents:
             check_anonymous(content, names)

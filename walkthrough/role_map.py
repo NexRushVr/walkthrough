@@ -62,6 +62,9 @@ def analyze(info, a, body, driver):
     cells = {role: {} for role in ROLES}
     roles = {role: {'devices': {}, 'known_bins': 0, 'body_roles_pose_s': 0.} for role in ROLES}
     device_role = {}
+    # Keep individual measurements as well as role totals. The standard devices
+    # mapping is already relabeled on export, including for unconfirmed roles.
+    by_device = {device: {} for device in devices}
     for i, (device, meta) in enumerate(zip(devices, info['metadata'])):
         row = body['devices'].get(device) or {}
         label = placement(row.get('confirmed_role') or row.get('guess'))
@@ -79,6 +82,7 @@ def analyze(info, a, body, driver):
         index = np.floor(a['pos'][keep, i][:, [0, 2]] / CELL).astype(int)
         keys, counts = groups(index, np.ones(len(index)), measurable[keep], weak[keep])
         for key, *values in zip(map(tuple, keys.tolist()), *counts):
+            by_device[device][key] = [*map(int, values), 0]
             total = cells[role].setdefault(key, [0, 0, 0, 0])
             for column, value in enumerate(values):
                 total[column] += int(value)
@@ -92,6 +96,7 @@ def analyze(info, a, body, driver):
             continue
         role, j, key = where
         cells[role][key][3] += 1
+        by_device[loss['device']][key][3] += 1
         placed.append({'device': loss['device'], 'role': role, 'recording_s': round(offset + loss['start_s'], 3),
                        'last_known_s': round((j + .5) * step, 3), 'cell': list(key)})
     for role in ROLES:
@@ -101,6 +106,7 @@ def analyze(info, a, body, driver):
             'coverage_measured': bool(light.any()),
             'stations': dict(zip(info['stations'], np.asarray(a['base_pos'], float).reshape(-1, 3).tolist())),
             'roles': roles,
+            'devices': {d: [[*k, *v] for k, v in sorted(grid.items())] for d, grid in by_device.items()},
             'losses': {'total': len(section.get('losses') or []), 'placed': placed, 'unplaced': unplaced}}
 
 
@@ -108,22 +114,80 @@ def rate(starts, seconds, minimum):
     return starts / (seconds / 60) if seconds >= minimum and seconds > 0 else None
 
 
+def _cell_starts(cells):
+    """Index validated cells once, including empty grids for devices without poses."""
+    if not isinstance(cells, list):
+        return None
+    starts = {}
+    for cell in cells:
+        if (not isinstance(cell, list) or len(cell) != STARTS + 1
+                or any(type(n) is not int or abs(n) >= 1e15 for n in cell)):
+            return None
+        x, z, dwell, measured, weak, count = cell
+        if (x, z) in starts or not 0 <= weak <= measured <= dwell or dwell == 0 or count < 0:
+            return None
+        starts[x, z] = count
+    return starts
+
+
 def usable(data):
     """A partial optional map cannot supply positions, totals or links to a role."""
-    if not isinstance(data, dict) or not isinstance(data.get('roles'), dict):
+    from .verdicts import _number, _valid
+
+    if (not isinstance(data, dict) or not isinstance(data.get('roles'), dict)
+            or set(data['roles']) != set(ROLES)):
         return False
     losses = data.get('losses')
     if (not isinstance(losses, dict) or not isinstance(losses.get('placed'), list)
             or not isinstance(losses.get('unplaced'), list) or type(losses.get('total')) is not int
             or type(data.get('base_count')) is not int or type(data.get('coverage_measured')) is not bool
-            or not all(type(data.get(k)) in (int, float) and 0 < data[k] < 1e15 for k in ('bin_s', 'min_rate_s'))):
+            or not all(_number(data.get(k)) and data[k] > 0 for k in ('bin_s', 'min_rate_s', 'cell_m'))
+            or type(data.get('min_bases')) is not int or not isinstance(data.get('stations'), dict)
+            or any(not isinstance(p, list) or len(p) != 3 or not all(map(_number, p))
+                   for p in data['stations'].values())):
         return False
+    roles, devices = {}, {}
     for name in ROLES:
         row = data['roles'].get(name)
         if (not isinstance(row, dict) or not isinstance(row.get('devices'), dict)
-                or type(row.get('known_bins')) is not int or not isinstance(row.get('cells'), list)
-                or any(not isinstance(c, list) or len(c) <= STARTS
-                       or any(type(n) is not int for n in c) for c in row['cells'])):
+                or type(row.get('known_bins')) is not int or not _valid(row['known_bins'])):
+            return False
+        roles[name] = _cell_starts(row.get('cells'))
+        if roles[name] is None:
+            return False
+        for device, label in row['devices'].items():
+            if not isinstance(device, str) or not isinstance(label, str) or device in devices:
+                return False
+            devices[device] = name
+    # Older reports have role grids only. A present but broken device grid is not a legacy report.
+    grids = {}
+    if 'devices' in data:
+        if not isinstance(data['devices'], dict) or data['devices'].keys() != devices.keys():
+            return False
+        for device, cells in data['devices'].items():
+            grid = _cell_starts(cells)
+            if grid is None or not grid.keys() <= roles[devices[device]].keys():
+                return False
+            grids[device] = grid
+    for event in losses['placed']:
+        if not isinstance(event, dict):
+            return False
+        device, role, cell = event.get('device'), event.get('role'), event.get('cell')
+        t, last = event.get('recording_s'), event.get('last_known_s')
+        if (not isinstance(device, str) or device not in devices or devices[device] != role
+                or not _valid(t) or not _valid(last) or last > t
+                or not isinstance(cell, list) or len(cell) != 2 or any(type(x) is not int for x in cell)):
+            return False
+        key = tuple(cell)
+        if not roles[role].get(key) or (grids and not grids[device].get(key)):
+            return False
+        roles[role][key] -= 1
+        if grids:
+            grids[device][key] -= 1
+    for event in losses['unplaced']:
+        if (not isinstance(event, dict) or not isinstance(event.get('reason'), str)
+                or 'device' not in event or 'start_s' not in event
+                or (event['start_s'] is not None and not _number(event['start_s']))):
             return False
     return True
 
@@ -208,7 +272,7 @@ def maps(data, role, markers):
             starts['loss'].append(_square(c, cell_m, .35 + .65 * c[STARTS] / peak, text))
         else:
             starts['visit'].append(_square(c, cell_m, .2, text))
-    axes = ['Room x (m)', 'Room z (m)']
+    axes = ['Across the room (m)', 'Along the room (m)']
     return ('<div class="maps"><div><h3>Dwell</h3>' + map_svg([('visit', dwell)], markers, axes)
             + '</div><div><h3>Fewer than two bases</h3>'
             + map_svg([(style, pts) for style, pts in weak.items()], markers, axes)
@@ -246,7 +310,154 @@ def role_section(data, role, markers):
                     top, f'cells-{role}') + '</details></section>')
 
 
+def age_ms(event):
+    return round((event['recording_s'] - event['last_known_s']) * 1000)
+
+
+def older_than_interval(event, step):
+    return age_ms(event) > round(step * 1000)
+
+
+def position_age(event):
+    from .verdicts import seconds
+
+    return seconds(age_ms(event) / 1000) + ' earlier'
+
+
+def positions(data):
+    """An incomplete optional event must never produce a plausible map pin."""
+    if usable(data):
+        yield from enumerate(data['losses']['placed'])
+
+
+def spot_id(data, device, moment):
+    return find_spot(positions(data), device, moment)
+
+
+def find_spot(placed, device, moment):
+    if moment is not None:
+        for i, event in placed:
+            if event['device'] == device and abs(event['recording_s'] - moment) <= .00051:
+                return f'spot-{i}'
+
+
+SELECTOR = """
+<style>
+#by-tracker select{max-width:100%;font:inherit;padding:5px}
+#by-tracker .pin{display:none}
+#by-tracker[data-mode="spots"] .pin.selected{display:inline}
+#by-tracker[data-mode="light"] .movement,
+#by-tracker:not([data-mode="light"]) .coverage{display:none}
+#by-tracker:not([data-mode="spots"]) .events{display:none}
+#by-tracker .weak{fill:var(--block);stroke:var(--block);stroke-dasharray:3 2}
+</style>
+<script>
+{
+  const section = document.getElementById('by-tracker');
+  const tracker = document.getElementById('tracker-choice');
+  const mode = document.getElementById('map-mode');
+  const maps = [...section.querySelectorAll('article')];
+  function update() {
+    section.dataset.mode = mode.value;
+    maps.forEach((map, i) => {
+      map.hidden = i !== tracker.selectedIndex;
+      const choice = map.querySelector('select');
+      map.querySelectorAll('.pin').forEach(pin => {
+        pin.classList.toggle('selected', choice && choice.value === pin.id);
+      });
+    });
+  }
+  function followLink() {
+    const pin = document.getElementById(location.hash.slice(1));
+    const missing = location.hash.startsWith('#spot-') && !pin;
+    document.getElementById('missing-spot').hidden = !missing;
+    if (missing) {
+      maps.forEach(map => {
+        const choice = map.querySelector('select');
+        if (choice) choice.selectedIndex = -1;
+      });
+    }
+    if (pin && pin.classList.contains('pin')) {
+      const map = pin.closest('article');
+      tracker.selectedIndex = maps.indexOf(map);
+      map.querySelector('select').value = pin.id;
+      mode.value = 'spots';
+    }
+    update();
+  }
+  section.addEventListener('change', update);
+  addEventListener('hashchange', followLink);
+  followLink();
+}
+</script>
+"""
+
+
+def spot_maps(data, markers):
+    """Each device needs just one floor grid, even for hundreds of interruptions."""
+    if not usable(data):
+        return '<p>Tracker positions unavailable.</p>'
+    groups = {}
+    for i, event in enumerate(data['losses']['placed']):
+        groups.setdefault(event['device'], []).append((i, event))
+    devices = data.get('devices', {})
+    if not groups and (not devices or not any(len(group['devices']) > 1 for group in data['roles'].values())):
+        # The role maps already have a single tracker each.
+        return ''
+    names = list(dict.fromkeys([*groups, *devices]))
+    options = ''.join(f'<option>{escape(name)}</option>' for name in names)
+    parts = ['<section id="by-tracker"><h2>Where was my tracker?</h2>'
+             f'<label>Tracker <select id="tracker-choice">{options}</select></label> '
+             '<label>View <select id="map-mode">'
+             + ('<option value="spots">Last known position</option>' if groups else '')
+             + '<option value="movement">Time spent here</option><option value="light">Limited coverage</option>'
+             '</select></label><p id="missing-spot" hidden>The requested interruption is unavailable.</p>'
+             '<p>Blank areas have no usable recorded positions. Darker blue means more time here.</p>'
+             '<p class="coverage">Purple shows limited coverage. Green means two or more stations. '
+             'Gray means coverage was not measured.</p>']
+    for device in names:
+        losses = groups.get(device, [])
+        cells = devices.get(device)
+        parts.append('<article>')
+        if cells is None:
+            cells = data['roles'][losses[0][1]['role']]['cells']
+            parts.append('<p>Movement includes other devices in the same body group.</p>')
+        if not cells:
+            parts.append('<p>No usable positions for this tracker.</p></article>')
+            continue
+        size, step = data['cell_m'], data['bin_s']
+        peak = max(1, max(c[DWELL] for c in cells))
+        layers = {'movement loss': [], 'coverage visit': [], 'coverage lit': [], 'coverage weak': []}
+        for c in cells:
+            layers['movement loss'].append(_square(c, size, .2 + .8*c[DWELL]/peak, f'{c[DWELL]*step:.1f} s here'))
+            if not c[MEASURED]:
+                layers['coverage visit'].append(_square(c, size, .5, 'Coverage not measured'))
+            else:
+                layer = 'coverage weak' if c[WEAK] else 'coverage lit'
+                share = c[WEAK] / c[MEASURED]
+                text = f'{c[WEAK]*step:.1f} of {c[MEASURED]*step:.1f} s with limited coverage'
+                layers[layer].append(_square(c, size, .5 + .5*share, text))
+        pins = []
+        if losses:
+            parts.append('<p class="events"><label>Interruption <select>')
+            for i, event in losses:
+                x, z = [(v + .5) * size for v in event['cell']]
+                old = older_than_interval(event, step)
+                age = position_age(event)
+                parts.append(f'<option value="spot-{i}">{recording_time(event["recording_s"], 2)} · {age}</option>')
+                pins.append((i, x, z, age, old))
+            parts.append('</select></label> A hollow circle means the position is older than one measurement '
+                         'interval. The interruption may have happened elsewhere.</p>')
+        else:
+            parts.append('<p class="events">No interruption has a known position for this tracker.</p>')
+        parts.append(map_svg(layers.items(), markers, ['Across the room (m)', 'Along the room (m)'], spots=pins))
+        parts.append('</article>')
+    return ''.join(parts) + '</section>' + SELECTOR
+
+
 def render(data, *, short_stations=True):
+    if not usable(data):
+        return '<p>Tracker map unavailable. The saved positions or interruption records are incomplete.</p>'
     markers = [(p[0], p[2], s[-4:] if short_stations else s) for s, p in data['stations'].items()]
     notes = []
     if not data['coverage_measured']:
@@ -264,7 +475,17 @@ def render(data, *, short_stations=True):
                f'{(row["cell"][0] + .5) * data["cell_m"]:.2f}, '
                f'{(row["cell"][1] + .5) * data["cell_m"]:.2f}') for row in losses['placed']]
     step = data['bin_s']
-    return ('<section><h2>Body parts in the room</h2>' + ''.join(notes)
+    audit = checks(data)
+    if any('Does not match' in line for line in audit):
+        notes.append('<p><strong>Totals disagree. Check the measurements before using these positions.</strong></p>')
+    if unplaced:
+        notes.append(f'<p>{len(unplaced)} interruptions have no reliable map position.</p>')
+    selector = spot_maps(data, markers)
+    grouped = ''.join(role_section(data, role, markers) for role in ROLES)
+    if selector:
+        grouped = '<details><summary>Details · Maps by body group</summary>' + grouped + '</details>'
+    return (''.join(notes) + selector
+            + '<details><summary>Expert · Body parts in the room and totals check</summary>'
             + f'<p>Each square is a {data["cell_m"]:g} m floor cell in the room frame of Wireless details, seen from '
             f'above. Dwell counts {step:g} s bins with a known position, the fresh poses that Body roles uses. '
             f'Weak coverage counts those bins with fewer than {data["min_bases"]} base stations contributing a seen '
@@ -274,18 +495,18 @@ def render(data, *, short_stations=True):
             'list shows how old that position was, to the nearest 0.1 s. Times for a role add up over all of its '
             'devices, so two hand trackers can show twice the session length, and rates are per occupied '
             'device-minute. Rates need at least '
-            f'{data["min_rate_s"]:g} s in a cell. Blank cells were never visited: they are unknown, not zero. '
+            f'{data["min_rate_s"]:g} s in a cell. Blank cells have no usable recorded positions. '
             'Roles are guesses unless confirmed. Check them on Body roles.</p>'
             + table(['Role', 'Devices', 'Time spent here (seconds)', 'Cells', 'Time with limited coverage', 'Tracking interruptions', 'Interruptions per tracked minute'],
                     role_rows(data))
-            + '<h3>Totals check</h3><ul>' + ''.join(f'<li>{line}</li>' for line in checks(data)) + '</ul>'
+            + '<h3>Totals check</h3><ul>' + ''.join(f'<li>{line}</li>' for line in audit) + '</ul>'
             + ('<h3>Unplaced tracking interruptions</h3>' + table(['Device', 'Replay time', 'Reason'], unplaced, 'unplaced')
                if unplaced else '')
             + ('<details><summary>Placed tracking interruptions</summary>'
                + table(['Device', 'Role', 'Recording time', 'Last known position (bin centre)', 'Position age (s)',
                         'Cell centre x, z (m)'], placed, 'placed')
                + '</details>' if placed else '')
-            + '</section>' + ''.join(role_section(data, role, markers) for role in ROLES))
+            + '</details>' + grouped)
 
 
 def run(cache, out):

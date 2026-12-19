@@ -52,6 +52,8 @@ def _launch(argv, hooks):
     parser.add_argument('--anonymize', action='store_true', help='replace identifiers and hide local paths')
     parser.add_argument('--smoke', action='store_true', help='render each tab offscreen using a synthetic room')
     parser.add_argument('--screenshots', type=Path, metavar='DIR', help='save PNGs of the synthetic tabs with --smoke')
+    parser.add_argument('--smoke-scale', type=float, choices=(1., 1.5, 2.), default=1.,
+                        help='UI scale for offscreen screenshots')
     args = parser.parse_args(argv)
     if args.screenshots and not args.smoke:
         parser.error('--screenshots requires --smoke')
@@ -63,7 +65,7 @@ def _launch(argv, hooks):
             root = Path(temporary)
             app = hooks.app = App(root, root, anonymize=args.anonymize)
             app.load(make_result(root))
-            _run_window(app, args.screenshots, smoke=True)
+            _run_window(app, args.screenshots, smoke=True, capture_scale=args.smoke_scale)
     else:
         reports = replay._local_appdata() / 'Walkthrough' / 'Reports'
         scratch = replay._scratch_location(gettempdir())
@@ -218,6 +220,19 @@ class App:
                                   'Walkthrough searches for one until you browse again.')
         self.reflections = None
         self.tab = 'Home'
+        self.advanced = False
+        self.capturing = False
+        self.reset_scroll = False
+        self.search = ''
+        self.map_device = None
+        self.map_moment = None
+        self.map_mode = 0
+        self.focus_device = None
+        self.focus_time = None
+        self.focus_evidence = None
+        self.focus_group = 'clips'
+        self.full_time = False
+        self.all_devices = False
         self.result = None
         self.data = None
         self.textures = None  # owned by the current window, never by a worker
@@ -315,7 +330,20 @@ class App:
     def navigate(self, tab):
         """A route selected during drawing needs another frame for the new page."""
         self.tab = tab
+        self.reset_scroll = True
         self.wake()
+
+    def show_moment(self, device, moment, *, evidence=None, group='clips'):
+        self.timeline_focus = self.focus_time = moment
+        self.focus_device = device
+        self.focus_evidence, self.focus_group = evidence, group
+        self.full_time = self.all_devices = False
+        self.navigate('Timeline')
+
+    def show_spot(self, device, moment):
+        self.map_device, self.map_moment = device, moment
+        self.map_mode = 0
+        self.navigate('Body map')
 
     def cleanup_note(self, message):
         from walkthrough import safe_tree
@@ -341,6 +369,13 @@ class App:
         else:
             check_report(data.radio)
         self.timeline_focus = None
+        lead = data.cards.get('Tracking')
+        self.focus_device = self.map_device = lead.device if lead else None
+        self.focus_time = self.map_moment = lead.moment if lead else None
+        self.focus_evidence, self.focus_group = None, 'clips'
+        self.map_mode = 0
+        self.full_time = self.all_devices = False
+        self.radio_device = data.default_wireless
         self.clip_roll = (data.activity or {}).get('pre_roll_s', 15.), (data.activity or {}).get('post_roll_s', 10.)
         self.result, self.data = result, data
         self.status, self.error = 'Reports ready', False
@@ -858,7 +893,7 @@ class App:
         imgui.push_font(title_font)
         title_width = imgui.calc_text_size('Walkthrough').x
         imgui.pop_font()
-        sidebar_width = max(imgui.get_font_size() * 10.3,
+        sidebar_width = max(imgui.get_font_size() * 11.8,
                             mark_size + title_width + style.item_spacing.x + 2 * style.window_padding.x + 4)
         page_width = (imgui.get_content_region_avail().x - sidebar_width - style.item_spacing.x
                       - 2 * style.window_padding.x - style.scrollbar_size)
@@ -873,6 +908,9 @@ class App:
             about = self._region('sidebar', self._sidebar, title_font, mark_size, height)
             imgui.end_child()
             imgui.same_line()
+        if self.reset_scroll:
+            imgui.set_next_window_scroll((0, 0))
+            self.reset_scroll = False
         flags = imgui.ChildFlags_.always_use_window_padding
         if self.draw_failures.get(self.tab, 0) >= 2:
             flags |= imgui.ChildFlags_.border
@@ -1032,14 +1070,30 @@ class App:
         imgui.spacing()
         imgui.separator()
         imgui.spacing()
-        imgui.push_style_var(imgui.StyleVar_.item_spacing, (style.item_spacing.x, 3))
-        for tab in panels.TABS:
-            if tab in panels.home.GROUPS:
+        compact = self.advanced and height < imgui.get_font_size() * 40
+        if compact:
+            imgui.push_style_var(imgui.StyleVar_.frame_padding, (style.frame_padding.x, theme.scale()))
+        imgui.push_style_var(imgui.StyleVar_.item_spacing, (style.item_spacing.x, 2 if compact else 3))
+        home = panels.home
+        selected = self.tab if self.advanced and self.tab in home.ADVANCED else home.parent(self.tab)
+        for tab in home.PRIMARY:
+            if tab in home.GROUPS:
                 imgui.spacing()
                 imgui.text_colored((.64, .71, .82, 1), panels.home.GROUPS[tab])
-            if panels.home.navigate(tab, self.tab == tab):
+            if home.navigate(tab, selected == tab):
                 self.navigate(tab)
-        imgui.pop_style_var()
+        imgui.spacing()
+        if imgui.button(('v' if self.advanced else '>') + '  ADVANCED', (-1, 0)):
+            self.advanced = not self.advanced
+            self.wake()
+        if self.advanced:
+            for tab in home.ADVANCED:
+                if home.navigate(tab, self.tab == tab):
+                    self.navigate(tab)
+        imgui.separator()
+        if home.navigate(home.HELP, self.tab == home.HELP):
+            self.navigate(home.HELP)
+        imgui.pop_style_var(2 if compact else 1)
         imgui.set_cursor_pos_y(max(imgui.get_cursor_pos_y(), height - imgui.get_frame_height_with_spacing() - 9))
         return imgui.button('About')
 
@@ -1050,7 +1104,7 @@ class App:
         if self.tab in ('Home', 'Overview'):
             panels.draw(self)
             return
-        theme.heading(panels.home.LABELS.get(self.tab, self.tab), title_font)
+        theme.heading(panels.home.title(self.tab), title_font)
         imgui.spacing()
         if self.tab not in ('Live overlay', 'Radio over time') and self.result is not None and self.result.synthetic:
             from walkthrough.demo import LABEL
@@ -1149,7 +1203,7 @@ def _run_window(app, screenshots=None, *, smoke=False, capture_scale=1, capture_
         glfw.window_hint(glfw.CONTEXT_VERSION_MAJOR, 3)
         glfw.window_hint(glfw.CONTEXT_VERSION_MINOR, 3)
         glfw.window_hint(glfw.OPENGL_PROFILE, glfw.OPENGL_CORE_PROFILE)
-        width, height = (dimension * capture_scale for dimension in capture_size)
+        width, height = (round(dimension * capture_scale) for dimension in capture_size)
         window = glfw.create_window(width, height, 'Walkthrough', None, None)
         if window is None or not window:
             raise RuntimeError('Walkthrough needs a desktop graphics driver with OpenGL 3.3.')
@@ -1198,6 +1252,7 @@ def _run_window(app, screenshots=None, *, smoke=False, capture_scale=1, capture_
 
                 screenshots.mkdir(parents=True, exist_ok=True)
                 # The empty demo library should not show a local temporary path in screenshots.
+                app.capturing = True
                 app.sessions = Sessions(Path('Demo') / 'catalog')
                 result, data, status = app.result, app.data, app.status
                 app.result, app.data, app.status, app.tab = None, None, 'Ready', 'Home'
@@ -1205,12 +1260,14 @@ def _run_window(app, screenshots=None, *, smoke=False, capture_scale=1, capture_
                 frame(screenshots / '00-home-empty.png')
                 app.result, app.data, app.status = result, data, status
             for number, tab in enumerate(panels.TABS, 1):
-                app.tab = tab
+                app.advanced = tab in panels.home.ADVANCED
+                app.navigate(tab)
                 glfw.poll_events()
                 app.poll()
                 for _ in range(2):
                     frame()
-                name = tab.lower().replace('/', '-').replace(' ', '-')
+                label = panels.home.LABELS.get(tab, tab)
+                name = label.lower().replace('/', '-').replace(' & ', '-').replace(' ', '-')
                 frame(screenshots / f'{number:02d}-{name}.png' if screenshots is not None else None)
                 print(f'{tab}: rendered 3 frames')
         else:
