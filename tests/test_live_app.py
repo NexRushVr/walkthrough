@@ -439,7 +439,7 @@ def test_fake_telemetry_drop_reconnect_and_stop(overlay, monkeypatch):
                 row["devices"][0]["coverage"] = [dict(base="LHB-ABCDEF01", frames=int(lit))]
                 conn.sendall(json.dumps(row).encode()+b"\n")
                 wait(app, "LIVE")
-                assert app.status == dict(state="LIVE", trackers=9, stations=1, calibrated=False,
+                assert app.status == dict(state="LIVE", trackers=9, stations=1, calibrated=False, motion="balanced",
                                           missing=["Waist", "Left knee", "Left foot", "Right knee", "Right foot"])
                 browser = http.client.HTTPConnection(HOST, port, timeout=3)
                 browser.request("GET", "/frames")
@@ -453,3 +453,124 @@ def test_fake_telemetry_drop_reconnect_and_stop(overlay, monkeypatch):
     child = app.child
     app.stop()
     assert child.returncode == 0 and app.status["state"] == "Stopped"
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_starting_keeps_latest_controls_until_child_ready(overlay, legacy):
+    from queue import SimpleQueue
+    from unittest.mock import Mock
+
+    app, _ = overlay
+    app.child = Mock()
+    app.events = SimpleQueue()
+    app.status = {"state": "Starting"}
+    app.configure(Settings(turn=15))
+    latest = Settings("vertical", 90, 30, False, "balanced" if legacy else "smooth")
+    app.configure(latest)
+    app.events.put({"state": "Starting"})
+    app.poll()
+    app.child.stdin.write.assert_not_called()
+    ready = {"state": "Demo"}
+    if not legacy:
+        ready["motion"] = "balanced"
+    app.events.put(ready)
+    app.events.put(ready)
+    app.poll()
+    app.child.stdin.write.assert_called_once_with(latest.encode(legacy=legacy) + b"\n")
+    assert app.options == Settings.load() == latest
+
+
+@pytest.mark.parametrize("demo, starting", [(True, True), (False, False)])
+def test_beta5_motion_restarts_after_exit_with_latest_options(overlay, monkeypatch, demo, starting):
+    from unittest.mock import MagicMock
+
+    app, _ = overlay
+    children = []
+    app.wake = MagicMock()
+
+    def launch(command, **kwargs):
+        if children:
+            children[0].stdin.close.assert_called_once()
+            children[0].wait.assert_called_once()
+        child = MagicMock(args=command)
+        children.append(child)
+        return child
+
+    def read(child, events):
+        events.put({"state": "Starting"})
+        events.put({"state": "Demo" if demo else "Waiting for openhouse"})
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    monkeypatch.setattr(app, "read", read)
+    app.start(demo=demo)
+    app.reader.join(timeout=2)
+    original_queue = app.events
+    if not starting:
+        app.poll()
+    latest = Settings("vertical", 90, 30, False, "smooth") if starting else Settings(motion="smooth")
+    app.configure(latest)
+    if starting:
+        children[0].stdin.write.assert_not_called()
+        app.poll()
+    assert app.stopper is not None
+    app.stopper.join(timeout=2)
+    app.poll()
+    assert len(children) == 2
+    assert app.child is children[1]
+    assert app.child.args[5:] == latest.arguments() + (["--demo"] if demo else [])
+    assert app.child.args[app.child.args.index("--knees")+1] == "smooth"
+    app.reader.join(timeout=2)
+    assert app.events is not original_queue and app.wake.call_count == 4
+    assert Settings.load() == latest
+    children[0].terminate.assert_not_called()
+    children[0].stdin.write.assert_not_called()
+
+
+def test_new_controls_with_beta5_child(overlay):
+    from unittest.mock import Mock
+
+    app, _ = overlay
+    app.child = Mock()
+    app.status = {"state": "Demo"}
+    try:
+        app.configure(Settings("vertical", 90, 30, False))
+        data = app.child.stdin.write.call_args.args[0]
+        # The old decoder requires exactly these four fields.
+        assert json.loads(data) == dict(layout="vertical", rotate=90, turn=30, hide_unseen=False)
+        assert Settings.load() == app.options
+        assert app.options.arguments()[-3:] == ["--knees", "balanced", "--show-all-stations"]
+    finally:
+        app.child = None
+
+
+def test_motion_switch_keeps_same_child(overlay):
+    app, _ = overlay
+    app.start(demo=True)
+    child = app.child
+    wait(app, "Demo", motion="balanced")
+    for mode in ("fast", "smooth", "balanced"):
+        app.configure(Settings(motion=mode))
+        wait(app, "Demo", motion=mode)
+        assert app.child is child and Settings.load().motion == mode
+
+
+def test_motion_combo_applies_and_remembers_choice(overlay, tmp_path, monkeypatch):
+    with live_window(tmp_path) as (app, render):
+        from imgui_bundle import imgui
+
+        combo = imgui.combo
+        selected = []
+
+        def choose(label, index, items):
+            result = combo(label, index, items)
+            if label != "##motion":
+                return result
+            assert items == ["Fast", "Balanced", "Smooth"]
+            selected.append(items[index])
+            return True, 2
+
+        monkeypatch.setattr(imgui, "combo", choose)
+        render()
+        render()
+        assert selected == ["Balanced", "Smooth"]
+        assert app.overlay.options.motion == Settings.load().motion == "smooth"

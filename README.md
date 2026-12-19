@@ -91,6 +91,10 @@ Check the motion and listen for voices before sharing. Remove `--preview` for th
 
 Show your trackers and base stations over your stream or recording. In the [desktop app](#desktop-app-optional), choose **Live overlay**. Try **Start demo** without trackers, or start SteamVR with openhouse and choose **Start (live)**. [Add the Browser source to OBS step by step](docs/live-overlay.md).
 
+After updating, click the Browser source's Refresh button once in OBS.
+
+Use **Motion** to adjust the delay while the overlay runs. **Balanced** (the default) adds 26 ms. **Fast** adds no delay but can look jittery. **Smooth** gives the steadiest picture and runs about 50 ms behind. Walkthrough remembers your choice. For one command, override it with `walkthrough live --knees fast`, `--knees balanced` or `--knees smooth`.
+
 ## Radio over time (beta)
 
 Which Doorman receiver channels lose tracker updates, and at what time of day? openhouse keeps only its last two driver logs, so Walkthrough saves every Doorman channel, link, sync and repeater reading it sees into its own history, `%LOCALAPPDATA%\Walkthrough\radio\history.jsonl`. The desktop app does this each time it starts. Open Walkthrough at least every other SteamVR session, or turn on **Watch while playing**, to keep the history complete.
@@ -310,6 +314,10 @@ Check the status line in the desktop app. On a paused tab, choose **Retry** or *
 | ![Body roles for the synthetic session](docs/images/body-roles.png) | ![Wireless loss for the synthetic session](docs/images/wireless-loss.png) |
 | **[Base-station coverage](docs/images/base-station-coverage.png)** | **[3D room](docs/images/room-3d.png)** |
 | ![Base-station coverage for the synthetic session](docs/images/base-station-coverage.png) | ![3D paths, optical shadows and radio loss in the synthetic room](docs/images/room-3d.png) |
+
+## Changes since beta 5
+
+- Choose the motion delay in **Live overlay** and use less CPU and local traffic when the OBS picture stays still.
 
 ## Beta 5 (0.2.0b5)
 

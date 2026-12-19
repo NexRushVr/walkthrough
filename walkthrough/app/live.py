@@ -8,7 +8,7 @@ from time import monotonic
 import webbrowser
 
 from walkthrough.live.scene import panel
-from walkthrough.live.settings import address, LAYOUTS, PORT_ERROR, ROTATIONS, Settings
+from walkthrough.live.settings import address, LAYOUTS, MOTIONS, PORT_ERROR, ROTATIONS, Settings
 
 from . import safety
 from .redraw import EventQueue
@@ -20,6 +20,7 @@ class Overlay:
         self.wake = wake
         self.notice = ""
         self.options = safety.guard(self, "overlay", Settings.load) or Settings()
+        self.launch_options = self.options
         self.child = self.reader = self.diagnostics = self.stopper = None
         self.bad_rows = 0
         self.status = {"state": "Stopped"}
@@ -52,6 +53,7 @@ class Overlay:
             return
         self.notice = ""
         self.status = {"state": "Starting"}
+        self.launch_options = self.options
         self.bad_rows = 0
         self.reader = self.diagnostics = None
         try:
@@ -112,6 +114,8 @@ class Overlay:
             if not self.stopper.is_alive():
                 self.stopper = None
                 self._finish_stop()
+                if self.stopped and self.restart_demo is not None:
+                    self.start(demo=self.restart_demo)
             return
         while self.child:
             try:
@@ -143,7 +147,12 @@ class Overlay:
             if row["state"] == "Stopped":
                 self.request_stop()
                 return
+            starting = self.status["state"] == "Starting"
             self.status = row
+            if starting and row["state"] != "Starting" and self.options != self.launch_options:
+                self._apply(self.options)
+                if self.stopper is not None:
+                    return
 
     def _close_child(self):
         # Only this worker touches the pipes during Stop. The frame thread
@@ -177,11 +186,12 @@ class Overlay:
             self.show_error(self.stop_error)
 
     @safety.action("overlay")
-    def request_stop(self):
+    def request_stop(self, *, restart=False):
         if self.child and self.stopper is None:
             worker = Thread(target=self._close_child, name="walkthrough-overlay-stop", daemon=True)
             worker.start()
             self.stopper = worker
+            self.restart_demo = (self.status["state"] == "Demo") if restart else None
             self.status = {"state": "Stopping..."}
 
     @safety.action("overlay")
@@ -217,12 +227,25 @@ class Overlay:
         if self.child and self.status["state"] != "Demo":
             self.notice = "" if self.send(b"forget") else "Could not request a fresh floor fit."
 
+    def _apply(self, options):
+        # Older children accept --knees at launch but only four display
+        # fields over the pipe. New children report their active mode.
+        legacy = "motion" not in self.status
+        if legacy and options.motion != self.launch_options.motion:
+            self.request_stop(restart=True)
+            return self.stopper is not None
+        if self.send(options.encode(legacy=legacy)):
+            return True
+        self.notice = "Could not update the overlay. Check that it is running."
+        return False
+
     @safety.action("overlay")
     def configure(self, options):
-        if options == self.options:
+        if options == self.options or self.stopper is not None:
             return
-        if self.child and not self.send(options.encode()):
-            self.notice = "Could not update the overlay. Check that it is running."
+        # While Starting, keep only the latest choices. The first ready
+        # status tells poll which settings the child can read.
+        if self.child and self.status["state"] != "Starting" and not self._apply(options):
             return
         self.options = options
         try:
@@ -298,13 +321,17 @@ def _controls(overlay):
     changed, step = imgui.slider_int("##turn", round(options.turn/15) % 24, 0, 23, f"{options.turn} degrees",
                                      imgui.SliderFlags_.no_input)
     imgui.text_disabled("Turn the room to match your camera. The text stays put.")
+    label("Motion")
+    _, motion = imgui.combo("##motion", MOTIONS.index(options.motion), [m.title() for m in MOTIONS])
+    imgui.text_disabled("Fast lags least but can jitter. Balanced is the default. Smooth is steadiest, about 50 ms behind.")
     imgui.pop_text_wrap_pos()
     toggle = "Hide base stations not seen this session"
     if imgui.calc_text_size(toggle).x + imgui.get_frame_height() + imgui.get_style().item_inner_spacing.x > available:
         toggle = "Hide base stations\nnot seen this session"
     _, hide = imgui.checkbox(toggle, options.hide_unseen)
     imgui.end_group()
-    overlay.configure(Settings(LAYOUTS[layout], ROTATIONS[rotation], step*15 if changed else options.turn, hide))
+    overlay.configure(Settings(LAYOUTS[layout], ROTATIONS[rotation], step*15 if changed else options.turn,
+                               hide, MOTIONS[motion]))
     if wide:
         imgui.same_line(38*size)
         _placement(overlay.options)

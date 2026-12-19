@@ -44,12 +44,37 @@ class Scene:
         self.center = self.previous = None
         self.turn = turn
         self.paths = {}
+        self.last_inputs = None
+        angle = math.radians(turn)
+        self.c, self.s = math.cos(angle), math.sin(angle)
+
+    def inputs(self, pose):
+        if not pose:
+            return ()
+        state = pose.state
+        # Motion creates fresh poses. Ignore packet clocks, but preserve draw
+        # order (including equal-depth markers) and the paths BEFORE this draw.
+        return (tuple(pose.points.items()), tuple(pose.rotations.items()), tuple(pose.joints.items()), pose.floor,
+                tuple(pose.recovery.items()), pose.calibrated, pose.placement_help, pose.missing,
+                tuple((k, m.rays) for k, m in state.marks.items()), tuple(state.bases),
+                state.in_view, state.total, state.count, tuple(state.lost), tuple(state.weak),
+                tuple(state.low), state.battery, state.warning, self.center, self.bounds, self.paths)
 
     def draw(self, pose):
+        if not pose or self.previous is None or pose.elapsed < self.previous:
+            self.center, self.bounds, self.paths = None, None, {}
+            if pose:
+                # Even an identical first pose must seed the new trails.
+                self.last_inputs = None
+        if pose and pose.points:
+            self.aim(pose)
+        self.previous = pose.elapsed if pose else None
+        inputs = self.inputs(pose)
+        if inputs == self.last_inputs:
+            return self.ops
+        self.last_inputs = inputs
         self.ops = []
         self.emit = self.ops.append
-        if not pose or self.previous is None or pose.elapsed < self.previous:
-            self.center, self.paths = None, {}
         if pose and pose.points:
             self.camera(pose)
             self.grid()
@@ -57,7 +82,6 @@ class Scene:
             self.stations(pose)
             if pose.points:
                 self.figure(pose)
-        self.previous = pose.elapsed if pose else None
         self.hud(pose)
         return self.ops
 
@@ -70,10 +94,8 @@ class Scene:
     def text(self, x, y, s, size, color=INK, align="left"):
         self.emit(("t", x, y, s, size, color, align))
 
-    def camera(self, pose):
-        h = self.h
-        angle = math.radians(self.turn)
-        c, s = math.cos(angle), math.sin(angle)
+    def aim(self, pose):
+        c, s = self.c, self.s
         points = pose.points
         torso = points.get("Waist") or points.get("Chest") or next(iter(points.values()))
         side = [c*x-s*z for x, y, z in points.values()]
@@ -89,9 +111,11 @@ class Scene:
             goal = mix(self.center, goal, 1-math.exp(-dt/.105))
             bounds = mix(self.bounds, bounds, 1-math.exp(-dt/.17))
         self.center, self.bounds = goal, bounds
-        self.x, y0, self.z = goal
-        self.ground = pose.floor
-        span, width = bounds
+
+    def camera(self, pose):
+        h, c, s = self.h, self.c, self.s
+        self.x, y0, self.z = self.center
+        span, width = self.bounds
         tangent = math.tan(math.radians(21))
         focal = h/(2*tangent)
         radius = max(1.63, span/(2*tangent*.62)+.25, (width+.17)/(2*tangent*(W/h)*.65)+.21)
@@ -106,48 +130,79 @@ class Scene:
 
         # A fast reach can outrun the causal average. Dolly back just enough
         # to keep the current markers out of the fixed status bars.
-        for k, p in points.items():
-            x, y, z = relative(p)
+        markers = {k: relative(p) for k, p in pose.points.items()}
+        for k, (x, y, z) in markers.items():
             pad = .105 if k == "Head" else .045
             distance = max(distance, z+focal*max((abs(x)+pad)/(W/2-108),
                                                  (abs(y)+pad)/(h/2-72)))
 
-        def project(p):
-            x, y, z = relative(p)
+        def screen(x, y, z):
             dist = distance-z
             k = focal/max(.35, dist)
             return round(W/2+x*k, 2), round(h/2-y*k, 2), k, dist
 
+        def project(p):
+            return screen(*relative(p))
+
         self.project = project
+        self.xy = {name: screen(*xyz) for name, xyz in markers.items()}
+        self.grid_camera = distance, focal, up, back, pose.floor-y0
 
     def grid(self):
-        x, z, floor = self.x, self.z, self.ground
-        def segment(a, b):
-            p, q = self.project(a), self.project(b)
-            if max(p[3], q[3]) < .5:
+        distance, focal, up, back, y = self.grid_camera
+        x, z, c, s = self.x, self.z, self.c, self.s
+        half_h, bottom = self.h/2, self.h-70
+        vertical, depth = back*y, up*y
+
+        def segment(ax, az, bx, bz):
+            # All endpoints share one floor height. Clip in world space
+            # before projection, preserving the camera's rounding order.
+            ar = (ax-x)*s+(az-z)*c
+            br = (bx-x)*s+(bz-z)*c
+            da = distance-(depth+back*ar)
+            db = distance-(depth+back*br)
+            if da < .5:
+                if db < .5:
+                    return
+                f = (.5-da)/(db-da)
+                ax += (bx-ax)*f
+                az += (bz-az)*f
+                ar = (ax-x)*s+(az-z)*c
+                da = distance-(depth+back*ar)
+            elif db < .5:
+                f = (.5-db)/(da-db)
+                bx += (ax-bx)*f
+                bz += (az-bz)*f
+                br = (bx-x)*s+(bz-z)*c
+                db = distance-(depth+back*br)
+            ka, kb = focal/da, focal/db
+            px = round(W/2+((ax-x)*c-(az-z)*s)*ka, 2)
+            qx = round(W/2+((bx-x)*c-(bz-z)*s)*kb, 2)
+            if (px < 0 and qx < 0) or (px > W and qx > W):
                 return
-            if p[3] < .5:
-                p = self.project(mix(a, b, (.5-p[3])/(q[3]-p[3])))
-            if q[3] < .5:
-                q = self.project(mix(b, a, (.5-q[3])/(p[3]-q[3])))
-            # Clip the grid to the space between the status bars.
+            py = round(half_h-(vertical-up*ar)*ka, 2)
+            qy = round(half_h-(vertical-up*br)*kb, 2)
+            if (py < 70 and qy < 70) or (py > bottom and qy > bottom):
+                return
+            # Clip the rounded projection to the space between the bars.
+            dx, dy = qx-px, qy-py
             lo, hi = 0., 1.
-            for i, start, end in [(0, 0, W), (1, 70, self.h-70)]:
-                d = q[i]-p[i]
-                if not d:
-                    if not start <= p[i] <= end:
-                        return
-                    continue
-                u, v = (start-p[i])/d, (end-p[i])/d
-                lo, hi = max(lo, min(u, v)), min(hi, max(u, v))
+            if dx:
+                left, right = (0, W) if dx > 0 else (W, 0)
+                lo, hi = max(lo, (left-px)/dx), min(hi, (right-px)/dx)
+            if dy:
+                top, end = (70, bottom) if dy > 0 else (bottom, 70)
+                lo, hi = max(lo, (top-py)/dy), min(hi, (end-py)/dy)
             if lo < hi:
-                self.line(tuple(round(x, 1) for x in mix(p[:2], q[:2], lo)),
-                          tuple(round(x, 1) for x in mix(p[:2], q[:2], hi)), color, width)
+                self.emit(("l", round(px+dx*lo, 1), round(py+dy*lo, 1),
+                           round(px+dx*hi, 1), round(py+dy*hi, 1), color, width))
+
+        cx, cz = round(x), round(z)
         for i in range(-13, 14):
             color, width = ("#214057", .75) if i%2 else ("#2c5067", 1.1)
-            u, v = round(x)+i/2, round(z)+i/2
-            segment((u, floor, z-7), (u, floor, z+7))
-            segment((x-7, floor, v), (x+7, floor, v))
+            u, v = cx+i/2, cz+i/2
+            segment(u, z-7, u, z+7)
+            segment(x-7, v, x+7, v)
 
     def stations(self, pose):
         stacks = [[], []]
@@ -181,7 +236,7 @@ class Scene:
         # Draw the current pairs even when older rays still light a tag.
         for name, mark in state.marks.items():
             if mark.rays and name in pose.points:
-                target = self.project(pose.points[name])
+                target = self.xy[name]
                 for i in dict.fromkeys(mark.rays):
                     self.line(origins[i], target, RAY, 1.8)
         compact = max(map(len, stacks)) > 12
@@ -200,8 +255,9 @@ class Scene:
             self.text(x-16, y, "Ch "+str(ch) if ch else "BS "+str(i+1), 16, c)
 
     def figure(self, pose):
-        xy = {name: self.project(p) for name, p in pose.points.items()}
-        joints = {name: self.project(p) for name, p in pose.joints.items()}
+        xy = self.xy
+        joints = {name: xy[name] if p == pose.points.get(name) else self.project(p)
+                  for name, p in pose.joints.items()}
         paths = {}
         for k, pt in xy.items():
             if k.endswith(("hand", "foot")):

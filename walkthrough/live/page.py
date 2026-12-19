@@ -4,9 +4,11 @@ import json
 from pathlib import Path
 import socket
 import threading
+from time import monotonic
 
 HOST = "127.0.0.1"
 ROOT = Path(__file__).absolute().parent
+HEARTBEAT = b"event: heartbeat\ndata:1\n\n"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -73,19 +75,27 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            self.wfile.write(b"retry: 500\n\n")
             last = None
             server = self.server
+            # Beta 5 only understands full snapshots and times out after
+            # 850 ms. New viewers opt into smaller, less frequent pulses.
+            pulses = self.path == "/frames?heartbeat=1"
+            interval = 1 if pulses else .5
             with server.lock:
                 if not server.clients:
                     server.frame = None
                 server.clients += 1
             try:
+                self.wfile.write(b"retry: 500\n\n")
                 while True:
                     with server.lock:
-                        changed = server.lock.wait_for(lambda: server.frame is not last, timeout=1)
+                        changed = server.lock.wait_for(lambda: server.frame is not last, timeout=interval)
+                        # A reconnect can find a frame retained by another
+                        # viewer. It needs the same freshness check as a pulse.
+                        if server.frame is None or monotonic() - server.last_tick >= 1:
+                            return
                         last = server.frame
-                    self.wfile.write(last if changed else b": ping\n\n")
+                    self.wfile.write(last if changed or not pulses else HEARTBEAT)
             finally:
                 with server.lock:
                     server.clients -= 1
@@ -107,6 +117,8 @@ class Page(ThreadingHTTPServer):
         super().__init__((HOST, port), Handler)
         self.redo = threading.Event()
         self.frame = None
+        self.previous = None
+        self.last_tick = 0.
         self.clients = 0
         self.lock = threading.Condition()
         self.slots = threading.BoundedSemaphore(self.capacity)
@@ -134,7 +146,14 @@ class Page(ThreadingHTTPServer):
             self.slots.release()
 
     def send(self, frame):
-        msg = b"data: "+json.dumps(frame, separators=(",", ":"), allow_nan=False).encode("ascii")+b"\n\n"
+        # Scene returns an immutable-by-convention list, often the same
+        # object. Different poses can also round to identical commands.
         with self.lock:
-            self.frame = msg
+            if self.frame is not None and frame == self.previous:
+                self.last_tick = monotonic()
+                return
+            data = json.dumps(frame, separators=(",", ":"), allow_nan=False).encode("ascii")
+            self.previous = frame
+            self.frame = b"data: " + data + b"\n\n"
+            self.last_tick = monotonic()
             self.lock.notify_all()

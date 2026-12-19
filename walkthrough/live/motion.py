@@ -164,7 +164,7 @@ class FootContacts:
 
 class Motion:
     def __init__(self, mode="balanced", cached=None, persist=False):
-        self.delay = DELAYS[mode]
+        self.delay = self.target_delay = DELAYS[mode]
         self.persist = persist
         self.cal, self.cached = None, cached
         # Only a verified stand can replace this fit. The active cal also
@@ -286,6 +286,17 @@ class Motion:
         if not s or now-s.rx > .45:
             return
         dt = clamp(now-self.last_draw, .001, .06) if self.last_draw is not None else 1/30
+        if self.last_draw is None:
+            self.delay = self.target_delay
+        elif self.delay != self.target_delay:
+            # Advance sample time by 0.5 to 1.5 draw intervals during a
+            # switch. Cap long intervals at half a nominal 30 Hz frame.
+            step = min(1/60, max(0., now-self.last_draw)/2)
+            delta = self.target_delay-self.delay
+            if abs(delta) <= step + 1e-12:
+                self.delay = self.target_delay
+            else:
+                self.delay += math.copysign(step, delta)
         self.last_draw = now
         t = now-self.offset-self.delay
         p, q, recovery = {}, {}, {}

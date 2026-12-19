@@ -25,7 +25,7 @@ def add_command(commands):
                         help="turn the room inside the panel (0 to 359 degrees)")
     parser.add_argument("--show-all-stations", action="store_true", help="include stations unseen this session")
     parser.add_argument("--demo", action="store_true", help="loop a synthetic walk without a driver")
-    parser.add_argument("--knees", choices=DELAYS, default="balanced")
+    parser.add_argument("--knees", choices=DELAYS, help="override the saved motion delay")
     parser.add_argument("--app-child", action="store_true", help=argparse.SUPPRESS)
 
 
@@ -57,7 +57,7 @@ class Status:
 
     def update(self, pose, demo, **details):
         if demo:
-            self.send("Demo")
+            self.send("Demo", **details)
         elif pose:
             self.received = True
             if pose.placement_help:
@@ -107,13 +107,14 @@ def launch_options(args):
     return Settings(args.layout or defaults.layout,
                     defaults.rotate if args.rotate is None else args.rotate,
                     defaults.turn if args.turn is None else args.turn,
-                    defaults.hide_unseen and not args.show_all_stations)
+                    defaults.hide_unseen and not args.show_all_stations,
+                    args.knees or defaults.motion)
 
 
 def stream(args, page, telemetry_port, stop, status, forget, updates):
     options = launch_options(args)
     scrub = Scrub({} if args.demo else roles(), show_all_stations=not options.hide_unseen)
-    motion = Motion(args.knees, None if args.demo else legs.load(), persist=not args.demo)
+    motion = Motion(options.motion, None if args.demo else legs.load(), persist=not args.demo)
     pending = deque(maxlen=32)
     if args.demo:
         from .demo import Demo
@@ -129,11 +130,13 @@ def stream(args, page, telemetry_port, stop, status, forget, updates):
         if updates:
             updated = updates.popleft()
             if updated != options:
-                scene = Scene(updated.layout, args.demo, updated.turn)
+                if (updated.layout, updated.turn) != (options.layout, options.turn):
+                    scene = Scene(updated.layout, args.demo, updated.turn)
                 geometry = panel(updated.layout, updated.rotate)
                 scrub.show_all_stations = not updated.hide_unseen
+                motion.target_delay = DELAYS[updated.motion]
                 options = updated
-        details = {}
+        details = {"motion": options.motion} if args.app_child else {}
         if forget.is_set() and not args.demo:
             forget.clear()
             try:

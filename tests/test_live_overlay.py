@@ -418,3 +418,78 @@ def test_channel_labels_stay_clear_of_station_icons():
     assert len([op for op in view.ops if op[0] == "t"]) == 16
     pose.points.clear()
     assert len([op for op in view.draw(pose) if op[0] == "t" and op[3].startswith("Ch ")]) == 16
+
+
+def test_beta5_defaults_and_parent_updates(tmp_path, monkeypatch):
+    from collections import deque
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    old = b'{"layout":"vertical","rotate":90,"turn":15,"hide_unseen":false}'
+    settings.folder().mkdir(parents=True)
+    (settings.folder() / "settings.json").write_bytes(old)
+    expected = Settings("vertical", 90, 15, False)
+    assert Settings.load() == expected
+    assert expected.motion == "balanced"
+    for bad in (dict(extra=True), dict(motion=None), dict(motion="quick"), dict(motion=[])):
+        with pytest.raises(ValueError):
+            Settings.decode(json.dumps(dict(json.loads(old), **bad)))
+    stop, redo, forget = threading.Event(), threading.Event(), threading.Event()
+    updates = deque()
+    chunks = iter([old + b"\nc\n", b""])
+    monkeypatch.setattr(server.sys, "stdin", type("Input", (), {"fileno": lambda self: 0})())
+    monkeypatch.setattr(server.os, "read", lambda fd, size: next(chunks))
+    server.watch_parent(stop, redo, forget, updates)
+    assert stop.is_set() and redo.is_set() and list(updates) == [expected]
+
+
+def test_motion_defaults_and_cli_override(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert server.launch_options(options()).motion == "balanced"
+    saved = Settings(motion="smooth")
+    saved.save()
+    assert Settings.load() == server.launch_options(options()) == saved
+    assert server.launch_options(options("--knees", "fast")).motion == "fast"
+    assert server.launch_options(options("--app-child")).motion == "balanced"
+    assert server.launch_options(options("--app-child", *saved.arguments())) == saved
+    assert set(settings.MOTIONS) == set(server.DELAYS)
+
+
+def test_stream_ramps_motion_without_reversing_or_jumping(monkeypatch):
+    from collections import deque
+    from types import SimpleNamespace
+
+    updates, stop = deque(), threading.Event()
+    samples = []
+    page = SimpleNamespace(redo=threading.Event(), clients=0)
+    draw = Motion.draw
+    stand = Demo.packet
+
+    def moving_hand(self, tick, now):
+        t = tick/20
+        packet = stand(self, 0, t)
+        packet["devices"][1]["p"][0] = 2 * (t - 1)
+        return packet
+
+    def capture(self, now):
+        pose = draw(self, now)
+        samples.append((pose.points["Left hand"][0], self.delay))
+        if len(samples) == 30:
+            updates.append(Settings(motion="smooth"))
+        if len(samples) == 33:
+            updates.append(Settings(motion="fast"))
+        if len(samples) == 40:
+            stop.set()
+        return pose
+
+    monkeypatch.setattr(Demo, "packet", moving_hand)
+    monkeypatch.setattr(Motion, "draw", capture)
+    monkeypatch.setattr(server, "time", SimpleNamespace(perf_counter=lambda: len(samples)/30))
+    monkeypatch.setattr(stop, "wait", lambda delay: None)
+    args = options("--app-child", "--demo", "--knees", "fast")
+    server.stream(args, page, None, stop, server.Status(), threading.Event(), updates)
+    positions, delays = zip(*samples)
+    steps = [b-a for a, b in zip(positions[27:], positions[28:])]
+    assert min(steps) >= 0, steps
+    assert max(steps) <= 1.5 * (2/30) + 1e-9, steps
+    assert delays[29] == 0 < delays[30] < delays[31] < delays[32] == .05
+    assert 0 == delays[35] < delays[34] < delays[33] < .05

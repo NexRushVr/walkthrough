@@ -10,6 +10,7 @@ from ..replay import _local_appdata
 
 ROTATIONS = (0, 90, 180, 270)
 LAYOUTS = ("corner", "vertical")
+MOTIONS = ("fast", "balanced", "smooth")
 PORT_ERROR = "Check WALKTHROUGH_LIVE_PORT. Choose a page port from 1024 to 65535."
 
 
@@ -34,19 +35,28 @@ class Settings:
     rotate: int = 0
     turn: int = 0
     hide_unseen: bool = True
+    motion: str = "balanced"
 
     def __post_init__(self):
         if (self.layout not in LAYOUTS or type(self.rotate) is not int or self.rotate not in ROTATIONS
-                or type(self.turn) is not int or not 0 <= self.turn < 360 or type(self.hide_unseen) is not bool):
+                or type(self.turn) is not int or not 0 <= self.turn < 360 or type(self.hide_unseen) is not bool
+                or self.motion not in MOTIONS):
             raise ValueError()
 
-    def encode(self):
-        return json.dumps(asdict(self)).encode("ascii")
+    def encode(self, *, legacy=False):
+        values = asdict(self)
+        if legacy:
+            del values["motion"]
+        return json.dumps(values).encode("ascii")
 
     @classmethod
     def decode(cls, data):
         values = json.loads(data)
-        if not isinstance(values, dict) or values.keys() != cls.__dataclass_fields__.keys():
+        if not isinstance(values, dict):
+            raise ValueError()
+        # Only the beta 5 format may omit a field.
+        values.setdefault("motion", cls.motion)
+        if values.keys() != cls.__dataclass_fields__.keys():
             raise ValueError()
         return cls(**values)
 
@@ -80,7 +90,8 @@ class Settings:
         return fallback or cls()
 
     def arguments(self):
-        options = ["--layout", self.layout, "--rotate", str(self.rotate), "--turn", str(self.turn)]
+        options = ["--layout", self.layout, "--rotate", str(self.rotate), "--turn", str(self.turn),
+                   "--knees", self.motion]
         if not self.hide_unseen:
             options.append("--show-all-stations")
         return options
