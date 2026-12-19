@@ -26,8 +26,16 @@ from .recording import open_lhraw
 CAPTURE_SUFFIXES = ('.lhraw', '.lhraw.gz')
 GB = 10 ** 9
 SCRATCH_BYTES_PER_HOUR = 2.2 * GB
-BELOW_NORMAL = 0x00004000 if os.name == 'nt' else 0
+BELOW_NORMAL = getattr(subprocess, 'BELOW_NORMAL_PRIORITY_CLASS', 0)
+PRIORITY_FLAGS = {
+    'background': BELOW_NORMAL,
+    'normal': getattr(subprocess, 'NORMAL_PRIORITY_CLASS', 0),
+    'fast': getattr(subprocess, 'ABOVE_NORMAL_PRIORITY_CLASS', 0),
+}
+REPLAY_PRIORITIES = tuple(PRIORITY_FLAGS)
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+# Overlays use sampled stdout poses when a station has no unique numeric channel.
+# Priority and solver thread count are launch settings, outside the saved replay key.
 SESSION_OPTIONS = ('--rate', '20', '--trace', 'trace.jsonl', '--room', 'roommap.json',
                    '--steam-db', '-', '--preinit', '-')
 FULL_OPTIONS = ('--smoothing', '0.06')
@@ -555,7 +563,8 @@ def _offline_env(directory):
                      ('STEAMVR_PATH', 'no-steamvr')):
         path = safe_tree.make_dir(directory / sub)
         env[key] = str(path)
-    env.update(LH_NO_STOCK_HMD='1', LH_TELEMETRY_PORT='0', LH_NO_BASESTATION_POWER='1')
+    env.update(LH_NO_STOCK_HMD='1', LH_TELEMETRY_PORT='0', LH_NO_BASESTATION_POWER='1',
+               LH_SOLVER_THREADS=os.environ.get('LH_SOLVER_THREADS', '8'))
     return env
 
 
@@ -1105,12 +1114,17 @@ def _tool_command(lhtool):
     return [sys.executable, str(lhtool)] if lhtool.suffix.lower() == '.py' else [str(lhtool)]
 
 
-def _run_session(command, directory, env, stdout, stderr, cancel, progress=None):
+def add_priority_argument(parser):
+    parser.add_argument('--replay-priority', choices=REPLAY_PRIORITIES, default='normal',
+                        help='Windows process priority for offline replay (default: normal)')
+
+
+def _run_session(command, directory, env, stdout, stderr, cancel, progress=None, replay_priority='normal'):
     with stdout.open('xb') as out, stderr.open('xb') as err:
         _check_steamvr()
         check_cancel(cancel)
         with subprocess.Popen(command, cwd=directory, env=env, stdout=out, stderr=err,
-                              creationflags=BELOW_NORMAL | NO_WINDOW) as process:
+                              creationflags=PRIORITY_FLAGS[replay_priority] | NO_WINDOW) as process:
             elapsed = 0
             try:
                 while True:
@@ -1238,8 +1252,10 @@ def restore_result(root, identity, names, scratch, cancel, *, video=False):
 
 def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, progress=None, keep_scratch=False,
         video_window: tuple[float, float] | None = None, duration=None, room_digest=None,
-        anonymize=False, reuse_replay=False, cache_root=None) -> ReplayResult:
+        anonymize=False, reuse_replay=False, cache_root=None, replay_priority='normal') -> ReplayResult:
     """Replay a capture and return its scratch outputs only after the guard passes."""
+    if replay_priority not in REPLAY_PRIORITIES:
+        raise ValueError('Choose background, normal or fast replay speed.')
     _check_steamvr()
     check_cancel(cancel)
     tool = find_lhtool(lhtool)
@@ -1312,7 +1328,7 @@ def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, pro
             check_cancel(cancel)
             return replace(hit, verify_hit=verify)
     if progress:
-        progress('Replaying recording', .08)
+        progress(f'Replaying recording ({replay_priority} speed)', .08)
     command = _tool_command(tool) + ['session', capture.name, *SESSION_OPTIONS, *options]
     env = _offline_env(directory)
     real_room = _real_room()
@@ -1320,7 +1336,7 @@ def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, pro
     before = _room_snapshot(real_room, copied_room=copied_room)
     guard_message = 'The real room folder changed during the replay: stop and check'
     try:
-        exit_code = _run_session(command, directory, env, result.stdout, stderr, cancel, progress)
+        exit_code = _run_session(command, directory, env, result.stdout, stderr, cancel, progress, replay_priority)
     finally:
         try:
             after = _room_snapshot(real_room, copied_room=copied_room)

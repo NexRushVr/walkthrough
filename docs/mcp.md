@@ -82,6 +82,11 @@ All [21 analysis prompts](ai-prompts.md) are available by name from P01 through 
 | `radio_summary` | Read Walkthrough's saved [radio history](../README.md#radio-over-time-beta) as the app and page show it, the newest 90 days: readings, days with readings, per receiver day and evening channel readings and sync health, and per period `enough_for_split` with `split_reasons` and `split`, the same answer as `walkthrough radio suggest`, with each estimate followed by how many of the home's five channels were measured. To apply openhouse's channel rules it reads `%APPDATA%\lh\settings.json` read only; if that file cannot be read, the reason says so. Read only: it never reads openhouse's logs or changes the history. Anonymous results name receivers `Receiver A`, `Receiver B` and so on and contain no dates; identifier mode adds the serials and the `first` and `last` reading times. |
 | `ab_compare` | Score existing pose CSV `files` in order. Set `still` for stationary jitter. Each available run includes `duration_s`, `hz`, the CLI `warning` and its full `summary` alongside the metrics. Keep the warning with the numbers. Missing metrics are null. |
 
+Both `run_report` and `trim` accept an optional `replay_priority` for the Windows replay process.
+Use `background` (Below Normal), `normal` (the default) or `fast` (Above Normal).
+The choice applies to that request, including any clip validation retries.
+The demo and unvalidated manual cuts skip replay.
+
 ### What each trim includes
 
 The `clips` list follows output order. Each entry gives its `clip` number and three intervals with `start_s` and exclusive `end_s` on the recording clock.

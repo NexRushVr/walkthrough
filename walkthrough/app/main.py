@@ -142,6 +142,20 @@ def save_settings(path, data):
     """Replace the settings file in one step. Refuse a linked folder or file rather than write through it."""
     from walkthrough import replay
 
+    # Preserve unknown preferences, but never carry a broken choice into the next save.
+    data = data.copy()
+    if stored_lhtool(data.get('lhtool')) is None:
+        data.pop('lhtool', None)
+    if data.get('replay_priority') not in replay.REPLAY_PRIORITIES:
+        data.pop('replay_priority', None)
+    if not isinstance(data.get('use_saved'), bool):
+        data.pop('use_saved', None)
+    try:
+        payload = json.dumps(data, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
+    except (ValueError, RecursionError) as error:
+        raise OSError('Could not encode the settings.') from error
+    if len(payload) > SETTINGS_BYTES:
+        raise OSError('The settings file would be too large.')
     path.parent.mkdir(parents=True, exist_ok=True)
     if not replay._physical_entry(path.parent, stat.S_ISDIR):
         raise OSError('The settings folder is not a plain local folder.')
@@ -149,13 +163,22 @@ def save_settings(path, data):
         raise OSError('The settings file is not a plain file.')
     staged = path.with_name(f'{path.name}.{os.getpid()}.new')
     try:
-        with staged.open('x', encoding='utf-8') as stream:
-            json.dump(data, stream)
+        with staged.open('xb') as stream:
+            stream.write(payload)
         os.replace(staged, path)
     except BaseException:
         if replay._physical_entry(staged, stat.S_ISREG):
             staged.unlink()
         raise
+
+
+def update_setting(path, key, value):
+    data = load_settings(path)
+    if value is None:
+        data.pop(key, None)
+    else:
+        data[key] = value
+    save_settings(path, data)
 
 
 class App:
@@ -171,6 +194,7 @@ class App:
         self.bug_reports = Path.home() / 'Documents' / 'openhouse reports'
         # Only the desktop launch passes a settings file. Smoke runs and tests remember nothing.
         self.settings = settings
+        self.replay_priority = 'normal'
         self.lhtool = None
         self.lhtool_remembered = False  # loaded from settings rather than browsed in this session
         self.tool_path = None  # the tool the Overview names
@@ -181,7 +205,12 @@ class App:
         self.tool_pending = False  # a check is running on a worker
         self._tool_check = 0  # number of the newest check; older results are dropped
         if settings is not None:
-            remembered = load_settings(settings).get('lhtool')
+            preferences = load_settings(settings)
+            if isinstance(preferences.get('use_saved'), bool):
+                self.use_saved = preferences['use_saved']
+            if preferences.get('replay_priority') in replay.REPLAY_PRIORITIES:
+                self.replay_priority = preferences['replay_priority']
+            remembered = preferences.get('lhtool')
             self.lhtool = stored_lhtool(remembered)
             self.lhtool_remembered = self.lhtool is not None
             if remembered is not None and self.lhtool is None:
@@ -327,8 +356,6 @@ class App:
         self.status = 'Starting'
 
         def progress(stage, fraction):
-            if area == 'clip':
-                stage = 'Preparing the clip'
             self.events.put(('progress', (stage, fraction)))
 
         def work():
@@ -375,6 +402,7 @@ class App:
         self._keep_tool_current()  # a release extracted since the last look is named before the run
         lhtool, reflections = self.lhtool, self.reflections
         no_cache = not self.use_saved
+        priority = self.replay_priority
         remembered = lhtool is not None and self.lhtool_remembered
 
         def analyze(progress, cancel):
@@ -388,7 +416,7 @@ class App:
             def build(out):
                 return cli.run_all(recording, out, self.anonymize, progress, cancel, lhtool=lhtool,
                                    reflections=reflections, scratch_dir=self.scratch, remembered_lhtool=remembered,
-                                   no_cache=no_cache)
+                                   no_cache=no_cache, replay_priority=priority)
 
             return self._build_report('session-', cancel, build)
 
@@ -412,13 +440,14 @@ class App:
     def start_demo(self):
         if self.busy:
             return
+        no_cache = not self.use_saved
 
         def analyze(progress, cancel):
             from walkthrough.demo import run
 
             return self._build_report('demo-', cancel,
                                       lambda out: run(out, progress, cancel, scratch_dir=self.scratch,
-                                                      no_cache=not self.use_saved))
+                                                      no_cache=no_cache))
 
         self._start(analyze, area='demo')
 
@@ -432,17 +461,23 @@ class App:
         if self.busy or not self.result or not self.result.source or self.anonymize or self.result.synthetic:
             return
         result, tool = self.result, self.lhtool
+        priority = self.replay_priority
+        no_cache = not self.use_saved
         expected = self.data.body['inputs']['recording']['sha256']
 
         def selected(folder):
             def work(progress, cancel):
+                def clip_progress(_, fraction):
+                    # Keep private paths and clip details out of the status line.
+                    progress(f'Preparing the clip ({priority} speed)', fraction)
+
                 target = replay._scratch_location(replay.local_path(folder)) / f'clip-{number}.zip'
                 messages = []
                 with staged_output(target, cancel) as staged:
                     trim(result.source, staged, start=clip['start_s'], end=clip['end_s'],
-                         lhtool=tool, progress=progress, cancel=cancel, scratch_dir=self.scratch,
+                         lhtool=tool, progress=clip_progress, cancel=cancel, scratch_dir=self.scratch,
                          expected_recording=expected, clip_number=number, announce=messages.append,
-                         no_cache=not self.use_saved)
+                         no_cache=no_cache, replay_priority=priority)
                 # The CLI announcement's second line names the private output.
                 return 'trimmed', messages[0].splitlines()[0]
 
@@ -485,6 +520,32 @@ class App:
         self._pick_file('Choose lhtool.exe', Path.home(), ['Replay tool', 'lhtool.exe'], self.choose_lhtool)
 
     @safety.action('tool')
+    def choose_use_saved(self, enabled):
+        if not isinstance(enabled, bool) or enabled == self.use_saved:
+            return
+        self.use_saved = enabled
+        if self.settings is not None:
+            try:
+                update_setting(self.settings, 'use_saved', enabled)
+            except OSError as error:
+                safety.record('saved analyses', error)
+                self.show_error('Could not save the analysis choice. It applies until Walkthrough closes.')
+
+    @safety.action('tool')
+    def choose_replay_priority(self, priority):
+        from walkthrough import replay
+
+        if priority not in replay.REPLAY_PRIORITIES:
+            return
+        self.replay_priority = priority
+        if self.settings is not None:
+            try:
+                update_setting(self.settings, 'replay_priority', priority)
+            except OSError as error:
+                safety.record('replay speed', error)
+                self.show_error('Could not save replay speed. This choice applies until Walkthrough closes.')
+
+    @safety.action('tool')
     def choose_lhtool(self, path):
         """Use a browsed tool now, and remember it when it is a plain lhtool.exe."""
         self.lhtool = path
@@ -495,7 +556,7 @@ class App:
             if stored is None:
                 self.tool_note = 'Using this tool until Walkthrough closes. Only a plain lhtool.exe is remembered.'
             try:
-                save_settings(self.settings, {'lhtool': str(stored)} if stored else {})
+                update_setting(self.settings, 'lhtool', str(stored) if stored else None)
             except OSError as error:
                 self.show_error(safety.failure('tool', error))
                 self.tool_note = 'Using this tool until Walkthrough closes. Could not save the choice.'
@@ -509,7 +570,7 @@ class App:
         self.tool_note = None
         if self.settings is not None:
             try:
-                save_settings(self.settings, {})
+                update_setting(self.settings, 'lhtool', None)
             except OSError as error:
                 self.show_error(safety.failure('tool', error))
                 self.tool_note = 'Could not clear the remembered lhtool.exe.'

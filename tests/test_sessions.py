@@ -994,14 +994,24 @@ def test_matching_positions_and_title_do_not_prove_common_origin(run_cli, tmp_pa
     assert report.load_reports(a)[4]['replay']['losses'] == []
 
 
-def test_zip_replay_uses_private_pairs_and_hides_paths(run_cli, tmp_path, capsys):
+def test_zip_replay_uses_private_pairs_and_hides_paths(run_cli, tmp_path, capsys, monkeypatch):
     _, source, _ = run_cli
+    priorities = []
+    run = cli.run_all
+
+    def observe(*args, **kwargs):
+        priorities.append(kwargs['replay_priority'])
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(cli, 'run_all', observe)
     archive = pack(tmp_path, source, (source.parent / 'roommap.json').read_bytes())
     out = tmp_path / 'comparison'
     args = ['compare', str(archive), str(archive), '--lhtool', str(source.with_name('fake_lhtool.py')),
-            '--anonymize', '--map', f'A:{DEVICES[1]}=B:{DEVICES[1]}', '--out', str(out)]
+            '--anonymize', '--map', f'A:{DEVICES[1]}=B:{DEVICES[1]}', '--out', str(out), '--replay-priority', 'fast']
     assert cli.main(args) == 0
     console = capsys.readouterr()
+    assert priorities == ['fast', 'fast']
+    assert console.err.count('Replaying recording (fast speed)') == 2
     for secret in (str(tmp_path), source.name, *DEVICES, STATION):
         assert secret not in console.out + console.err
     assert json.loads((out / 'compare.json').read_bytes())['verdict'] == 'inconclusive'

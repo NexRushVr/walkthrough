@@ -41,7 +41,9 @@ def test_restore_rebuilds_all_pages(session, tmp_path, monkeypatch, capsys, anon
     for module, name in [(replay, 'run'), (replay, 'capture_duration'), (extract, 'decode')]:
         monkeypatch.setattr(module, name, unexpected)
     stages = []
-    cli.run_all(source, tmp_path / 'restored', on_progress=lambda label, _: stages.append(label), **options)
+    monkeypatch.setenv('LH_SOLVER_THREADS', '3')
+    cli.run_all(source, tmp_path / 'restored', on_progress=lambda label, _: stages.append(label),
+                replay_priority='fast', **options)
     assert 'Using saved analysis' in stages
     assert published(tmp_path / 'restored') == expected
     cli.run_all(source, tmp_path / 'edited', pre_roll=4, post_roll=6, **options)
@@ -357,15 +359,17 @@ def test_desktop_reuse_bypass_and_clear(session, tmp_path, monkeypatch):
     run, calls = replay.run, []
 
     def counted(*args, **kwargs):
-        calls.append(True)
+        calls.append(kwargs['replay_priority'])
         return run(*args, **kwargs)
 
     monkeypatch.setattr(replay, 'run', counted)
-    for use, expected in [(True, 1), (True, 1), (False, 2)]:
-        app.use_saved = use
+    for use, priority, expected in [(True, 'fast', 1), (True, 'normal', 1), (False, 'background', 2)]:
+        app.choose_use_saved(use)
+        app.choose_replay_priority(priority)
         app.start_recording(source)
         wait_for_worker(app)
         assert not app.error and len(calls) == expected
+    assert calls == ['fast', 'background']
     result = app.result
     assert any(saved.location().iterdir())
     app.clear_analyses()
@@ -387,12 +391,14 @@ def test_video_cuts_share_one_unsmoothed_calibration_window(session, tmp_path, m
     cli.run_all(source, tmp_path / 'report', lhtool=tool, scratch_dir=tmp_path)
     inputs = replay.intake(source)
 
-    def window(start, end, reuse=True):
-        result = replay.run(inputs, tmp_path, lhtool=tool, video_window=(start, end), reuse_replay=reuse)
+    def window(start, end, reuse=True, priority='normal'):
+        result = replay.run(inputs, tmp_path, lhtool=tool, video_window=(start, end), reuse_replay=reuse,
+                            replay_priority=priority)
         return [path.read_bytes() for path in (result.trace, result.roommap, result.stdout)]
 
     first = window(1, 20)
-    assert first == window(2, 20)  # Both windows start at zero after adding warm-up.
+    monkeypatch.setenv('LH_SOLVER_THREADS', '3')
+    assert first == window(2, 20, priority='fast')  # Both windows start at zero after adding warm-up.
     assert calls == [['0.06'], ['0', '--from', '0.0', '--to', '23.0']]
     window(1, 21)
     assert calls[-1][-1] == '24.0' and len(calls) == 3
@@ -445,10 +451,12 @@ def test_video_retries_invalid_saved_poses(session, tmp_path, monkeypatch):
         return folder
 
     def counted(*args):
-        calls.append(True)
+        calls.append((args[-1], args[2]['LH_SOLVER_THREADS']))
         return native(*args)
 
     monkeypatch.setattr(saved, 'restore', broken)
     monkeypatch.setattr(replay, '_run_session', counted)
-    again = replay.run(inputs, tmp_path, **options)
-    assert again.trace.read_bytes() == first.trace.read_bytes() and len(calls) == 1
+    monkeypatch.setenv('LH_SOLVER_THREADS', '4')
+    again = replay.run(inputs, tmp_path, replay_priority='background', **options)
+    assert again.trace.read_bytes() == first.trace.read_bytes()
+    assert calls == [('background', '4')]

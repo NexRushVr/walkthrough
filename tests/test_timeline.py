@@ -268,8 +268,17 @@ def test_retry_preserves_visible_interval_and_only_extends_recording(raw, tmp_pa
     # A filter that needs more than 15 seconds to settle. Damage the first
     # visible sample only, leaving the rest of this short clip unchanged.
     monkeypatch.setenv('TEST_SETTLE_SECONDS', '25')
+    monkeypatch.setenv('LH_SOLVER_THREADS', '5')
+    run, launches = replay._run_session, []
+
+    def observe(command, directory, env, stdout, stderr, cancel, progress, replay_priority):
+        launches.append((replay_priority, env['LH_SOLVER_THREADS']))
+        return run(command, directory, env, stdout, stderr, cancel, progress, replay_priority)
+
+    monkeypatch.setattr(replay, '_run_session', observe)
     target = tmp_path / 'short.zip'
-    trim.trim(path, target, start=40, end=41, lhtool=tool)
+    trim.trim(path, target, start=40, end=41, lhtool=tool, replay_priority='fast')
+    assert launches == [('fast', '5')] * 3  # Full recording, short warm-up and extended warm-up.
     output = capsys.readouterr().out
     assert '[40.000000, 41.000000) s, warm-up 30.000000 s' in output
     assert 'PASS (10 samples' in output
@@ -282,6 +291,21 @@ def test_retry_preserves_visible_interval_and_only_extends_recording(raw, tmp_pa
     repeat = tmp_path / 'again.zip'
     trim.trim(path, repeat, start=40, end=41, lhtool=tool)
     assert repeat.read_bytes() == target.read_bytes()
+
+
+def test_trim_priority_applies_to_full_replay_and_validation(raw, tmp_path, monkeypatch):
+    path, tool = raw
+    priorities = []
+    run = replay.run
+
+    def observe(*args, **kwargs):
+        priorities.append(kwargs['replay_priority'])
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(replay, 'run', observe)
+    assert cli.main(['trim', str(path), '--from', '10', '--to', '12', '--out', str(tmp_path / 'clip.zip'),
+                     '--lhtool', str(tool), '--replay-priority', 'background']) == 0
+    assert priorities == ['background', 'background']
 
 
 def test_numbered_highlight_keeps_its_number(raw, tmp_path, capsys):
@@ -466,6 +490,15 @@ def test_desktop_trim_keeps_loaded_report(tmp_path, raw, monkeypatch):
     app = App(tmp_path / 'reports', tmp_path / 'scratch')
     result = app.result = cli.RunResult(tmp_path, tmp_path / 'index.html', None, source=path)
     app.lhtool = tool
+    app.choose_replay_priority('background')
+    stages, put = [], app.events.put
+
+    def observe(event):
+        if event[0] == 'progress':
+            stages.append(event[1][0])
+        put(event)
+
+    monkeypatch.setattr(app.events, 'put', observe)
     app.data = SimpleNamespace(body={'inputs': {'recording': {'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}}})
     monkeypatch.setattr(portable_file_dialogs, 'select_folder', lambda *_: object())
     app.pick_trim(dict(start_s=21, end_s=51), 2)
@@ -474,6 +507,7 @@ def test_desktop_trim_keeps_loaded_report(tmp_path, raw, monkeypatch):
     action(tmp_path)
     wait_for_worker(app)
     assert not app.error and app.result is result and 'PASS' in app.status
+    assert set(stages) == {'Preparing the clip (background speed)'}
     assert 'Clip 2 ' in app.status and 'warm-up 15.000000 s' in app.status
     assert (tmp_path / 'clip-2.zip').is_file()
     app.anonymize = True
@@ -593,11 +627,11 @@ def test_retry_malformed_restore_once(raw, tmp_path, monkeypatch, attempt, artif
         return result
 
     def counted(*args):
-        calls.append(True)
+        calls.append(args[-1])
         return run(*args)
 
     monkeypatch.setattr(saved, 'restore', broken)
     monkeypatch.setattr(replay, '_run_session', counted)
     second = tmp_path / 'again.zip'
-    trim.trim(path, second, start=12., end=17., lhtool=tool)
-    assert second.read_bytes() == first.read_bytes() and len(calls) == 1
+    trim.trim(path, second, start=12., end=17., lhtool=tool, replay_priority='fast')
+    assert second.read_bytes() == first.read_bytes() and calls == ['fast']

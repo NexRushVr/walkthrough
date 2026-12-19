@@ -209,7 +209,7 @@ class _Clip:
 
 
 def _stage(clip, inputs, digest, full, tool, scratch, cleanup, progress, fraction, cancel,
-           *, no_cache, cache_root, anonymize):
+           *, no_cache, cache_root, anonymize, replay_priority):
     clip.target.parent.mkdir(parents=True, exist_ok=True)
     for first in (_starts(clip.start) if full else [clip.start]):
         detail = clip.describe(first)
@@ -234,7 +234,7 @@ def _stage(clip, inputs, digest, full, tool, scratch, cleanup, progress, fractio
             if full:
                 selected = replay.intake(staged, scratch=folder, cancel=cancel)
                 cut = replay.run(selected, folder, lhtool=tool, cancel=cancel, reuse_replay=not no_cache,
-                                 cache_root=cache_root, anonymize=anonymize)
+                                 cache_root=cache_root, anonymize=anonymize, replay_priority=replay_priority)
                 try:
                     status = parity(full.trace, cut.trace, origin + clip.start, origin + clip.end, cancel)
                 except ValueError as error:
@@ -276,7 +276,7 @@ def _publish(outputs, cancel, cleanup):
 def trim(source, out, *, start=None, end=None, clip=None, active_only=False, pre_roll=None,
          post_roll=None, no_validate=False, room=None, lhtool=None, scratch_dir=None,
          progress=lambda *_: None, cancel=None, expected_recording=None, clip_number=None, announce=print,
-         no_cache=False, cache_root=None, anonymize=False):
+         no_cache=False, cache_root=None, anonymize=False, replay_priority='normal'):
     """Stage every output privately and publish only after all checks succeed."""
     pre = (timeline.PRE if clip is not None else 0.) if pre_roll is None else pre_roll
     post = (timeline.POST if clip is not None else 0.) if post_roll is None else post_roll
@@ -306,7 +306,7 @@ def trim(source, out, *, start=None, end=None, clip=None, active_only=False, pre
         if not no_validate or clip is not None or active_only:
             run = analysis.analyze(source, scratch, lhtool, progress, cancel, room, anonymize=anonymize,
                                    no_cache=no_cache, cache_root=cache_root, need_arrays=clip is not None or active_only,
-                                   expected_recording=expected_recording)
+                                   expected_recording=expected_recording, replay_priority=replay_priority)
             inputs, lhtool, full, cache = run.inputs, run.tool, run.result, run.cache
         else:
             inputs = source if isinstance(source, replay.Inputs) else replay.intake(
@@ -327,7 +327,7 @@ def trim(source, out, *, start=None, end=None, clip=None, active_only=False, pre
             fraction = .6 + .35 * (i-1) / len(ranges)
             outputs.append(_stage(selection, inputs, digest, None if no_validate else full, lhtool,
                                   scratch, cleanup, progress, fraction, cancel, no_cache=no_cache,
-                                  cache_root=cache_root, anonymize=anonymize))
+                                  cache_root=cache_root, anonymize=anonymize, replay_priority=replay_priority))
         replay.check_cancel(cancel)
         if extract.sha256(original) != digest:
             raise ValueError('Source hash changed during the cut. No clips published.')
@@ -352,6 +352,7 @@ def add_command(commands):
     cmd.add_argument('--out', type=Path, required=True, help='new zip or directory for --active-only')
     cmd.add_argument('--room', type=Path)
     cmd.add_argument('--lhtool', type=Path)
+    replay.add_priority_argument(cmd)
     cmd.add_argument('--scratch-dir', type=Path)
     cmd.add_argument('--no-validate', action='store_true', help='label cuts unvalidated and skip parity')
     cmd.add_argument('--no-cache', action='store_true', help='run without reading or saving private analyses')

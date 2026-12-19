@@ -131,11 +131,11 @@ entries and keeps your recordings and published reports. Choose output folders o
 store and its parents, even when reuse is off. Walkthrough skips saving if a report or
 export already contains the store location.
 
-Choose **Re-run from scratch** to skip reading and saving for this session, or pass
+Choose **Re-run from scratch** to skip reading and saving. The desktop app remembers this
+choice until you select **Use saved analysis** again. On the command line, pass
 `--no-cache` to `run`, `trim`, `video`, `demo`, `compare` or `mcp`. With `compare --anonymize`,
 Walkthrough always bypasses saved analyses and pairs devices privately in temporary reports.
-You can switch back on Overview at
-any time. `--keep-scratch` always runs a fresh replay so you get its working files and logs.
+`--keep-scratch` always runs a fresh replay so you get its working files and logs.
 
 ## Trim to the interesting part
 
@@ -255,6 +255,23 @@ Reports can include device serials and your room layout. Add `--anonymize` to re
 - `--open-index` opens the finished local report in your default browser on Windows.
 - `--keep-scratch` keeps the recording copy, replay trace, and cache in the temporary folder for debugging. Keep those files private.
 - `--reflections JSON` shows a precomputed reflections layer in the 3D room. Walkthrough does not include the analyzer that makes one.
+
+### Replay speed
+
+On Windows, `run`, `trim`, `video` and `compare` accept `--replay-priority`.
+Comparisons replay only the recordings that lack a linked report. The desktop app remembers
+**Overview > Advanced > Replay speed** in `settings.json` for reports and trims.
+
+| Replay speed | Windows priority | When to use it |
+|---|---|---|
+| `background` | Below Normal | Give other apps first use of the CPU. |
+| `normal` (default) | Normal | Share CPU time with other apps at normal priority. |
+| `fast` | Above Normal | Give replay priority when the CPU is busy. |
+
+The setting affects scheduling. Recording timestamps and video playback speed stay the same.
+Walkthrough requests eight room solver threads for offline replay. Set `LH_SOLVER_THREADS`
+before starting Walkthrough to use your own thread count at any priority. Changing the speed
+or thread count still allows reuse of a saved analysis.
 
 ## Desktop app (optional)
 

@@ -35,6 +35,7 @@ from .report import REPORTS
 
 
 Section = Literal[report.DATA_STEMS]  # every report data file, the optional pages included
+ReplayPriority = Literal[replay.REPLAY_PRIORITIES]
 # Keep indices and recording microseconds within the exact JSON client integer range.
 Index = Annotated[int, Field(ge=1, le=2**53 - 1)]
 Seconds = Annotated[float, Field(ge=0, le=(2**53 - 1) / 1e6, allow_inf_nan=False)]
@@ -523,7 +524,7 @@ class Jobs:
                 job.cancel.set()
         self.pool.shutdown(cancel_futures=True)
 
-    def start(self, source, room, pre, post):
+    def start(self, source, room, pre, post, replay_priority):
         if source != 'demo':
             self.paths.capture(source, room)
         elif room is not None:
@@ -532,7 +533,7 @@ class Jobs:
         key = uuid4().hex
         with self.lock:
             job = self.jobs[key] = Job()
-            self.pool.submit(self.run, job, key, source, room, pre, post)
+            self.pool.submit(self.run, job, key, source, room, pre, post, replay_priority)
         return dict(job_id=key)
 
     def status(self, key, cancel=False):
@@ -547,7 +548,7 @@ class Jobs:
                     job.status.update(state='cancelled', stage='Cancelled')
             return dict(job.status, job_id=key)
 
-    def run(self, job, key, source, room, pre, post):
+    def run(self, job, key, source, room, pre, post, replay_priority):
         _CALL.names = _names(dict(source=source, room=room))
 
         def update(**fields):
@@ -577,7 +578,8 @@ class Jobs:
                     path, selected = self.paths.capture(source, room)
                     cli.run_all(path, out, self.anonymous, progress, watch, room=selected,
                                 lhtool=self.paths.executable(), scratch_dir=scratch, pre_roll=pre, post_roll=post,
-                                no_cache=self.paths.no_cache, cache_root=self.paths.cache_root)
+                                no_cache=self.paths.no_cache, cache_root=self.paths.cache_root,
+                                replay_priority=replay_priority)
             update(state='complete', report=out.name, index=f'{out.name}/index.html', progress=1.0)
         except replay.RunCancelled:
             if watch is not None and watch.moved:
@@ -837,9 +839,9 @@ def _server(paths, anonymous, jobs, wire=None):
 
     @tool
     def run_report(source: str, room: str | None = None, pre_roll: Seconds = activity.PRE,
-                   post_roll: Seconds = activity.POST):
+                   post_roll: Seconds = activity.POST, replay_priority: ReplayPriority = 'normal'):
         """Start a report in a fresh directory. Use 'demo' for the fixed synthetic session. Poll job_status."""
-        return jobs.start(source, room, pre_roll, post_roll)
+        return jobs.start(source, room, pre_roll, post_roll, replay_priority)
 
     @tool
     def job_status(job_id: str):
@@ -883,7 +885,7 @@ def _server(paths, anonymous, jobs, wire=None):
     def trim(source: str, out: str, start: Seconds | None = None, end: Seconds | None = None,
              clip: Index | None = None, active_only: bool = False, pre_roll: Seconds | None = None,
              post_roll: Seconds | None = None, room: str | None = None, no_validate: bool = False,
-             cursor: str | None = None):
+             replay_priority: ReplayPriority = 'normal', cursor: str | None = None):
         """Create private raw clips inside clips/ under the output root. Give [start,end) seconds or clip and a new out such as clips/new.zip, or active_only and a new directory such as clips/run1. Check actual bounds for extra warm-up, and read messages. Raw files contain identifiers even in anonymous mode."""
         path, selected = paths.capture(source, room)
         target = paths.clip(out)
@@ -897,7 +899,7 @@ def _server(paths, anonymous, jobs, wire=None):
                                       pre_roll=pre_roll, post_roll=post_roll, room=selected, no_validate=no_validate,
                                       scratch_dir=work, lhtool=tool_path, progress=watch.progress, cancel=watch,
                                       announce=messages.append, anonymize=anonymous, no_cache=paths.no_cache,
-                                      cache_root=paths.cache_root)
+                                      cache_root=paths.cache_root, replay_priority=replay_priority)
         clips = [_clip_result(message, start, end) for message in messages if message.startswith('Clip ')]
         # Other CLI lines, such as the active-only warning about untimed problems: fixed text and counts.
         other = [message for message in messages

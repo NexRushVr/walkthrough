@@ -65,6 +65,36 @@ def test_app_smoke(tmp_path, capsys, analysis, monkeypatch):
     assert wrapped == [pytest.approx(theme.WARN)] * 3
 
 
+def test_advanced_replay_speed_control(tmp_path, analysis, monkeypatch):
+    pytest.importorskip('imgui_bundle')
+    from imgui_bundle import imgui
+    from walkthrough.app.main import App, _run_window
+
+    settings = tmp_path / 'settings.json'
+    app = App(tmp_path, tmp_path, settings=settings)
+    header, combo = imgui.collapsing_header, imgui.combo
+    rendered = []
+
+    def expanded(label, *args, **kwargs):
+        if label == 'Advanced':
+            imgui.set_next_item_open(True)
+        return header(label, *args, **kwargs)
+
+    def select(label, current, items, *args):
+        result = combo(label, current, items, *args)
+        if label != 'Replay speed':
+            return result
+        rendered.append((current, items))
+        return current != 2, 2
+
+    monkeypatch.setattr(imgui, 'collapsing_header', expanded)
+    monkeypatch.setattr(imgui, 'combo', select)
+    _run_window(app, smoke=True)
+    assert rendered[0] == (1, ['Background', 'Normal', 'Fast'])
+    assert rendered[-1][0] == 2
+    assert App(tmp_path, tmp_path, settings=settings).replay_priority == 'fast'
+
+
 def test_report_schema_gate_for_app_overview_share_and_room(tmp_path, analysis, monkeypatch):
     pytest.importorskip('imgui_bundle')
     from walkthrough import findings, report, room3d
@@ -346,8 +376,8 @@ def test_progress_cancel_before_writing(tmp_path, analysis):
                     lhtool=tool, scratch_dir=scratch)
     stages = [stage for stage, _ in seen]
     assert stages[0] == 'Opening recording'
-    assert stages[stages.index('Replaying recording'):] == [
-        'Replaying recording', 'Extracting tracking data', 'Analyzing body roles', 'Analyzing wireless loss',
+    assert stages[stages.index('Replaying recording (normal speed)'):] == [
+        'Replaying recording (normal speed)', 'Extracting tracking data', 'Analyzing body roles', 'Analyzing wireless loss',
         'Analyzing base station coverage', 'Building 3D room', 'Checking laser planes and driver events',
         'Summarizing symptoms', 'Writing reports']
     assert sorted({fraction for _, fraction in seen}) == [fraction for _, fraction in seen]

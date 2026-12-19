@@ -19,6 +19,7 @@ def add_command(commands):
     parser.add_argument('video', type=Path, metavar='VIDEO', help='OBS video with its original timestamp')
     parser.add_argument('--recording', required=True, type=Path, help='openhouse report zip or .lhraw capture')
     parser.add_argument('--lhtool', type=Path, help='lhtool.exe from the openhouse release zip')
+    replay.add_priority_argument(parser)
     parser.add_argument('--ffmpeg', type=Path, help='ffmpeg.exe with ffprobe.exe beside it')
     parser.add_argument('--out', type=Path, help='new output directory (default: VIDEO-walkthrough-video)')
     parser.add_argument('--style', choices=('split', 'overlay'), default='split',
@@ -357,11 +358,12 @@ def _run(args):
             raise ValueError(video_sync.COVERAGE)
         if overlay:
             sources.hash_inputs()
-        print('Preparing offline tracking. A new replay can take several minutes...', flush=True)
+        print(f'Preparing offline tracking. A new replay ({args.replay_priority} speed) can take several minutes...',
+              flush=True)
         try:
             result = replay.run(inputs, scratch, lhtool=lhtool, video_window=(left / FPS, right / FPS),
                                 duration=duration, room_digest=room_digest, keep_scratch=args.keep_scratch,
-                                reuse_replay=not args.no_cache)
+                                reuse_replay=not args.no_cache, replay_priority=args.replay_priority)
         except replay.LHToolError as error:
             print(f'walkthrough: {error}', file=sys.stderr, flush=True)
             return 1

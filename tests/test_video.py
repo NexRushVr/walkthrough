@@ -989,6 +989,7 @@ def test_cli_reports_tool_error_before_cleanup(tmp_path, monkeypatch, capsys):
 
     def fail(*args, **kwargs):
         assert kwargs['duration'] == 30
+        assert kwargs['replay_priority'] == 'fast'
         assert kwargs['video_window'] == (0, 35.7)
         assert not kwargs['keep_scratch']
         raise replay.LHToolError('lhtool stopped with an error (exit 1). '
@@ -1002,7 +1003,7 @@ def test_cli_reports_tool_error_before_cleanup(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(video, 'probe', lambda *a, **kw: (600, False))
     monkeypatch.setattr(replay, 'run', fail)
     assert cli.main(['video', str(movie), '--recording', str(report), '--lhtool', str(tool),
-                     '--out', str(tmp_path / 'out')]) == 1
+                     '--out', str(tmp_path / 'out'), '--replay-priority', 'fast']) == 1
     assert errors == ['walkthrough: lhtool stopped with an error (exit 1). '
                       'Check the recording, room map and openhouse version.\n']
     assert not capsys.readouterr().err

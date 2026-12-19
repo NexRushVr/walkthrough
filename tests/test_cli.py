@@ -77,6 +77,40 @@ def run_cli(tmp_path, monkeypatch):
     return run, recording, scratch
 
 
+@pytest.mark.parametrize('priority,flag,threads', [
+    (None, 'NORMAL_PRIORITY_CLASS', None),
+    ('background', 'BELOW_NORMAL_PRIORITY_CLASS', '3'),
+    ('normal', 'NORMAL_PRIORITY_CLASS', '12'),
+    ('fast', 'ABOVE_NORMAL_PRIORITY_CLASS', None),
+])
+def test_replay_launch_options(run_cli, tmp_path, monkeypatch, capsys, priority, flag, threads):
+    from walkthrough import replay
+
+    run, _, _ = run_cli
+    if threads is None:
+        monkeypatch.delenv('LH_SOLVER_THREADS', raising=False)
+    else:
+        monkeypatch.setenv('LH_SOLVER_THREADS', threads)
+    monkeypatch.setenv('LH_EVALUATE_ROOM', '1')
+    launch = replay.subprocess.Popen
+    calls = []
+
+    def observe(command, **kwargs):
+        calls.append((command, kwargs))
+        return launch(command, **kwargs)
+
+    monkeypatch.setattr(replay.subprocess, 'Popen', observe)
+    options = ['--replay-priority', priority] if priority else []
+    assert run(tmp_path / 'report', *options) == 0
+    (command, kwargs), = calls
+    assert command[command.index('--rate') + 1] == '20'
+    assert kwargs['creationflags'] == replay.NO_WINDOW | getattr(replay.subprocess, flag, 0)
+    assert kwargs['env']['LH_SOLVER_THREADS'] == (threads or '8')
+    assert 'LH_EVALUATE_ROOM' not in kwargs['env']
+    assert os.environ.get('LH_SOLVER_THREADS') == threads
+    assert f"Replaying recording ({priority or 'normal'} speed)" in capsys.readouterr().err
+
+
 def test_run_synthetic_end_to_end(run_cli, tmp_path):
     run, _, scratch = run_cli
     out = tmp_path / 'report'
@@ -143,7 +177,7 @@ def test_run_warns_once_only_for_newer_saved_room(run_cli, tmp_path, monkeypatch
     warning = ('Your saved room file is newer than this recording. '
                'If you moved a base station since then, its position in this report may be wrong.')
     lines = capsys.readouterr().err.splitlines()
-    assert 'Replaying recording' in lines
+    assert 'Replaying recording (normal speed)' in lines
     assert lines.count(warning) == int(warn)
     assert warning in (Path(__file__).resolve().parents[1] / 'README.md').read_text(encoding='ascii')
 
@@ -186,7 +220,7 @@ def test_run_failure_only_points_to_kept_logs(run_cli, tmp_path, capsys, keep):
         assert not list(scratch.iterdir())
     errors = capsys.readouterr().err
     assert 'my take.lhraw' not in errors
-    assert errors.split('Replaying recording\n', 1)[1] == expected + '\n'
+    assert errors.split('Replaying recording (normal speed)\n', 1)[1] == expected + '\n'
 
 
 def test_zip_run_keeps_scratch(run_cli, tmp_path):

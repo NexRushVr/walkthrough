@@ -69,7 +69,8 @@ def _restore(root, identity, scratch, inputs, recording_hash, cancel):
 
 
 def analyze(source, scratch, tool, stage, cancel, room, *, anonymize=False, remembered=False,
-            keep_scratch=False, no_cache=False, cache_root=None, need_arrays=True, expected_recording=None):
+            keep_scratch=False, no_cache=False, cache_root=None, need_arrays=True, expected_recording=None,
+            replay_priority='normal'):
     inputs, tool = replay.prepare(source, scratch, tool, stage, cancel, room, anonymize=anonymize,
                                   remembered=remembered)
     # Kept scratch promises the actual replay copies, command logs and inventory.
@@ -110,7 +111,8 @@ def analyze(source, scratch, tool, stage, cancel, room, *, anonymize=False, reme
     # Join on every exit and preserve replay-first error ordering, including trim retries.
     with extract.decoding(inputs.recording, cancel) if need_arrays else nullcontext() as decoded:
         result = replay.run(inputs, scratch, lhtool=tool, cancel=cancel, duration=seconds, progress=stage,
-                            keep_scratch=keep_scratch, anonymize=anonymize, room_digest=room_digest)
+                            keep_scratch=keep_scratch, anonymize=anonymize, room_digest=room_digest,
+                            replay_priority=replay_priority)
         cache = None
         if need_arrays:
             stage('Extracting tracking data', .55)

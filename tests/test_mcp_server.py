@@ -115,7 +115,7 @@ def test_trim_exposes_actual_bounds_and_parity(timeline_recording, tmp_path):
                 assert all(not line.startswith('Clip ') for line in result['messages'])
                 return result['clips']
 
-            clip, = await cut('clips/short.zip', start=10, end=12)
+            clip, = await cut('clips/short.zip', start=10, end=12, replay_priority='background')
             assert clip['requested'] == clip['comparison'] == dict(start_s=10, end_s=12)
             assert clip['actual'] == dict(start_s=0, end_s=12)
             assert clip['warmup_s'] == 10 and clip['parity'] == 'PASS'
@@ -267,6 +267,8 @@ def test_tool_input_boundaries(tmp_path):
                 await call('trim', error=True, **(cut | dict(start=value)))
                 await call('catalog_show', error=True, session=value)
             await call('trim', error=True, **(cut | dict(no_validate='true')))
+            await call('trim', error=True, **cut, replay_priority='high')
+            await call('run_report', error=True, source='demo', replay_priority='high')
             await call('ab_compare', error=True, files='["poses.csv"]')
             for removed in ('add_note', 'add_bookmark'):
                 await call(removed, error=True, session=1)
@@ -344,6 +346,10 @@ def test_protocol_demo_and_paging(tmp_path, monkeypatch):
             assert documented == set(tools)
             assert all(schema['type'] == 'object' and 'properties' in schema for schema in tools.values())
             assert set(tools['trim']['required']) == {'source', 'out'}
+            for name in ('run_report', 'trim'):
+                priority = tools[name]['properties']['replay_priority']
+                assert priority['enum'] == ['background', 'normal', 'fast']
+                assert priority['default'] == 'normal'
             assert set(tools['get_section']['properties']['section']['enum']) == set(report.DATA_STEMS)
             assert all(not {'lhtool', 'root', 'show_identifiers', 'include_notes', 'include_bookmarks'}
                        & set(s['properties']) for s in tools.values())
@@ -460,7 +466,7 @@ def test_closed_copies_catalog_and_trim(tmp_path):
     async def exercise():
         async with client(root, *args) as (_, call):
             assert (await call('preflight', source=str(source)))['duration_s'] == 30
-            done = await finish(call, await call('run_report', source=str(source)))
+            done = await finish(call, await call('run_report', source=str(source), replay_priority='fast'))
             assert done['state'] == 'complete'
             body = await call('get_section', report=done['report'], section='body_roles')
             assert body['anonymized'] and 'inputs' not in body and body['recording'] == 'Shared session'

@@ -463,7 +463,7 @@ def test_capture_failure_names_version_and_path(replay, tmp_path, monkeypatch):
     (tmp_path / 'roaming' / 'lh').mkdir(parents=True)
     tool = tool_at(tmp_path / 'release', {'version': '1.2.3-1a2b3c4-dirty'})
 
-    def fake(command, directory, env, stdout, stderr, cancel, progress=None):
+    def fake(command, directory, env, stdout, stderr, cancel, progress, replay_priority):
         assert command == [str(tool), *command[1:]]
         stderr.write_bytes(b'cannot open capture\n')
         stdout.write_bytes(b'')
@@ -531,6 +531,59 @@ def test_app_remembers_browsed_tool(app_module, tmp_path):
     assert json.loads(settings.read_text()) == {} and again.lhtool is None
     assert again.tool_info.startswith('Replay tool: no lhtool.exe found.')
     assert app_module.App(tmp_path / 'r', tmp_path / 's', settings=settings).lhtool is None
+
+
+def test_replay_speed_and_tool_are_remembered_independently(app_module, tmp_path):
+    settings = tmp_path / 'settings.json'
+    tool = tool_at(tmp_path / 'Tools' / 'openhouse')
+
+    def launch():
+        return app_module.App(tmp_path / 'reports', tmp_path / 'scratch', settings=settings)
+
+    settings.write_text(json.dumps({'replay_priority': ['fast']}))
+    app = launch()
+    assert app.replay_priority == 'normal' and app.use_saved
+    app.choose_use_saved(False)
+    app.choose_replay_priority('background')
+    app.choose_lhtool(tool)
+    settle_tool(app)
+    again = launch()
+    assert again.replay_priority == 'background' and again.lhtool == tool and not again.use_saved
+    again.choose_replay_priority('fast')
+    assert launch().lhtool == tool
+    again.forget_lhtool()
+    settle_tool(again)
+    assert json.loads(settings.read_text()) == {'replay_priority': 'fast', 'use_saved': False}
+    again.choose_use_saved(True)
+    assert launch().replay_priority == 'fast' and launch().use_saved
+    again.choose_replay_priority('normal')
+    assert launch().replay_priority == 'normal'
+
+
+def test_settings_drop_invalid_choices_and_keep_unicode(app_module, tmp_path):
+    settings = tmp_path / 'settings.json'
+    extra = '\u00e9' * 11000
+    settings.write_text(json.dumps({'lhtool': [], 'use_saved': 0, 'replay_priority': ['fast'], 'extra': extra},
+                                   ensure_ascii=False), encoding='utf-8')
+    app = app_module.App(tmp_path, tmp_path, settings=settings)
+    assert app.use_saved and app.replay_priority == 'normal' and app.lhtool is None
+    app.choose_use_saved(False)
+    assert app_module.load_settings(settings) == {'use_saved': False, 'extra': extra}
+    app.choose_replay_priority('fast')
+    again = app_module.App(tmp_path, tmp_path, settings=settings)
+    assert not again.use_saved and again.replay_priority == 'fast'
+
+
+def test_oversized_settings_leave_previous_file_intact(app_module, tmp_path):
+    settings = tmp_path / 'settings.json'
+    # The updated JSON fits in characters but exceeds the limit in UTF-8 bytes.
+    extra = '\u00e9' * ((app_module.SETTINGS_BYTES - 16) // 2)
+    original = json.dumps({'extra': extra}, ensure_ascii=False).encode('utf-8')
+    settings.write_bytes(original)
+    with pytest.raises(OSError, match='too large'):
+        app_module.update_setting(settings, 'replay_priority', 'fast')
+    assert settings.read_bytes() == original
+    assert not list(tmp_path.glob('*.new'))
 
 
 def test_app_without_settings_remembers_nothing(app_module, tmp_path):

@@ -478,7 +478,7 @@ def test_replay_failure_never_echoes_tool_text(replay, session, tmp_path, monkey
     earlier = 'starting' if expected == CAPTURE_MESSAGE else 'cannot open capture'
     diagnostic = 'progress ' + 'x' * 300 + '\r' + line + ' ' + private + '\r \n'
 
-    def fake(command, directory, env, stdout, stderr, cancel, progress=None):
+    def fake(command, directory, env, stdout, stderr, cancel, progress, replay_priority):
         stderr.write_bytes((diagnostic if channel == 'stderr' else ' \r\n').encode())
         event = diagnostic if channel == 'event' else 'cannot read room'
         stdout.write_bytes(json.dumps(dict(level='ERR', event=earlier)).encode() + b'\rprogress\r'

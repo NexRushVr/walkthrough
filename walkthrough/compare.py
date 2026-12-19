@@ -291,7 +291,7 @@ def write(data, out, *, hold=nullcontext):
                 handle.write(text)
 
 
-def load_session(source, linked, tool, stack, anonymous, no_cache):
+def load_session(source, linked, tool, stack, anonymous, no_cache, replay_priority='normal'):
     from . import cli
 
     source = replay.local_path(source)
@@ -305,11 +305,14 @@ def load_session(source, linked, tool, stack, anonymous, no_cache):
         # Made and held now, like the run's own work folders, so it cannot be swapped before the run fills it.
         folder = make_dir(Path(stack.enter_context(TemporaryFolder(prefix='walkthrough-compare-'))) / 'report')
         # Pair on private data in temporary storage. Never join generated aliases.
+        fresh = anonymous or no_cache
+        action = 'Replaying recording' if fresh else 'Preparing recording'
+        print(f'{action} ({replay_priority} speed)', file=sys.stderr, flush=True)
         with ExitStack() as output:
             if anonymous:
                 output.enter_context(redirect_stdout(None))
                 output.enter_context(redirect_stderr(None))
-            cli.run_all(source, folder, lhtool=tool, no_cache=anonymous or no_cache)
+            cli.run_all(source, folder, lhtool=tool, no_cache=fresh, replay_priority=replay_priority)
     data = inventory.report_set(folder)
     if linked:
         # The linked report supplies the solved map and measured channels. Only
@@ -326,7 +329,7 @@ def load_session(source, linked, tool, stack, anonymous, no_cache):
 def run(args):
     saved.check_output(catalog.physical_path(args.out))
     with ExitStack() as stack:
-        a, b = [load_session(path, linked, args.lhtool, stack, args.anonymize, args.no_cache)
+        a, b = [load_session(path, linked, args.lhtool, stack, args.anonymize, args.no_cache, args.replay_priority)
                 for path, linked in ((args.a, args.report_a), (args.b, args.report_b))]
         data = analyze(a, b, args.map, args.confirm_role)
         for note in data['room_notes']:
@@ -347,6 +350,7 @@ def add_command(commands):
     for side in ('a', 'b'):
         parser.add_argument('--report-' + side, type=Path, help='reuse a matching private report for this zip')
     parser.add_argument('--lhtool', type=Path)
+    replay.add_priority_argument(parser)
     parser.add_argument('--out', type=Path, default=Path('comparison'), help='new folder (default: comparison)')
     parser.add_argument('--no-cache', action='store_true', help='skip saved analyses for temporary reports')
     parser.add_argument('--anonymize', action='store_true',

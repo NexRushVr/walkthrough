@@ -153,7 +153,7 @@ def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, stdo
 def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
             lhtool=None, keep_scratch=False, reflections=None, scratch_dir=None, room=None,
             pre_roll=timeline.PRE, post_roll=timeline.POST, remembered_lhtool=False,
-            no_cache=False, cache_root=None) -> RunResult:
+            no_cache=False, cache_root=None, replay_priority='normal') -> RunResult:
     """Build reports offline. Call on_progress(stage, fraction) from the caller's thread.
 
     A true result from cancel() stops replay or prevents publication at the next stage.
@@ -182,7 +182,7 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
         inventory.start_scratch(scratch)
         run = analysis.analyze(inputs, scratch, lhtool, stage, cancel, room, anonymize=anonymize,
                                remembered=remembered_lhtool, keep_scratch=keep_scratch,
-                               no_cache=no_cache, cache_root=cache_root)
+                               no_cache=no_cache, cache_root=cache_root, replay_priority=replay_priority)
         inputs, result, cache = run.inputs, run.result, run.cache
         if not anonymize:
             print(f'Wrote {cache}', flush=True)
@@ -239,6 +239,7 @@ def main(argv=None):
     run.add_argument('source', type=Path, metavar='recording|bug-report.zip')
     run.add_argument('--out', type=Path, metavar='DIR', help='report directory (default: SOURCE-walkthrough)')
     run.add_argument('--lhtool', type=Path, metavar='PATH', help='path to lhtool.exe from an openhouse release')
+    replay.add_priority_argument(run)
     run.add_argument('--room', type=Path, help='matching roommap.json for a loose recording')
     run.add_argument('--scratch-dir', type=Path, help='local folder for temporary replay files')
     for command in (demo, run):
@@ -288,7 +289,8 @@ def main(argv=None):
             out = args.out or Path(f'{source_name}-walkthrough')
             result = run_all(args.source, out, args.anonymize, progress, lhtool=args.lhtool, room=args.room,
                              keep_scratch=args.keep_scratch, reflections=args.reflections, scratch_dir=args.scratch_dir,
-                             pre_roll=args.pre_roll, post_roll=args.post_roll, no_cache=args.no_cache)
+                             pre_roll=args.pre_roll, post_roll=args.post_roll, no_cache=args.no_cache,
+                             replay_priority=args.replay_priority)
     except KeyboardInterrupt:
         print('walkthrough: Cancelled.', file=sys.stderr)
         return 130
