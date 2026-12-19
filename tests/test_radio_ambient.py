@@ -201,6 +201,25 @@ def test_full_driver_id_matches_scan_without_guessing_a_suffix(tmp_path):
             assert summary['scans'] == summary['sync_windows'] == 1
 
 
+@pytest.mark.parametrize('minutes', [1, 5])
+def test_scan_map_yields_without_changing_chart_bytes(minutes):
+    from walkthrough import radio_ambient, replay
+
+    rows = history.canonical_events([scan(i * 2, lift=i % 3) for i in range(3073)])
+
+    def chart():
+        return json.dumps(radio_ambient.maps(rows, {A: 'Receiver A'}, minutes=minutes)).encode()
+
+    expected = chart()
+    checks = []
+    token = replay.worker_cancel.set(lambda: checks.append(True))
+    try:
+        assert chart() == expected
+        assert len(checks) >= 4 + len(history.FREQUENCIES)
+    finally:
+        replay.worker_cancel.reset(token)
+
+
 def test_sparse_and_missed_bins_do_not_extend_the_summary():
     from walkthrough import radio_ambient as ambient
     events = experiment() + [scan(-120, lift=20), scan(-60, lift=20)]

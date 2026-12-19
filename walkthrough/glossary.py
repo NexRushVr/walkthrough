@@ -34,7 +34,7 @@ GROUPS = {
         'Report ZIP': "A package that can contain the recording, its room map and diagnostic logs.",
     },
     'Base stations, light and reflections': {
-        'Optical coverage': "How consistently a tracker detected usable light from the base stations.",
+        'Optical coverage': "How well your trackers could see the base stations around the room.",
         'Line of sight': "A clear path between a base station and a tracker sensor.",
         'Occlusion': "Something blocking the light between a base station and a tracker.",
         'Sweep': "One half-turn of a base station's rotating laser system.",
@@ -73,7 +73,8 @@ GROUPS = {
         'Receiver slot': "A numbered connection on a receiver used to distinguish its connected trackers.",
         'Doorman': "A supported receiver system that can provide additional wireless diagnostics.",
         'Motion sample': "One recorded measurement of a device's movement.",
-        'Missing sample': "An expected movement measurement that appears to be absent from the recording.",
+        'Missing sample': "A movement measurement was missing. Your tracker may still have kept its position.",
+        'JSONL': "A log file with one reading per line. Import the file as it was saved.",
         'Motion loss': "The percentage of expected movement samples that appear to be missing.",
         'Radio exchange': "One communication attempt between a tracker and its receiver.",
         'Failed radio exchange': "A communication attempt that did not succeed. A later attempt may still deliver the movement data.",
@@ -195,6 +196,16 @@ for key, value in list(_LOOKUP.items()):
     if not key.endswith('s') and len(key) > 1:
         _LOOKUP.setdefault(key + 's', value)
 _PATTERN = re.compile(r'(?<!\w)(?:' + '|'.join(map(re.escape, sorted(_LOOKUP, key=len, reverse=True))) + r')(?!\w)')
+
+
+def search(query):
+    """Include the same aliases and plural labels used by hover help."""
+    query = query.strip().casefold()
+    if not query:
+        return DEFINITIONS.keys()
+    matches = {term for spelling, term in _LOOKUP.items() if query in spelling}
+    matches.update(term for term, copy in DEFINITIONS.items() if query in (term + ' ' + copy).casefold())
+    return matches
 
 
 def terms(text):

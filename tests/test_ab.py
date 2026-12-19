@@ -161,7 +161,7 @@ def test_record_background_with_fake_clock(tmp_path, monkeypatch, capsys):
     args = ['ab', 'record', '--label', 'test', '--dir', str(tmp_path), '--anonymize', '--hz', '100', '--seconds', '.2']
     assert cli.main(args) == 0
     text = capsys.readouterr().out
-    assert 'polls' in text and 'below 200 Hz' in text and SERIAL not in text
+    assert 'polls' in text and 'below 200 Hz' in text and SERIAL not in text and 'test.csv' not in text
     assert calls[0] == 'background' and calls[-1] == 'shutdown'
     if ab.os.name == 'nt':
         assert calls[1:3] == [('begin', 1), ('end', 1)]

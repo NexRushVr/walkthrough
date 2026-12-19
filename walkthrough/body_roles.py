@@ -358,14 +358,14 @@ def render(data):
     return ('<section><h2>Check tracker placement</h2>' + warnings + note
             + '<p>Guesses come from movement. Placement confidence is a matching score, '
             'not the chance that a guess is correct.</p>'
-            + table(['Device', 'Body placement'], labels.items())
+            + table(['Device', 'Body placement'], labels.items(), 'role')
             + '</section><details><summary>Details · Role guesses and motion evidence</summary>'
             + f'<p>Inferred floor at room y = {fmt(f["y_m"])} m. '
             f'{escape(f["evidence"])} {escape(data["head_reason"])} '
             f'{escape(data["head_yaw"].get("method", ""))}</p>'
             + table(['Device', 'Hardware', 'Guess', 'Placement confidence', 'Time with a known position (s)', 'Height m', 'Below head m',
                      'Forward m', 'Right m', 'Swing m', 'Typical rotation speed (°/s)', 'Accel g', 'Step Hz', 'First / middle / last'],
-                           rows, 'role')
+                           rows)
             + ''.join(interpretations)
             + '</details><section><h2>What the numbers mean</h2><p>The recording supplies IMU motion and hardware '
             'identity. Openhouse supplies the pose estimates; the table uses medians of fresh pose bins. Negative right '

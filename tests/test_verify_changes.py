@@ -105,6 +105,14 @@ def test_early_disconnect_and_shorter_exposure(seconds, disconnect):
     assert_withheld(result)
 
 
+def test_devices_may_start_disconnected():
+    a, b = routine('one', 3), routine('two', 2)
+    plain = compare_feet(a, b)['summary']
+    for side in (a, b):
+        side[4]['replay']['timeline'].insert(0, dict(device=DEVICES[0], t=0, kind='disconnected'))
+    assert compare_feet(a, b)['summary'] == plain and plain['checks']
+
+
 def test_equal_length_repeats_compare_rates_only():
     a, b = routine('one', 12), routine('two', 11)
     for side, tracked in ((a, 110), (b, 100)):
@@ -141,6 +149,49 @@ def test_partial_station_identity_blocks_verdict(replace):
     assert ('IDs' in result['room']['differences']) == replace
     if not replace:
         assert [row['side'] for row in result['pairs'][0]['bases']].count('both') == 2
+    assert_withheld(result)
+
+
+@pytest.mark.parametrize('evidence', ['event', 'channel', 'rooms'])
+def test_replay_station_evidence(run_cli, tmp_path, evidence):
+    from walkthrough import video_tracking
+
+    run, source, _ = run_cli
+    tool = source.with_name('fake_lhtool.py')
+    extra = 'LHB-1A2B3C4D'
+    if evidence == 'rooms':
+        path = source.with_name('roommap.json')
+        model = json.loads(path.read_bytes())
+        newer = dict(deepcopy(model['rooms'][0]), id=2, updated=2)
+        newer['bases'][0]['pose']['position'][0] = 2
+        model['rooms'].append(newer)
+        path.write_text(json.dumps(model))
+    else:
+        row = (dict(t=110, serial=DEVICES[0], event=f'REACQUIRED base {extra}')
+               if evidence == 'event' else dict(base=extra, channel=2))
+        with tool.open('a') as f:
+            f.write(f'print(json.dumps({row!r}))\n')
+    out = tmp_path / 'report'
+    assert run(out) == 0
+    actual = inventory.report_set(out)
+    a, b = routine('one', 3), routine('two', 1)
+    b[0]['inputs'] = actual[0]['inputs']
+    b[2].update(actual[2])
+    b[4].update(actual[4])
+    a[2]['bases'][STATION]['base_xyz_m'] = b[2]['bases'][STATION]['base_xyz_m']
+    if evidence == 'rooms':
+        stations, _ = video_tracking.stations(model, [json.dumps(dict(base=STATION, channel=1)).encode()])
+        assert stations[0]['position'] == b[2]['bases'][STATION]['base_xyz_m']
+        # Room maps keep older layouts. The same ones in both recordings are no reason to withhold a verdict.
+        a[0]['inputs'] = deepcopy(b[0]['inputs'])
+        assert a[0]['inputs']['room']['ambiguous']
+        assert compare_feet(a, b)['room']['status'] == 'same'
+        a[0]['inputs']['room']['ambiguous'] = None
+    result = compare_feet(a, b)
+    assert result['room']['status'] == 'unknown'
+    if evidence != 'rooms':
+        assert 'extra base station' in ' '.join(result['room']['unknown'])
+    assert extra not in json.dumps(result)
     assert_withheld(result)
 
 
@@ -224,7 +275,7 @@ def test_pending_placement_blocks_share_until_rebuilt(run_cli, tmp_path, monkeyp
     assert not exported and app.result is old and 'placement' in app.status.lower()
     app.navigate('Export/Share')
     with frames(app) as render:
-        press(render, 'Build report with saved placements')
+        press(render, 'Save and rebuild report')
         wait(app)
     assert app.result is not old and not app.draw_failures
     assert app.data.body['devices'][DEVICES[0]]['confirmed_role'] == 'right foot'
@@ -391,7 +442,7 @@ def test_home_library_and_placement_editor(run_cli, tmp_path, monkeypatch):
         wait(app)
         panel = app.sessions
         assert panel._devices(panel.links[0])[DEVICES[0]] == 'right foot'
-        press(render, 'Build report with saved placements')
+        press(render, 'Save and rebuild report')
         wait(app)
         assert app.data.body['devices'][DEVICES[0]]['confirmed_role'] == 'right foot'
         assert not app.error and not app.draw_failures

@@ -97,7 +97,14 @@ def log_rows(path, previous):
             yield (stamp - start).total_seconds() if stamp else None, None, line
 
 
-def replay_rows(path, origin):
+def _relative(t, origin, span):
+    # A timestamp on a different clock cannot be placed in this recording.
+    if t is None or origin is None or abs(t - origin) > span:
+        return None
+    return round(t - origin, 6)
+
+
+def replay_rows(path, origin, span=math.inf):
     with open_text(path) as stream:
         for line in stream:
             if not line.lstrip().startswith('{'):
@@ -105,10 +112,12 @@ def replay_rows(path, origin):
             row = json.loads(line)
             if isinstance(row.get('event'), str):
                 t = row.get('t')
-                yield round(t - origin, 6) if t is not None else None, row.get('serial'), row['event']
+                if t is not None and (type(t) not in (int, float) or not math.isfinite(t)):
+                    raise ValueError('Cannot read a replay event time. Check the recording and replay tool.')
+                yield _relative(t, origin or None, span), row.get('serial'), row['event']
 
 
-def breakdown(rows, changes=None):
+def breakdown(rows, changes=None, *, span=math.inf):
     """Group each stream independently. Trace states take precedence over replay log transitions."""
     replay = changes is not None
     raw = 0
@@ -157,7 +166,7 @@ def breakdown(rows, changes=None):
 
     if changes:
         origin = changes[0][0]
-        timeline.extend(dict(t=round(t - origin, 6), device=d, kind=state) for t, d, state in changes
+        timeline.extend(dict(t=_relative(t, origin, span), device=d, kind=state) for t, d, state in changes
                         if state in ('tracking', 'coasting', 'lost', 'disconnected', 'acquiring'))
     timeline.sort(key=lambda event: event['t'] if event['t'] is not None else float('inf'))
     for event in timeline:
@@ -271,10 +280,17 @@ def run(cache, out, recording, *, inputs=None, stdout=None, current_log=None):
     if stdout:
         with np.load(cache, allow_pickle=False) as f:
             changes = json.loads(str(f['states']))
-            origin = changes[0][0] if changes else 0
-            data['replay'] = breakdown(replay_rows(stdout, origin), changes)
+            # Allow samples just outside the capture. Older caches may lack a duration.
+            span = float(f['elapsed']) + 1 if 'elapsed' in f else math.inf
+            origin = changes[0][0] if changes else None
             if changes:
-                data['replay']['recording_offset_s'] = round(origin - json.loads(str(f['info']))['capture_start'], 6)
+                start = json.loads(str(f['info'])).get('capture_start')
+                if (not all(type(t) in (int, float) and math.isfinite(t) and t > 0 for t in (start, origin))
+                        or abs(origin - start) > span):
+                    changes[0][0] = origin = None
+            data['replay'] = breakdown(replay_rows(stdout, origin, span), changes, span=span)
+            if origin is not None:
+                data['replay']['recording_offset_s'] = round(origin - start, 6)
             if data['replay']['losses']:
                 recorded_light(f, origin, data['replay']['losses'])
     return write_report(out, 'driver_log', TITLE, data, render(data))

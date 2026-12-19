@@ -1,7 +1,7 @@
 """Private, non-destructive recording cuts and independent replay checks."""
 
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import gzip
 from itertools import groupby, zip_longest
 import json
@@ -164,8 +164,16 @@ def package(inputs, path, start, end, digest, cancel=None, *, unvalidated=False)
                 + 'Wall-clock logs and unaligned rows omitted.\n')
         if unvalidated:
             note += 'Replay parity unvalidated.\n'
-        if inputs.room_note:
-            note += 'Current saved room used. Check it matches this recording.\n'
+        if inputs.clip and inputs.clip.get('sha256'):
+            offset = inputs.clip['start_s']
+            note += (f"original recording {inputs.clip['sha256']} at "
+                     f"{offset + start:.6f} to {offset + end:.6f} s.\n")
+            if inputs.clip.get('archive_sha256'):
+                note += f"original archive {inputs.clip['archive_sha256']}\n"
+            if inputs.clip.get('content_sha256'):
+                note += f"recording content {inputs.clip['content_sha256']}\n"
+        if inputs.room_note or replay.is_saved_room(inputs.room):
+            note += replay.CLIP_ROOM_MARKER + '\n'
         archive.writestr(_member('info.txt'), note)
     return origin
 
@@ -275,7 +283,8 @@ def _publish(outputs, cancel, cleanup):
 
 def trim(source, out, *, start=None, end=None, clip=None, active_only=False, pre_roll=None,
          post_roll=None, no_validate=False, room=None, lhtool=None, scratch_dir=None,
-         progress=lambda *_: None, cancel=None, expected_recording=None, clip_number=None, announce=print,
+         progress=lambda *_: None, cancel=None, expected_recording=None, expected_room=None,
+         clip_number=None, announce=print,
          no_cache=False, cache_root=None, anonymize=False, replay_priority='normal'):
     """Stage every output privately and publish only after all checks succeed."""
     pre = (timeline.PRE if clip is not None else 0.) if pre_roll is None else pre_roll
@@ -306,11 +315,18 @@ def trim(source, out, *, start=None, end=None, clip=None, active_only=False, pre
         if not no_validate or clip is not None or active_only:
             run = analysis.analyze(source, scratch, lhtool, progress, cancel, room, anonymize=anonymize,
                                    no_cache=no_cache, cache_root=cache_root, need_arrays=clip is not None or active_only,
-                                   expected_recording=expected_recording, replay_priority=replay_priority)
+                                   expected_recording=expected_recording, expected_room=expected_room,
+                                   replay_priority=replay_priority)
             inputs, lhtool, full, cache = run.inputs, run.tool, run.result, run.cache
         else:
             inputs = source if isinstance(source, replay.Inputs) else replay.intake(
                 source, scratch=scratch, cancel=cancel, room_override=room)
+        if not inputs.clip and inputs.recording.name.lower() not in replay.CLIP_NAMES:
+            # Keep the original ZIP, member and uncompressed identities through subsequent cuts.
+            member = extract.sha256(inputs.recording, cancel) if inputs.archive else digest
+            content = extract.recording_content(inputs.recording, member, cancel)
+            inputs = replace(inputs, clip=dict(sha256=member, start_s=0., content_sha256=content,
+                                               archive_sha256=digest if inputs.archive else None))
         ranges = _ranges(cache, full, scratch, start, end, clip, active_only, pre, post, announce)
         if full:
             run.save(cancel)

@@ -1,12 +1,15 @@
 # Timeline and trim
 
-Run `walkthrough run report.zip --out review` and open **Timeline** from the index.
+In the folder with `pyproject.toml`, run `python -m walkthrough run report.zip --out review`.
+Open `review\index.html` and choose **Timeline**.
 Time starts with the first captured report. Hover over a band for its measurements.
-Select a purple marker to jump to the associated problem clip. The longest quiet
+Select an orange marker to jump to its problem clip. The longest quiet
 stretches appear at the bottom. Fast highlights have their own ranking after the
 problem list. The index count and total cover problem clips alone.
 
-In the desktop app, adjust **Pre-roll** and **Post-roll** on the Timeline tab.
+In the desktop app, open **Timeline** and expand **Details / Clip length and replay checks**
+(**Details / Clips** in a narrow window). Adjust **Seconds to include before**
+and **Seconds to include after**.
 The list updates as overlapping windows join or separate. Choose **Trim this clip**
 and a folder for the private zip. Trimming needs the original recording, so this
 button is available only for a local recording opened in private mode. The demo
@@ -15,11 +18,11 @@ has synthetic measurements and no underlying recording to cut.
 ## Cut a recording
 
 ```text
-walkthrough trim report.zip --clip 1 --out problem.zip
-walkthrough run report.zip --pre-roll 30 --post-roll 8 --out longer-review
-walkthrough trim report.zip --clip 1 --pre-roll 30 --post-roll 8 --out longer.zip
-walkthrough trim capture.lhraw --room roommap.json --from 45.5 --to 75 --pre-roll 15 --out movement.zip
-walkthrough trim report.zip --active-only --out active-clips
+python -m walkthrough trim report.zip --clip 1 --out problem.zip
+python -m walkthrough run report.zip --pre-roll 30 --post-roll 8 --out longer-review
+python -m walkthrough trim report.zip --clip 1 --pre-roll 30 --post-roll 8 --out longer.zip
+python -m walkthrough trim capture.lhraw --room roommap.json --from 45.5 --to 75 --pre-roll 15 --out movement.zip
+python -m walkthrough trim report.zip --active-only --out active-clips
 ```
 
 - Replace `report.zip` with your original report zip or loose `.lhraw` or `.lhraw.gz`.
@@ -87,7 +90,7 @@ The new `info.txt` records the source hash, offsets and log handling.
 `validation.txt` records the visible range, warm-up and replay result. Keep all of these local.
 
 To share findings, create a separate report with
-`walkthrough run problem.zip --anonymize --out share-review`. This replaces
+`python -m walkthrough run problem.zip --anonymize --out share-review`. This replaces
 identifiers in the report data and rebuilds the pages. The recording zip remains
 private. Review the report before sharing because room shape, paths and movement
 can still be recognizable.
@@ -128,7 +131,7 @@ Problem clips are sorted by their strongest evidence in this order.
 2. Replay jumps over 0.8 m between adjacent direct poses, largest first.
 3. Parsed bursts of rejected frames on the replay clock, ranked by frame count.
 4. Consecutive seconds with at least five missing samples and at least 5% missing,
-   ranked by missing share. These use the same device-clock gaps as Wireless loss.
+   ranked by missing share. These use the same device-clock gaps as **Wireless details**.
 5. On a device and channel with a session-wide plane split, minutes with at least
    500 sweeps and at least 10% doubled sweeps. A marker locates the second with
    the most doubled sweeps in that minute. The minute share sets the rank.

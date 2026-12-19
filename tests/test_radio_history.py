@@ -25,6 +25,25 @@ def isolated_appdata(tmp_path, monkeypatch):
     monkeypatch.setenv('APPDATA', str(tmp_path / 'roaming'))
 
 
+def test_conflicting_sync_windows(tmp_path):
+    first = radio_history.parse_line(LINES[3])
+    conflict = dict(first, losses=50, restarts=3)
+    later = dict(first, time=first['time'] + timedelta(seconds=30))
+    for i, pair in enumerate(([first, conflict], [conflict, first])):
+        path = tmp_path / f'history-{i}.jsonl'
+        for reading in pair:
+            radio_history.merge_history([reading], history=path)
+        loaded = radio_history.load_history(path)
+        assert len(loaded) == 2
+        disputed, = radio_history.summary(loaded)['receivers'].values()
+        assert disputed['sync_windows'] == 0 and disputed['sync_losses_per_hour'] is None
+        radio_history.merge_history([later, later], history=path)
+        events, _ = radio_history.view_events(path)
+        summary, = radio_history.summary(events)['receivers'].values()
+        assert summary['sync_windows'] == 1
+        assert summary['sync_losses'] == later['losses'] and summary['cycle_restarts'] == 0
+
+
 def test_actual_channel_rows_preserve_zero_off_and_end_mask():
     event = radio_history.parse_line(LINES[4])
     assert event['time'] == datetime(2026, 1, 5, 20, 0, 5, 400000)
@@ -72,6 +91,10 @@ def test_full_receiver_spellings_share_chart_summary_and_split(tmp_path):
     expected = [duplicate, dict(second, dongle=serial)]
     assert radio_history.read_sources([path]) == radio_history.load_history(path) == expected
     assert radio_history.merge_history([dict(second, dongle=driver)], history=path).added == 0
+    with path.open('a') as output:
+        radio_history.write_row(output, dict(second, dongle=driver, mask=0))
+    with pytest.raises(radio_history.NoSplit, match='disagree'):
+        radio_history.suggest_split(radio_history.load_history(path), {})
 
 
 def test_split_matches_full_receiver_setting_without_adding_an_alias():
@@ -238,15 +261,17 @@ def test_explicit_missing_log_raises(tmp_path, mixed):
     assert not history.exists()
 
 
-def test_rows_in_previous_and_current_log_are_counted_once(tmp_path):
+def test_only_identical_rows_in_previous_and_current_log_are_counted_once(tmp_path):
     prev = tmp_path / 'openhouse.previous.txt'
     cur = tmp_path / 'openhouse.txt'
     prev.write_bytes(TELEMETRY.encode())
     cur.write_bytes(TELEMETRY.replace('2404=7', '2404=9').encode())
     events = radio_history.read_sources([prev, cur])
     channels = [e for e in events if e['type'] == 'channels']
-    assert len(channels) == CHANNEL_ROWS_IN_FIXTURE
-    assert channels[0]['loss']['2404'] == 7
+    assert len(channels) == CHANNEL_ROWS_IN_FIXTURE + 1
+    assert {row['loss']['2404'] for row in channels[:2]} == {7, 9}
+    with pytest.raises(radio_history.NoSplit, match='disagree'):
+        radio_history.suggest_split(events, {})
 
 
 def test_repeater_changes_at_same_time_survive_dedupe(tmp_path):
@@ -546,7 +571,9 @@ def test_cancel_during_replace_finishes_batch(tmp_path, monkeypatch):
 
     def interrupt(row):
         nonlocal cancelled
-        cancelled = True
+        # The replacement file is open when its header is encoded. Readings are encoded before that.
+        if row['type'] == 'session':
+            cancelled = True
         return encode(row)
 
     monkeypatch.setattr(radio_history, 'encode_row', interrupt)
@@ -964,11 +991,11 @@ def test_anonymous_report_has_aliases_and_numbered_days_only(tmp_path, watched):
     assert (html.index('Day and evening') < html.index('Timeline') < html.index('Receiver history and timing problems')
             < html.index('Tracker links') < html.index('Sync and repeaters'))
     assert '1 day with readings' not in html and '2 days with readings' in html
-    assert 'Day 1 evening' in html and 'Day (06:00-20:00)' in html and '8.90%' in html and '0x3' in html
+    assert 'Day 1 evening' in html and '8.90%' in html and '0x3' in html
     for output in (html, path.with_suffix('.json').read_text(encoding='utf-8')):
         assert 'Receiver A' in output and 'Receiver C' in output
         assert not any(token in output for token in ('OHDG-', 'DEADBEEF', 'sample', tmp_path.name, '2026',
-                                                     '19:59', '20:00:', '05:59'))
+                                                     '19:59', '20:00', '06:00', '05:59'))
     private = radio_page.write(events, tmp_path / 'private').read_text(encoding='utf-8')
     assert A in private and '2026-01-05' in private and 'Hour of day' in private
 

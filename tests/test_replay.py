@@ -59,6 +59,53 @@ def test_pair_dropped_single_path_passthrough(replay):
     assert replay.pair_dropped([zip_path]) == zip_path
 
 
+@pytest.mark.parametrize('modern', [False, True])
+def test_reserved_windows_names(replay, tmp_path, monkeypatch, modern):
+    from pathlib import PurePath
+    from walkthrough import catalog
+
+    if modern:
+        monkeypatch.delattr(PurePath, 'is_reserved', raising=False)
+        monkeypatch.setattr(os.path, 'isreserved', lambda name: name == 'future.lhraw', raising=False)
+        blocked = 'future.lhraw'
+    else:
+        monkeypatch.delattr(os.path, 'isreserved', raising=False)
+        for name in ('aux', 'CON .txt', 'prn.gz', 'NUL', 'CONIN$', 'CONOUT$', 'COM1', 'lpt9', 'COM\xb2.txt'):
+            assert replay.reserved_name(name)
+        blocked = 'Nul.lhraw'
+
+    def report(name, filename):
+        path = tmp_path / name
+        with zipfile.ZipFile(path, 'w') as archive:
+            archive.writestr('recording/' + filename, capture())
+            archive.writestr('config/roommap.json', '{}')
+        return replay.intake(path, scratch=tmp_path)
+
+    with pytest.raises(ValueError, match='recording name'):
+        report('blocked.zip', blocked)
+    allowed = 'COM10.test-1.lhraw.gz'
+    assert report('allowed.zip', allowed).recording.name == allowed
+    if os.name == 'nt':
+        with pytest.raises(ValueError, match='ambiguous Windows path'):
+            catalog.physical_path(tmp_path / blocked)
+        assert catalog.physical_path(tmp_path) == tmp_path
+
+
+@pytest.mark.parametrize('filename', ['two words.lhraw', '\xe9t\xe9.lhraw', '.hidden.lhraw', 'con.lhraw.gz'])
+def test_zip_recording_name_guidance(replay, tmp_path, filename):
+    from walkthrough.app import safety
+
+    path = tmp_path / 'report with spaces.zip'
+    with zipfile.ZipFile(path, 'w') as archive:
+        archive.writestr('recording/' + filename, capture())
+        archive.writestr('config/roommap.json', '{}')
+    with pytest.raises(ValueError) as error:
+        replay.intake(path, scratch=tmp_path)
+    hint = safety.failure('replay', error.value)
+    assert 'recording name' in hint and 'zip' in hint and 'spaces' in hint
+    assert filename not in hint and str(tmp_path) not in hint
+
+
 def test_intake_zip_missing_recording(replay, tmp_path):
     bug_report = tmp_path / 'report.zip'
     with zipfile.ZipFile(bug_report, 'w') as archive:
@@ -182,7 +229,8 @@ def test_intake_zip_distinguishes_scratch_errors(replay, tmp_path, monkeypatch, 
 
 MISSING_LHTOOL = ('lhtool.exe was not found. The openhouse installer may not include it. '
                   r'Extract a matching or newer Windows release ZIP and select apps\lhtool.exe '
-                  'with --lhtool or Browse. https://github.com/YusufOzmen01/openhouse/releases')
+                  'with --lhtool or use Advanced > Replay settings > Choose replay tool... '
+                  'https://github.com/YusufOzmen01/openhouse/releases')
 
 
 def test_find_lhtool_hides_searched_paths(replay, tmp_path, monkeypatch, capsys):

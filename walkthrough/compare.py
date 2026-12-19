@@ -18,6 +18,8 @@ from .safe_tree import TemporaryFolder, make_dir
 
 MIN_POSE_S = 60
 MAX_LENGTH_RATIO = 1.1
+# Above the drift from refitting one map, below the smallest change seen between two maps.
+SAME_POSITION_M, SAME_ROTATION = .002, .0005
 
 
 def role(row):
@@ -62,8 +64,16 @@ def mapped_bases(data):
 
 def stations(data):
     names = set(mapped_bases(data))
+    events = (data[0].get('inputs') or {}).get('replay_events') or {}
+    names.update(events.get('stations', []))
     section = data[4].get('replay') or {}
-    names.update(section.get('rejections', {}).get('bases', {}))
+    for event in section.get('timeline') or []:
+        names.update(event[k] for k in ('base', 'primary', 'contradicting') if event.get(k))
+    rejections = section.get('rejections', {})
+    names.update(rejections.get('bases', {}))
+    names.update(group['base'] for group in rejections.get('groups', []) if group.get('base'))
+    names.update(run['correction_base'] for group in rejections.get('groups', [])
+                 for run in group.get('runs', []) if run.get('correction_base'))
     names.update(p['base'] for p in data[3]['pairs'] if p.get('base'))
     return names
 
@@ -84,8 +94,8 @@ def base_pairs(a, b):
             + [(None, s) for s in sorted(right - common)])
 
 
-def rounded_pose(row):
-    """Map-frame position to 1 mm and rotation matrix elements to 0.0001."""
+def station_pose(row):
+    """Map-frame position and rotation matrix elements, or None when they cannot be a real pose."""
     xyz, rotation = row.get('base_xyz_m'), row.get('rotation')
     if not isinstance(rotation, list) or len(rotation) != 3:
         return None
@@ -99,7 +109,18 @@ def rounded_pose(row):
             return None
     except OverflowError:
         return None
-    return (tuple(round(x, 3) for x in xyz), tuple(round(x, 4) for v in rotation for x in v))
+    return tuple(xyz), tuple(x for v in rotation for x in v)
+
+
+def same_pose(a, b):
+    """Each replay fits the stations again, so one map gives slightly different poses every time."""
+    return all(abs(x - y) <= limit for limit, v, w in zip((SAME_POSITION_M, SAME_ROTATION), a, b)
+               for x, y in zip(v, w))
+
+
+def unused(row):
+    channel, active = row.get('channel'), row.get('active_s')
+    return type(channel) is int and channel == 0 and catalog.number(active) and active == 0
 
 
 def room_signature(a, b):
@@ -109,6 +130,11 @@ def room_signature(a, b):
     identified = private and all(bases and all(map(physical_id, bases)) for bases in (first, second))
     unknown = []
     differences = []
+    if private:
+        # Maps keep retired stations. One that neither recording saw cannot change the result.
+        idle = {k for k in filter(physical_id, first.keys() & second.keys()) if unused(first[k]) and unused(second[k])}
+        if first.keys() - idle and second.keys() - idle:
+            first, second = ({k: row for k, row in bases.items() if k not in idle} for bases in (first, second))
 
     def signature(label, bases):
         if not bases:
@@ -123,7 +149,7 @@ def room_signature(a, b):
             channel = row.get('channel')
             if type(channel) is not int or counts[channel] != 1:
                 channel = None
-            rows[key] = channel, rounded_pose(row)
+            rows[key] = channel, station_pose(row)
         if any(c is None for c, _ in rows.values()):
             unknown.append(f'{label} has missing, invalid or duplicate measured channels.')
         if any(p is None for _, p in rows.values()):
@@ -131,6 +157,16 @@ def room_signature(a, b):
         return rows
 
     left, right = signature('A', first), signature('B', second)
+    known = [p for _, p in left.values() if p]
+    right = {k: (c, p and next((q for q in known if same_pose(p, q)), p)) for k, (c, p) in right.items()}
+    maps = [(side[0].get('inputs') or {}).get('room') or {} for side in (a, b)]
+    # Both recordings choose the same way between the same saved layouts. Older reports do not name them.
+    if all('ambiguous' in room for room in maps) and maps[0]['ambiguous'] != maps[1]['ambiguous']:
+        unknown.append('The two room maps hold different saved layouts for the same stations.')
+    if private:
+        extra = (stations(a) ^ stations(b)) - first.keys() - second.keys()
+        if any(map(physical_id, extra)):
+            unknown.append('Only one recording saw an extra base station. Its position is missing from the room map.')
     if left and right:
         if len(left) != len(right):
             differences.append('base count')
@@ -297,8 +333,13 @@ def analyze(a, b, mappings=(), roles=()):
     room_notes = [f"Room: {room['status']}.", *room['unknown']]
     if not room['uses_ids']:
         room_notes.append('Physical base identity is unknown for one or more stations. Unidentified stations stay separate.')
-    if any((side[0].get('inputs') or {}).get('current_room') for side in (a, b)):
-        room_notes.append('Current saved room used. Verify the capture pairing.')
+    for side in (a, b):
+        inputs = side[0].get('inputs') or {}
+        if inputs.get('current_room'):
+            note = (replay.CLIP_ROOM_NOTE if inputs.get('clip') else
+                    'Current saved room used. Verify the capture pairing.')
+            if note not in room_notes:
+                room_notes.append(note)
     if room['status'] == 'differs':
         reasons.append('Room conditions differ.')
         warnings.append('Room change: ' + ', '.join(room['differences']) + '.')
@@ -344,6 +385,48 @@ def analyze(a, b, mappings=(), roles=()):
     return anonymize.apply(None, {}, data=result)
 
 
+def _overlap(a, b):
+    """None means a clip was identified but its origin cannot rule out shared footage."""
+    def digest(value):
+        return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value)
+
+    ranges, origins = [], []
+    has_clip = False
+    for body in (a, b):
+        meta = body.get('inputs') or {}
+        recording = verdicts._dict(meta.get('recording'))
+        own = recording.get('sha256'), recording.get('content_sha256'), catalog.input_hash(body, 'archive')
+        spans = {key: (0, math.inf) for key in own if digest(key)}
+        # Older reports retained only the fixed member name written by trim.
+        origin = recording
+        if 'clip' in meta or str(recording.get('file')).lower() in replay.CLIP_NAMES:
+            has_clip = True
+            origin = verdicts._dict(meta.get('clip'))
+            sources = [origin]
+            if 'parent' in origin:
+                sources.append(verdicts._dict(origin['parent']))
+            for source in sources:
+                start, end = source.get('start_s'), source.get('end_s')
+                if not (digest(source.get('sha256')) and verdicts._valid(start)
+                        and verdicts._valid(end) and start < end):
+                    return None
+                for key in ('sha256', 'archive_sha256', 'content_sha256'):
+                    if digest(source.get(key)):
+                        spans[source[key]] = start, end
+        ranges.append(spans)
+        origins.append(origin.get('content_sha256'))
+    if not has_clip:
+        return False
+    left, right = ranges
+    common = left.keys() & right.keys()
+    if common:
+        return any(left[k][0] < right[k][1] and right[k][0] < left[k][1] for k in common)
+    # Different archive or member hashes alone cannot distinguish a repacked copy.
+    if all(map(digest, origins)):
+        return False
+    return None
+
+
 def _caveats(a, b, matched, result, duplicate):
     """Use fixed copy and validated measurements only. Never pass through report headlines."""
     reasons = []
@@ -359,7 +442,12 @@ def _caveats(a, b, matched, result, duplicate):
         reasons.append('The room map changed. Use the same station setup and matching maps.')
     elif room['status'] == 'unknown' or not room['uses_ids'] or fallback:
         reasons.append('We cannot verify the room map. Use the original map from each recording.')
-    if duplicate:
+    overlap = _overlap(a[0], b[0])
+    if overlap:
+        reasons.append('These reports overlap. A clip repeats part of the same recording. Choose a separate repeat.')
+    elif overlap is None:
+        reasons.append('We cannot verify which recording this clip came from. Compare the original recordings.')
+    elif duplicate:
         reasons.append('These look like two copies of one recording. Choose a separate repeat.')
     if any(side[0].get('anonymized') for side in (a, b)):
         reasons.append('Anonymous labels cannot verify the same trackers. Compare the private originals.')
@@ -376,9 +464,7 @@ def _caveats(a, b, matched, result, duplicate):
                 or any(verdicts._valid(d) and t > round(d, 1) for t, d in zip(exposure, duration))):
             reasons.append('Tracking time differs too much or exceeds the recording. Repeat with steady tracking.')
             break
-    if any(event.get('kind') == 'disconnected' or event.get('disconnected_s') is not None
-           for side in (a, b) for field in ('timeline', 'losses')
-           for event in (side[4].get('replay') or {}).get(field) or []):
+    if any(verdicts.disconnects(side[4].get('replay')) for side in (a, b)):
         reasons.append('A device disconnected. Keep all trackers connected throughout both recordings.')
     if (any(row['metrics']['losses']['delta'] is None for row in result['pairs'])
             or any(verdicts.tracking(side[4].get('replay')).rating == verdicts.UNKNOWN for side in (a, b))):
@@ -513,15 +599,28 @@ def load_session(source, linked, tool, stack, anonymous, no_cache, replay_priori
         # the recording needs to be identified here, even for a repacked ZIP.
         with TemporaryFolder(prefix='walkthrough-compare-') as scratch:
             try:
-                recording = replay.intake(source, scratch=Path(scratch)).recording
+                inputs = replay.intake(source, scratch=Path(scratch))
             except replay.MissingRoom:
-                recording = source
-            catalog.check_recording(data[0], extract.sha256(recording))
+                inputs = None
+            recording = inputs.recording if inputs else source
+            digest = extract.sha256(recording)
+            catalog.check_recording(data[0], digest)
+            meta = data[0]['inputs']
+            if 'content_sha256' not in meta['recording']:
+                meta['recording']['content_sha256'] = extract.recording_content(recording, digest)
+            if inputs and inputs.archive:
+                meta['archive'] = {'sha256': extract.sha256(inputs.archive)}
+                if inputs.clip:
+                    meta['clip'] = inputs.clip
+                if inputs.room_note:
+                    meta['current_room'] = True
     return data
 
 
 def run(args):
-    saved.check_output(catalog.physical_path(args.out))
+    out = catalog.physical_path(args.out)
+    saved.check_output(out)
+    catalog.check_report_folder(out)
     with ExitStack() as stack:
         a, b = [load_session(path, linked, args.lhtool, stack, args.anonymize, args.no_cache, args.replay_priority)
                 for path, linked in ((args.a, args.report_a), (args.b, args.report_b))]

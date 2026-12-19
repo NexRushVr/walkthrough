@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 from statistics import fmean
 
-from . import anonymize, radio_ambient, radio_history, replay, saved
+from . import anonymize, catalog, radio_ambient, radio_history, replay, saved
 from .report import STYLE
 
 
@@ -32,8 +32,8 @@ LIMIT_NOTE = f'Showing the newest {radio_history.VIEW_DAYS} days.'
 NO_ROWS = 'No Doorman channel rows in these logs'
 NO_ROWS_HELP = ('Channel rows need Doorman receivers, an openhouse version that logs failed radio exchanges per channel, and trackers '
                 'that were switched on. Older and stock openhouse logs have none.')
-SETTINGS_UNREADABLE = "openhouse's channel settings could not be read, so there is no suggestion."
-DATE = re.compile(r'\b\d{4}-\d\d-\d\d\b|\b\d\d:\d\d:\d\d\b')
+SETTINGS_UNREADABLE = 'The openhouse channel settings could not be read, so there is no suggestion.'
+DATE = re.compile(r'\d{4}-\d\d-\d\d|\d\d:\d\d')
 
 
 def loss_hue(value):
@@ -45,8 +45,10 @@ def trim_note(start):
             'Earlier readings are still in the hour-of-day view.')
 
 
-def period_labels(morning, evening):
-    return f'Day ({morning:%H:%M}-{evening:%H:%M})', f'Evening ({evening:%H:%M}-{morning:%H:%M})'
+def period_labels(morning, evening, anonymous):
+    if anonymous:
+        return 'Day', 'Evening'
+    return f'Day ({morning:%H:%M}-{evening:%H:%M} local)', f'Evening ({evening:%H:%M}-{morning:%H:%M} local)'
 
 
 HEAT_STYLE = """
@@ -71,25 +73,28 @@ LEGEND = f"""<p class="legend"><span class="key low"></span> Green means 0% fail
 <span class="key off"></span> Stripes mean channel switched off. {{faint}}Hover for details.</p>"""
 
 
-def aliases(events) -> dict[str, str]:
-    """Receiver A, B, ... sorted by serial, as in the other anonymized pages."""
+def aliases(events, known=None) -> dict[str, str]:
+    """Keep existing labels and assign new ones in serial order, only returning receivers in this view."""
     ids = {e['dongle']: radio_history.receiver_key(e['dongle']) for e in events}
-    serials = sorted(set(ids.values()))
-    labels = {serial: f'Receiver {anonymize._letters(index)}' for index, serial in enumerate(serials, 1)}
+    known = known or {}
+    serials = set(ids.values())
+    labels = {serial: known[serial] for serial in sorted(serials) if serial in known}
+    for index, serial in enumerate(sorted(serials - known.keys()), len(known) + 1):
+        labels[serial] = f'Receiver {anonymize._letters(index)}'
     labels.update({key: labels[serial] for key, serial in ids.items() if key != serial})
     return labels
 
 
-def names_for(events, anonymous):
+def names_for(events, anonymous, known_aliases=None):
     if anonymous:
-        return aliases(events)
+        return aliases(events, known_aliases)
     return {serial: serial for serial in sorted({radio_history.receiver_key(e['dongle']) for e in events})}
 
 
 def _cells(rows, column_of, width):
     """Mean loss, numeric readings and off readings per channel and column."""
     totals, measured, off = defaultdict(float), defaultdict(int), defaultdict(int)
-    for event in rows:
+    for event in replay.interruptible(rows):
         index = column_of(event['time'])
         if index is None or not 0 <= index < width:
             continue
@@ -119,7 +124,7 @@ def clock_maps(events, names, *, anonymous=False, morning=clock_time(6), evening
     for serial, rows in sorted(radio_history._channel_groups(events).items()):
         if anonymous:
             days = len({radio_history.period_day(row['time'], morning) for row in rows})
-            maps.append(_map(names[serial], list(period_labels(morning, evening)), rows,
+            maps.append(_map(names[serial], ['Day', 'Evening'], rows,
                              lambda when: int(radio_history.in_evening(when, morning, evening)), days=days))
         else:
             days = len({row['time'].date() for row in rows})
@@ -198,7 +203,7 @@ def scan_guide(anonymous):
     steps = ''.join(f'<li>{escape(step)}</li>' for step in radio_ambient.GUIDE)
     command = ('' if anonymous else
                '<p>Or use the local command after importing the scan. Replace each field with your notes.</p>'
-               '<code>walkthrough radio check --dongle SERIAL --date YYYY-MM-DD '
+               '<code>python -m walkthrough radio check --dongle SERIAL --date YYYY-MM-DD '
                '--times START ON OFF ON OFF END --channels MHZ [MHZ ...]</code>'
                '<p>Use HH:MM:SS for each time. Generate the report again to see the saved result.</p>')
     return (f'<details><summary>{radio_ambient.CHECK_TITLE}</summary><ol>{steps}</ol>{command}</details>')
@@ -313,7 +318,7 @@ def interpretations(events, names, morning=clock_time(6), evening=clock_time(20)
     for serial, rows in radio_history._channel_groups(events).items():
         totals, counts, windows, dates = [0., 0.], [0, 0], [0, 0], [set(), set()]
         off = 0
-        for row in rows:
+        for row in replay.interruptible(rows):
             period = int(radio_history.in_evening(row['time'], morning, evening))
             windows[period] += 1
             dates[period].add(radio_history.period_day(row['time'], morning))
@@ -435,15 +440,15 @@ def split_details(split, names):
     return details
 
 
-def split_section(details, error, morning, evening):
+def split_section(details, error, morning, evening, *, anonymous=False):
     body = ['<section><h2>Suggested channels</h2>']
     if error:
         body.append(f'<p>{escape(error)}</p></section>')
         return ''.join(body)
     body.append(f"<p>{escape(details.get('estimate_note') or estimate_note({}))}</p>")
-    for period, hours in (('day', f'{morning:%H:%M}-{evening:%H:%M}'), ('evening', f'{evening:%H:%M}-{morning:%H:%M}')):
+    for period, label in zip(('day', 'evening'), period_labels(morning, evening, anonymous)):
         part = details[period]
-        body.append(f'<h3>{period.title()} ({hours} local)</h3>')
+        body.append(f'<h3>{label}</h3>')
         if part['reason']:
             body.append(f"<p>{escape(part['reason'])}</p>")
         headings = ['Receiver', 'Current MHz', 'Estimated failed radio exchanges', 'Observed failed radio exchanges (windows)']
@@ -495,9 +500,9 @@ def check_anonymous(text, serials):
 
 
 def _report(events, bin_minutes, anonymous, timeline_days, limited, notes, morning, evening, split=None,
-            split_error=None):
+            split_error=None, days=None, known_aliases=None):
     events = radio_history.canonical_events(events)
-    names = names_for(events, anonymous)
+    names = names_for(events, anonymous, known_aliases)
     span = span_text(events, anonymous)
     clocks = clock_maps(events, names, anonymous=anonymous, morning=morning, evening=evening)
     if anonymous:
@@ -522,7 +527,9 @@ def _report(events, bin_minutes, anonymous, timeline_days, limited, notes, morni
         body.append('<p>The percentages show failed radio exchanges on each channel. Radio interference is one '
                     'possible explanation. These logs cannot identify the cause.</p>')
     body.extend(f'<p>{escape(note)}</p>' for note in notes)
-    if limited:
+    if days is not None:
+        body.append(f'<p>Showing the newest {days_label(days)}.</p>')
+    elif limited:
         body.append(f'<p>{LIMIT_NOTE}</p>')
     if clocks:
         body.append('<h2>Comparison across all days in this report</h2>')
@@ -553,7 +560,7 @@ def _report(events, bin_minutes, anonymous, timeline_days, limited, notes, morni
     body.extend(map(heatmap, ambient))
     if details is not None or split_error:
         body.append('<details><summary>Advanced · Suggested radio channels</summary>'
-                    + split_section(details, split_error, morning, evening) + '</details>')
+                    + split_section(details, split_error, morning, evening, anonymous=anonymous) + '</details>')
     if not ambient or clocks or links or sync:
         body.extend([
             '<section><h2>Receiver history and timing problems</h2>',
@@ -576,7 +583,8 @@ def _report(events, bin_minutes, anonymous, timeline_days, limited, notes, morni
 
 
 def write(events: list[dict], out: Path, *, bin_minutes: int | None = None, anonymous: bool = False,
-          timeline_days: int | None = TIMELINE_DAYS, limited: bool = False, notes=(),
+          timeline_days: int | None = TIMELINE_DAYS, limited: bool = False, days: int | None = None,
+          notes=(), known_aliases=None,
           morning=clock_time(6), evening=clock_time(20), split=None, split_error=None, cancel=None) -> Path:
     if bin_minutes is not None and (type(bin_minutes) is not int or bin_minutes not in BIN_CHOICES):
         raise ValueError('Bin size must be positive. Choose 1, 5, 10, 30 or 60 minutes.')
@@ -584,14 +592,18 @@ def write(events: list[dict], out: Path, *, bin_minutes: int | None = None, anon
         raise ValueError('The morning must come before the evening.')
     out = replay._scratch_location(out)
     saved.check_output(out)
+    if anonymous:
+        catalog.check_report_folder(out, require_empty=True)
     paths = out / 'radio_history.html', out / 'radio_history.json'
     if out.exists() and not out.is_dir():
         raise FileExistsError(f'Choose an output directory: {out}')
     if any(path.exists() or path.is_symlink() for path in paths):
         raise FileExistsError(f'Walkthrough outputs already exist in {out}. Choose a different --out directory.')
     contents = _report(events, bin_minutes, anonymous, timeline_days, limited, notes, morning, evening, split,
-                       split_error)
+                       split_error, days, known_aliases)
     replay.check_cancel(cancel)
+    if anonymous:
+        catalog.check_report_folder(out, require_empty=True)
     out.mkdir(parents=True, exist_ok=True)
     created = []
     try:

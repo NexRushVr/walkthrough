@@ -70,10 +70,10 @@ SYNC = re.compile(r"sync \(30 s\): (leading|following)\b.*?, (\d+) sync losses, 
 REPEATERS = re.compile(r"^\s*(?:main, )?repeaters in use 0x([\da-fA-F]+)\b")
 
 # Fixed text without paths, dates or identifiers: shown as is, also in anonymous mode.
-DAMAGED = ('The radio history file is damaged. Walkthrough left it unchanged. '
-           'Clear the history on the Radio over time tab (or walkthrough radio clear --yes) to start a new one.')
-TOO_LARGE = ('The radio history file is larger than Walkthrough reads. It was left unchanged. '
-             'Clear the history on the Radio over time tab (or walkthrough radio clear --yes) to start a new one.')
+DAMAGED = ('Your saved wireless history could not be read. Your file was left unchanged. '
+           'In Radio history, choose Clear history only if you want to start over.')
+TOO_LARGE = ('Your wireless history is too large to read. Your file was left unchanged. '
+             'In Radio history, choose Clear history only if you want to start over.')
 LINKED = ('The radio history file is a link, a junction or not a plain file. Walkthrough never reads or writes '
           'through links. Clear history removes the link itself, never what it points to, or move it away.')
 LINKED_FOLDER = ('The radio history folder, or the Walkthrough folder above it, is a link or a junction. Walkthrough '
@@ -653,8 +653,14 @@ def history_path() -> Path:
 
 def _event_key(event):
     key = event["type"], event["time"], event.get("dongle")
+    if event["type"] == "channels":
+        # Keep disagreements for unique_channel_events, including off (None) versus absent (-1).
+        loss = event.get("loss", {})
+        key += (event.get("home"), event.get("mask"), tuple(loss.get(f, -1) for f in FREQUENCY_KEYS))
     if event["type"] == "repeaters":
         key += (event.get("mask"), event.get("state"))
+    if event["type"] == "sync":
+        key += (event.get("role"), event.get("losses"), event.get("restarts"))
     return key
 
 
@@ -667,10 +673,18 @@ def canonical_events(events):
     if isinstance(events, _CanonicalEvents):
         return events
     first, conflicts, rows = {}, defaultdict(list), []
+    sync = {}
     for event in events:
         event = _canonical_event(event)
         key = _event_key(event)
-        if key not in first:
+        if event["type"] == "sync":
+            # Keep both readings on disk. In views count neither side of a disputed window.
+            index = sync.setdefault((event["dongle"], event["time"]), len(rows))
+            if index < len(rows):
+                if _event_key(rows[index]) != key:
+                    rows[index] = dict(type="sync_conflict", dongle=event["dongle"], time=event["time"])
+                continue
+        elif key not in first:
             first[key] = event
         elif first[key] == event or event in conflicts[key]:
             continue
@@ -742,14 +756,21 @@ def _source_events(path, read, *, missing_ok=False, cancel=None):
             raise
 
 
-def _collect(paths, since=None, until=None, cancel=None, read=None):
+def _collect(paths, since=None, until=None, cancel=None, read=None, *, include_logs=False):
+    def sources():
+        if paths is None or include_logs:
+            for path in _default_log_paths():
+                yield path, True  # the current log can rotate between listing and opening
+        for path in paths or ():
+            yield path, False
+
     read = read if read is not None else _Read()
     events = {}
     oldest_time = None
     latest = _now() + FUTURE_SLACK
-    for path in _default_log_paths() if paths is None else paths:
+    for path, optional in sources():
         replay.check_cancel(cancel)
-        for name, event in _source_events(Path(path), read, missing_ok=paths is None, cancel=cancel):
+        for name, event in _source_events(Path(path), read, missing_ok=optional, cancel=cancel):
             when = event["time"]
             if when > latest:
                 read.skipped += 1
@@ -815,6 +836,21 @@ def _plain_folders(folder, create):
         else:
             return False
     return True
+
+
+def history_version(history=None):
+    """Identify a plain history file, including replacements and appends by other windows."""
+    path = history_path() if history is None else history
+    if not _plain_folders(path.parent, create=False) or (info := _plain_file(path)) is None:
+        return path, None
+    return path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@dataclass
+class HistorySnapshot:
+    """Optional handoff from a no-op merge to the immediately following view."""
+    version: tuple | None = None
+    events: list | None = None
 
 
 def load_history(history: Path | None = None, *, since: datetime | None = None, cancel=None) -> list[dict]:
@@ -896,11 +932,14 @@ def _bounded(events):
         return [], 0
     cutoff = events[-1]["time"] - timedelta(days=KEEP_DAYS)
     rows, size = [], 0
-    for event in reversed(events):
+    for event in replay.interruptible(reversed(events)):
         if event["time"] < cutoff:
             break
         row = encode_row(event)
         if size + len(row) > HISTORY_LIMIT - 1024:
+            # Receivers can be interleaved. Never keep just part of the boundary timestamp.
+            while rows and events[-len(rows)]["time"] == event["time"]:
+                rows.pop()
             break
         rows.append(row)
         size += len(row)
@@ -952,8 +991,8 @@ def _replace_history(history, events, rows, *, validated=None):
         if validated is None:
             validated = validated_receivers(history)
         with _private_output(staged) as output:
-            first, last = events[0]["time"], events[-1]["time"]
-            if validated:
+            first, last = (events[0]["time"], events[-1]["time"]) if events else (None, None)
+            if validated or not events:
                 header = encode_row(dict(type="session", schema=SCHEMA, label="History", source="history",
                                          since=first, until=last, validated=sorted(validated)))
                 if len(header) > min(1024, LINE_LIMIT):
@@ -1064,7 +1103,7 @@ def _append_history(history, rows, saved):
 
 
 def merge_history(events: list[dict], *, history: Path | None = None, cancel=None, read: _Read | None = None,
-                  ) -> HistoryUpdate:
+                  snapshot: HistorySnapshot | None = None) -> HistoryUpdate:
     """Add readings the history does not have yet. Readings stamped in the future are never added, and readings
     the size and age limits would remove at once are not counted as added."""
     history = history_path() if history is None else history
@@ -1112,9 +1151,12 @@ def merge_history(events: list[dict], *, history: Path | None = None, cancel=Non
                 _append_history(history, rows, saved)
                 return HistoryUpdate(len(new), saved.first, new[-1]["time"], gap_after(saved.last),
                                      saved.count + len(new), read.skipped, read.partial, malformed=read.malformed)
+        version = history_version(history) if snapshot is not None else None
         known = load_history(history, cancel=cancel)
-        keys = {_event_key(event) for event in known}
+        keys = {_event_key(event) for event in known} if fresh else set()
         new = {key: event for key, event in fresh.items() if key not in keys}
+        if not new and snapshot is not None:
+            snapshot.version, snapshot.events = version, known
         gap = gap_after(known[-1]["time"]) if known else None
         kept, dropped, too_old = known, 0, 0
         if new:
@@ -1122,23 +1164,25 @@ def merge_history(events: list[dict], *, history: Path | None = None, cancel=Non
             merged = sorted([*known, *new.values()], key=lambda event: event["time"])
             rows, removed = _bounded(merged)
             too_old = sum(1 for event in merged[:removed] if _event_key(event) in new)
-            if too_old < len(new):
+            # A late conflict may drop a saved window even when none of the new rows fit.
+            if too_old < len(new) or (removed > too_old and start <= known[-1]["time"]):
                 # Once the replace starts it finishes: the counts below match what was saved.
-                _replace_history(history, merged[removed:], rows)
                 kept, dropped = merged[removed:], removed - too_old
+                replay.check_cancel(cancel)
+                _replace_history(history, kept, rows)
         return HistoryUpdate(len(new) - too_old, kept[0]["time"] if kept else None,
                              kept[-1]["time"] if kept else None, gap, len(kept), read.skipped, read.partial,
                              dropped, too_old, read.malformed)
 
 
 def update_history(history: Path | None = None, sources: Sequence[Path] | None = None, *,
-                   cancel=None) -> HistoryUpdate:
-    """Read openhouse's two logs (or the given logs, watch files and bug-report zips) into the history.
+                   cancel=None, snapshot: HistorySnapshot | None = None, include_logs: bool = False) -> HistoryUpdate:
+    """Read the chosen files into history. Include the current logs when requested or when no sources are given.
 
     A gap only means a span without readings: it cannot prove that a session was lost.
     """
-    events, read = _collect(sources, cancel=cancel)
-    return merge_history(events, history=history, cancel=cancel, read=read)
+    events, read = _collect(sources, cancel=cancel, include_logs=include_logs)
+    return merge_history(events, history=history, cancel=cancel, read=read, snapshot=snapshot)
 
 
 def clear_history(history: Path | None = None) -> bool:
@@ -1162,9 +1206,14 @@ def clear_history(history: Path | None = None) -> bool:
     return True
 
 
-def view_events(history: Path | None = None, *, since: datetime | None = None, days: int = VIEW_DAYS, cancel=None):
+def view_events(history: Path | None = None, *, since: datetime | None = None, days: int = VIEW_DAYS, cancel=None,
+                snapshot: HistorySnapshot | None = None):
     """The history from since, or its newest days (counted back from the newest reading). Returns (events, limited)."""
-    events = load_history(history, cancel=cancel)
+    replay.check_cancel(cancel)
+    if snapshot is not None and snapshot.events is not None and snapshot.version == history_version(history):
+        events = snapshot.events
+    else:
+        events = load_history(history, cancel=cancel)
     limited = False
     if since is not None:
         events = [event for event in events if event["time"] >= since]
@@ -1324,7 +1373,7 @@ def in_evening(when, morning, evening):
 
 def loss_evidence(events, start, evening, morning):
     samples, endpoints = defaultdict(list), defaultdict(list)
-    for event in events:
+    for event in replay.interruptible(events):
         dongle, when = event["dongle"], event["time"]
         if in_evening(when, morning, evening) != (start == "evening"):
             continue
@@ -1370,7 +1419,7 @@ def best_split(dongles, available, measured, current, locked):
 
     homes = {}
     options = {}
-    for indexes in combinations(range(len(available)), HOME_SIZE):
+    for indexes in replay.interruptible(combinations(range(len(available)), HOME_SIZE), 256):
         mask = sum(1 << i for i in indexes)
         homes[mask] = home = tuple(available[i] for i in indexes)
         for dongle in dongles:
@@ -1385,7 +1434,7 @@ def best_split(dongles, available, measured, current, locked):
             return (0, 0.0, 0, 0.0, 0), ()
         best = None
         bits = [1 << index for index in range(len(available)) if remaining & (1 << index)]
-        for selection in combinations(bits, HOME_SIZE):
+        for selection in replay.interruptible(combinations(bits, HOME_SIZE)):
             mask = sum(selection)
             own = options[dongles[i], mask]
             rest, picked = solve(i + 1, remaining ^ mask)
@@ -1497,7 +1546,7 @@ def suggest_split(events, policy: dict, *, morning: clock_time = clock_time(6),
     configured = {dongle: tuple(sorted(set(rule.get("channels", ())) & set(FREQUENCIES)))
                   for dongle, rule in rules.items() if rule.get("mode") == "whitelist"}
     latest = {}
-    for event in sorted(events, key=lambda row: row["time"]):
+    for event in replay.interruptible(sorted(events, key=lambda row: row["time"])):
         latest[event["dongle"]] = mask_channels(event["home"])
     dongles = tuple(sorted({receiver_key(d) for d in dongles or ()} or latest.keys() | configured.keys()))
     current = {dongle: configured.get(dongle) or latest.get(dongle, ()) for dongle in dongles}
@@ -1580,7 +1629,7 @@ def period_day(when, morning=clock_time(6)):
 
 def relative_days(events, morning=clock_time(6)):
     """Day 1, day 2, ...: period dates numbered from the first one with a reading. No calendar date is kept."""
-    days = sorted({period_day(event["time"], morning) for event in events})
+    days = sorted({period_day(event["time"], morning) for event in replay.interruptible(events)})
     return {day: (day - days[0]).days + 1 for day in days}
 
 
@@ -1593,7 +1642,7 @@ def summary(events, *, morning=clock_time(6), evening=clock_time(20)) -> dict:
                                          link_windows=0, sync_windows=0, leading_windows=0, following_windows=0,
                                          sync_losses=0, cycle_restarts=0, repeater_events=0))
     numbers = relative_days(events, morning) if events else {}
-    for event in events:
+    for event in replay.interruptible(events):
         row = receivers[event["dongle"]]
         if event["type"] == "channels":
             day = numbers[period_day(event["time"], morning)]

@@ -5,17 +5,21 @@ from imgui_bundle import imgui
 from walkthrough import glossary
 
 
+def tooltip(copy):
+    imgui.begin_tooltip()
+    try:
+        imgui.push_text_wrap_pos(min(imgui.get_font_size() * 21, imgui.get_io().display_size.x * .8))
+        imgui.text_unformatted(copy)
+        imgui.pop_text_wrap_pos()
+    finally:
+        imgui.end_tooltip()
+
+
 def hint(label):
     if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled) or imgui.is_item_focused():
         copy = glossary.tooltip(label.split('##', 1)[0])
         if copy:
-            imgui.begin_tooltip()
-            try:
-                imgui.push_text_wrap_pos(min(imgui.get_font_size() * 21, imgui.get_io().display_size.x * .8))
-                imgui.text_unformatted(copy)
-                imgui.pop_text_wrap_pos()
-            finally:
-                imgui.end_tooltip()
+            tooltip(copy)
 
 
 def text(label):
@@ -56,10 +60,10 @@ def draw(app):
     imgui.text_wrapped('Hover over a technical label for its meaning, or search the terms and definitions below.')
     imgui.set_next_item_width(-1)
     _, app.search = imgui.input_text_with_hint('##glossary', 'Search terms and definitions', app.search)
-    query = app.search.strip().casefold()
+    matches = glossary.search(app.search)
     found = False
     for name, group in glossary.GROUPS.items():
-        rows = [(term, copy) for term, copy in group.items() if query in (term + ' ' + copy).casefold()]
+        rows = [(term, copy) for term, copy in group.items() if term in matches]
         if rows:
             found = True
             imgui.spacing()

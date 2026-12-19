@@ -61,7 +61,8 @@ def record(args):
         with path.open('x', encoding='utf-8', newline='') as output:
             writer = csv.writer(output)
             writer.writerow(COLUMNS)
-            print(f'Recording {args.seconds:g} s at {args.hz:g} Hz to {path.name} (Ctrl+C stops early)')
+            target = 'a CSV file' if args.anonymize else path.name
+            print(f'Recording {args.seconds:g} s at {args.hz:g} Hz to {target} (Ctrl+C stops early)')
             poll(openvr, args, writer)
     finally:
         openvr.shutdown()
@@ -246,7 +247,8 @@ def compare(args):
     devices = sorted({key for _, run in runs for key in run}, key=lambda key: (key[1], key[0]))
     labels = anonymize.device_labels(dev[0] for dev in devices) if args.anonymize else {}
     for dev in devices:
-        print(f'\n{dev[1]} {labels.get(dev[0], dev[0])}')
+        kind = dev[1] if not args.anonymize or dev[1] in CLASS_NAMES.values() else 'unknown'
+        print(f'\n{kind} {labels.get(dev[0], dev[0])}')
         cols = None
         for name, run in runs:
             if dev not in run:

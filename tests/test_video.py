@@ -69,6 +69,14 @@ def test_beta_release_and_guided_video_instructions():
     assert '.scratch-' in docs and '--keep-scratch' in docs and 'Keep the output folder private' in docs
 
 
+def test_video_saved_analysis_privacy():
+    docs = (Path(__file__).resolve().parents[1] / 'docs/video.md').read_text(encoding='ascii')
+    privacy = docs.split('## Before sharing')[1]
+    assert r'%LOCALAPPDATA%\Walkthrough\Analyses' in privacy
+    assert '--no-cache' in privacy and 'identifiers' in privacy
+    assert 'Advanced > Replay settings > Clear saved analyses' in privacy
+
+
 def test_cancel_video_returns_one_line(monkeypatch, capsys):
     from walkthrough import cli, video
 

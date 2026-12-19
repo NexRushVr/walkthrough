@@ -7,6 +7,7 @@ import re
 
 from . import body_roles, driver_log, findings, light_planes, loss_map, occlusion_map, role_map, room3d, timeline_page
 from .verdicts import restore_recoveries
+from .replay import interruptible
 from .report import OTHER_RUN_ROOM, OldReport, html_page, run_digest, verifies, write_json, write_page
 
 SERIAL = re.compile(r'LH[RB]-[0-9A-Z_-]+|OHDG-[0-9A-Z_-]*', re.IGNORECASE)
@@ -20,8 +21,14 @@ NAME_MAPS = {'devices': 'Tracker', 'bases': 'Base', 'stations': 'Base'}
 # anonymized whose digest still verifies, so an edited file or a label-shaped original name is replaced.
 LABEL = re.compile(r'(?:Tracker \d+|Base(?: ch)? \d+[a-z]*|Receiver [A-Z]+)', re.IGNORECASE)
 RECEIVER_MAPS = {'doorman_receivers', 'receiver_curve_checks', 'receiver_directions'}
-# A hardware model is a short product name. Anything else, such as a path, is not shared.
-MODEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9 ._+()-]{0,47}')
+# Both fields come straight from the recording. Match the whole name, including any version or side.
+HARDWARE = re.compile(r'hmd|controller|tracker|generic_tracker|tracking_reference', re.I | re.ASCII)
+MODEL = re.compile(
+    r'(?:HTC )?VIVE(?: Tracker(?: (?:[123]\.0|\([23]\.0\)|2018|\(2018\)|Pro|PVT|MV|Pro MV|3\.0 MV))?'
+    r'| Controller(?: (?:MV|Pro|2018|\(2018\)))?| Wand| Pro(?: 2| MV)?| MV| Cosmos Elite)?'
+    r'|Tundra Tracker|(?:Valve )?Index(?: HMD| Headset| Controller(?: (?:Left|Right|\(Left\)|\(Right\)))?)?|Utah MP'
+    r'|Knuckles(?: (?:Left|Right)(?: EV3\.0)?)?|(?:Bigscreen )?Beyond(?: 2e?)?|(?:Meta |Oculus )?Quest(?: ?[23]S?| Pro)?'
+    r'|Synthetic (?:headset|hand)|Demo (?:headset|wand|puck)|Sensor', re.I | re.ASCII)
 UNKNOWN_MODEL = 'Unknown model'
 # Fixed wording a shared 3D room may carry. Everything else in it is rebuilt from typed values.
 ROOM_ROLES = body_roles.ROLES | {'unknown', 'static / not worn'}
@@ -197,6 +204,10 @@ def apply(out_dir, mapping, *, shared_recording=None, data=None):
         return ' / '.join(parts)
 
     def redact(value, field=None):
+        if field == 'model':
+            return value if isinstance(value, str) and MODEL.fullmatch(value) else UNKNOWN_MODEL
+        if field == 'hardware_class':
+            return value if isinstance(value, str) and HARDWARE.fullmatch(value) else 'unknown'
         if field == 'role':
             if value in (*role_map.ROLES, 'unknown role'):
                 return value
@@ -211,6 +222,8 @@ def apply(out_dir, mapping, *, shared_recording=None, data=None):
             return [[body_roles.placement(pair[0]), room3d.number(pair[1])]
                     for pair in room3d.rows(value) if isinstance(pair, (list, tuple)) and len(pair) == 2]
         if isinstance(value, dict):
+            if field == 'later_receiver':
+                value = {key: item for key, item in value.items() if key != 'time'}
             if field == 'roles':
                 return {key: redact(row, 'role_group') for key, row in value.items() if key in role_map.ROLES}
             if field == 'role_group':
@@ -226,19 +239,28 @@ def apply(out_dir, mapping, *, shared_recording=None, data=None):
             return {receiver(key) if field in RECEIVER_MAPS else key: redact(item, key) for key, item in value.items()}
         if isinstance(value, list):
             if field == 'others':
-                return [[redact(at), redact(dongle, 'dongle')] for at, dongle in value]
-            return [redact(item, field if isinstance(item, str) else None) for item in value]
+                # Retain the pair shape for older reports and repeated exports, without the connection time.
+                return [[None, redact(dongle, 'dongle')] for _, dongle in value]
+            items = interruptible(value, 128) if len(value) >= 128 else value
+            return [redact(item, field if isinstance(item, str) else None) for item in items]
         if isinstance(value, str):
             if field in DEVICE_FIELDS and value:
                 return label_name(value, 'Tracker')
             if field == 'base' and value:
                 return label_name(value, 'Base')
-            if field == 'model' and value and not MODEL.fullmatch(value):
-                return UNKNOWN_MODEL
             return receiver(value) if field in RECEIVER_FIELDS else plain(value)
         return value
 
     def report_data(data):
+        # Older reports without a replay start could store raw event timestamps.
+        replay = data.get('replay')
+        if replay and replay.get('recording_offset_s') is None:
+            replay['events_per_minute'] = []
+            for row in replay.get('timeline', []) + replay.get('slow_runframe', []):
+                row['t'] = None
+            for group in replay.get('rejections', {}).get('groups', []):
+                for run in group.get('runs', []):
+                    run['t'] = None
         if shared_recording is not None:
             data['recording'] = shared_recording
             for field in ('inputs', 'driver_sidecar', 'receiver_log'):
@@ -387,10 +409,16 @@ def apply(out_dir, mapping, *, shared_recording=None, data=None):
     assigned = {label.upper() for label in used}
     originals = [name for name in names if name not in assigned]
     known = re.compile('|'.join(map(re.escape, originals)) or r'(?!)', re.IGNORECASE)
+    # Regex searches hold the interpreter. Overlap by the longest literal or the
+    # five characters sufficient to detect either serial prefix and its required suffix.
+    overlap = max(5, max(map(len, originals), default=0))
+    block = max(32768, overlap)
     for path in sorted((*out.glob('*.json'), *out.glob('*.html'))):
         text = DATA_URI.sub('', path.read_text(encoding='utf-8'))
-        if known.search(text) or SERIAL.search(text):
-            raise RuntimeError(f'An identifier is still in {path.name}. The report was not anonymized.')
+        for start in interruptible(range(0, len(text), block), 1):
+            end = start + block + overlap
+            if known.search(text, start, end) or SERIAL.search(text, start, end):
+                raise RuntimeError(f'An identifier is still in {path.name}. The report was not anonymized.')
 
 
 def _stamped(path, data, session):

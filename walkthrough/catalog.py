@@ -177,7 +177,40 @@ def valid_entry(key, entry):
 
 FORMAT = 'walkthrough.catalog'
 VERSION = 2
-REPORT_FILES = inventory.DATA | inventory.PAGES | {'compare.json', 'compare.html'}
+REPORT_FILES = inventory.DATA | inventory.PAGES | {'compare.json', 'compare.html', 'radio_history.json',
+                                                  'radio_history.html'}
+LIBRARY_CONFLICT = 'Choose a report folder outside the private library (session catalog).'
+REPORT_CONFLICT = 'This is a report folder. Choose a separate catalog folder for the private library.'
+EMPTY_REPORT = 'Choose a new or empty folder so private files stay separate.'
+
+
+def _library_header(path):
+    """The library writer puts its format before the potentially large list of sessions."""
+    if not replay._physical_entry(path, stat.S_ISREG):
+        return False
+    try:
+        with path.open('rb') as stream:
+            header = stream.read(4096)
+    except OSError:
+        return False
+    return re.search(rb'"format"\s*:\s*"' + re.escape(FORMAT.encode()) + rb'"', header) is not None
+
+
+def check_report_folder(folder, *, require_empty=False):
+    """Comparison output already requires a new folder. Other writers can reuse an empty one."""
+    folder = physical_path(folder)
+    if os.path.lexists(folder / 'sessions.json') or any(_library_header(p / 'sessions.json') for p in folder.parents):
+        raise replay.InputError(LIBRARY_CONFLICT)
+    if not require_empty:
+        return
+    try:
+        with os.scandir(folder) as entries:
+            if next(entries, None) is not None:
+                raise replay.InputError(EMPTY_REPORT)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        raise replay.InputError(EMPTY_REPORT) from error
 
 
 def conflict(kind):
@@ -194,7 +227,7 @@ def physical_path(path):
         if name == '..':
             current = current.parent
             continue
-        if os.name == 'nt' and (':' in name or name.endswith((' ', '.')) or Path(name).is_reserved()):
+        if os.name == 'nt' and (':' in name or name.endswith((' ', '.')) or replay.reserved_name(name)):
             conflict('an ambiguous Windows path')
         current /= name
         try:
@@ -226,11 +259,13 @@ def check_contents(directory, *, descend, forbid_catalog=False):
     pending = []
     for child in children:
         name = child.name.lower()
-        if forbid_catalog and name == 'sessions.json':
-            conflict('a session catalog')
+        if forbid_catalog and name == 'sessions.json' and (descend or _library_header(child)):
+            raise replay.InputError(LIBRARY_CONFLICT)
         if name in inventory.SCRATCH_MARKERS:
             conflict('a Walkthrough scratch folder')
         if name in REPORT_FILES:
+            if not forbid_catalog:
+                raise replay.InputError(REPORT_CONFLICT)
             conflict('a report folder')
         if not descend and not name.endswith((*replay.CAPTURE_SUFFIXES, '.zip')):
             continue
@@ -479,6 +514,7 @@ def apply_roles(body, entries):
 
 
 def add(folder, source, *, room=None, report_dir=None, cancel=None, confirmation=None):
+    check_location(folder)  # Refuse a report folder before extracting a ZIP. edit() rechecks before writing.
     # Inputs follow the replay intake rules: local disks only, links followed to their local target.
     source = replay._path_key(replay.local_path(source))
     key, metadata, binding, aliases = inspect(source, room, cancel)
@@ -548,7 +584,7 @@ def local_entry(value, kind):
     """Stored paths are hints. Never resolve them or traverse a reparse point or network share."""
     path = Path(value)
     if (not path.is_absolute() or str(path).startswith(('//', '\\\\')) or '..' in path.parts
-            or (os.name == 'nt' and any(':' in part or part.endswith((' ', '.')) or Path(part).is_reserved()
+            or (os.name == 'nt' and any(':' in part or part.endswith((' ', '.')) or replay.reserved_name(part)
                                        for part in path.parts[1:]))
             or replay._remote_drive(path)):
         return None

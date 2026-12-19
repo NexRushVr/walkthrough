@@ -170,6 +170,30 @@ def test_history_is_trimmed_oldest_first_to_its_size_and_age_limits(tmp_path, mo
     assert (update.added, update.dropped, update.too_old) == (1, 20, 0)
 
 
+@pytest.mark.parametrize('separate', [False, True])
+def test_history_size_keeps_whole_windows(tmp_path, monkeypatch, separate):
+    start = datetime(2024, 1, 5, 20)
+    first, conflict, later = [radio_history.parse_line(row(when, loss=loss)) for when, loss in (
+        (start, 1), (start, 9), (start + timedelta(seconds=30), 2))]
+    size = sum(len(radio_history.encode_row(event)) for event in (first, later))
+    monkeypatch.setattr(radio_history, 'HISTORY_LIMIT', 1024 + size)
+    for i, pair in enumerate(([first, conflict], [conflict, first])):
+        path = tmp_path / f'history-{i}.jsonl'
+        if separate:
+            radio_history.merge_history([pair[0], later], history=path)
+            update = radio_history.merge_history([pair[1]], history=path)
+        else:
+            update = radio_history.merge_history([*pair, later], history=path)
+        assert radio_history.load_history(path) == [later]
+        assert update.total == 1
+    if separate:
+        monkeypatch.setattr(radio_history, 'HISTORY_LIMIT', 1024 + len(radio_history.encode_row(first)))
+        path = tmp_path / 'single.jsonl'
+        radio_history.merge_history([first], history=path)
+        radio_history.merge_history([conflict], history=path)
+        assert radio_history.load_history(path) == []
+
+
 def test_future_rows_are_skipped_so_they_cannot_hide_or_evict_real_readings(tmp_path, monkeypatch):
     now = datetime(2026, 3, 1, 12)
     monkeypatch.setattr(radio_history, '_now', lambda: now)

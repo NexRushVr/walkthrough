@@ -10,7 +10,7 @@ import re
 import stat
 import sys
 from tempfile import gettempdir
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 
 from . import redraw, safety
 
@@ -75,8 +75,6 @@ def _launch(argv, hooks):
         app.start_tool_check()
         previous = safe_tree.set_reporter(app.cleanup_note)
         try:
-            # Keep the recording worker free while collecting the two most recent logs.
-            app.start_radio_update(background=True)
             _run_window(app)
             app.shutdown()
         finally:
@@ -219,7 +217,7 @@ class App:
             self.lhtool_remembered = self.lhtool is not None
             if remembered is not None and self.lhtool is None:
                 self.tool_note = ('The remembered lhtool.exe is no longer usable. '
-                                  'Walkthrough searches for one until you browse again.')
+                                  'Walkthrough searches for one until you choose another in Replay settings.')
         self.reflections = None
         self.tab = 'Home'
         self.advanced = False
@@ -229,6 +227,7 @@ class App:
         self.map_device = None
         self.map_moment = None
         self.map_mode = 0
+        self.placement_device = None
         self.focus_device = None
         self.focus_time = None
         self.focus_evidence = None
@@ -239,6 +238,7 @@ class App:
         self.data = None
         self.textures = None  # owned by the current window, never by a worker
         self.radio_device = 0
+        self.wireless_plot_device = None
         self.status = 'Ready'
         self.error = False
         self.fraction = 0.
@@ -249,7 +249,12 @@ class App:
         self.events = redraw.EventQueue(self.wake)
         self.note = None
         self.cancel = Event()
+        self._cancel_lock = Lock()
+        self._clear_started = False
+        self._frame_done = Event()
+        self._frame_done.set()
         self.worker = None
+        self.worker_area = 'replay'
         self.checks = []
         self.clip_roll = (15., 10.)
         self.timeline_focus = None
@@ -341,8 +346,14 @@ class App:
     def busy(self):
         return self.worker is not None
 
+    @property
+    def checking_recording(self):
+        return self.busy and self.worker_area in ('replay', 'demo')
+
     def navigate(self, tab):
         """A route selected during drawing needs another frame for the new page."""
+        if tab == 'Wireless loss' and self.tab == 'Home' and self.data:
+            self.radio_device = self.data.default_wireless
         self.tab = tab
         self.reset_scroll = True
         self.wake()
@@ -358,6 +369,10 @@ class App:
         self.map_device, self.map_moment = device, moment
         self.map_mode = 0
         self.navigate('Body map')
+
+    def show_placement(self, device):
+        self.placement_device = device
+        self.navigate('Body')
 
     def cleanup_note(self, message):
         from walkthrough import safe_tree
@@ -383,21 +398,41 @@ class App:
         else:
             check_report(data.radio)
         self.timeline_focus = None
+        self.placement_device = None
         lead = data.cards.get('Tracking')
-        self.focus_device = self.map_device = lead.device if lead else None
+        self.focus_device = self.map_device = lead.device if lead and lead.device else None
         self.focus_time = self.map_moment = lead.moment if lead else None
         self.focus_evidence, self.focus_group = None, 'clips'
         self.map_mode = 0
         self.full_time = self.all_devices = False
         self.radio_device = data.default_wireless
+        self.wireless_plot_device = None
         self.clip_roll = (data.activity or {}).get('pre_roll_s', 15.), (data.activity or {}).get('post_roll_s', 10.)
         self.result, self.data = result, data
         self.status, self.error = 'Reports ready', False
+
+    def _run_task(self, task, progress, cancel):
+        from walkthrough import replay
+
+        def checkpoint():
+            # Each tiny OpenGL call releases the GIL. Let the renderer finish its batch
+            # instead of making it wait for another Python timeslice after every call.
+            if not self._frame_done.is_set() and not cancel():
+                self._frame_done.wait(.05)
+            return cancel()
+
+        token = replay.worker_cancel.set(checkpoint)
+        try:
+            return task(progress, checkpoint)
+        finally:
+            replay.worker_cancel.reset(token)
 
     @safety.action('background')
     def _start(self, task, *, sharing=False, keep_result=False, area='replay'):
         from walkthrough import replay
 
+        if self.busy or self.dialog is not None:
+            return
         self.shared_path = None
         if not sharing and not keep_result:
             # A new analysis owns the whole view, even if it fails or is cancelled.
@@ -406,6 +441,7 @@ class App:
             self.result = self.data = None
             self.radio_device = 0
         self.previous_failure = None
+        self._clear_started = False
         self.cancel.clear()
         self.error = False
         self.fraction = 0.
@@ -416,7 +452,7 @@ class App:
 
         def work():
             try:
-                event, result = task(progress, self.cancel.is_set)
+                event, result = self._run_task(task, progress, self.cancel.is_set)
                 self.events.put((event, result))
             except replay.RunCancelled:
                 self.events.put(('cancelled', 'Cancelled'))
@@ -428,6 +464,7 @@ class App:
         # Publish only started threads. A failed start must not strand the Cancel button.
         worker = Thread(target=work, name='walkthrough-worker', daemon=True)
         worker.start()
+        self.worker_area = area
         self.worker = worker
 
     def _report_output(self, prefix):
@@ -452,14 +489,14 @@ class App:
         return 'loaded', (replace(result, out=out, index=out / 'index.html'), data)
 
     @safety.action('replay')
-    def start_recording(self, source):
+    def start_recording(self, source, *, expected_recording=None, expected_room=None):
         if self.busy:
             return
         self._keep_tool_current()  # a release extracted since the last look is named before the run
         lhtool, reflections = self.lhtool, self.reflections
         no_cache = not self.use_saved
         priority = self.replay_priority
-        library = self.sessions.folder if not self.anonymize and self.sessions and self.sessions.entries else None
+        library = self.sessions.folder if not self.anonymize and self.sessions else None
         remembered = lhtool is not None and self.lhtool_remembered
 
         def analyze(progress, cancel):
@@ -473,11 +510,26 @@ class App:
             def build(out):
                 return cli.run_all(recording, out, self.anonymize, progress, cancel, lhtool=lhtool,
                                    reflections=reflections, scratch_dir=self.scratch, remembered_lhtool=remembered,
-                                   no_cache=no_cache, replay_priority=priority, placement_catalog=library)
+                                   no_cache=no_cache, replay_priority=priority, placement_catalog=library,
+                                   expected_recording=expected_recording, expected_room=expected_room)
 
             return self._build_report('session-', cancel, build)
 
         self._start(analyze)
+
+    def _cancel_job(self):
+        with self._cancel_lock:
+            if not self._clear_started:
+                self.cancel.set()
+                self.status = 'Cancelling...'
+
+    def _begin_clear(self, cancel):
+        from walkthrough import replay
+
+        # Stop accepting clicks before the last check, including a click from a frame already drawing.
+        with self._cancel_lock:
+            self._clear_started = True
+        replay.check_cancel(cancel)
 
     @safety.action('background')
     def clear_analyses(self):
@@ -487,6 +539,8 @@ class App:
         def clear(progress, cancel):
             from walkthrough import saved
 
+            progress('Clearing saved analyses', .5)
+            self._begin_clear(cancel)
             if not saved.clear():
                 return 'error', 'Some saved analyses could not be cleared. Check access and close other analyses.'
             return 'cleared', 'Saved analyses cleared. Reports and recordings were kept.'
@@ -515,12 +569,14 @@ class App:
         from walkthrough.trim import trim
         from .output import staged_output
 
-        if self.busy or not self.result or not self.result.source or self.anonymize or self.result.synthetic:
+        if (self.busy or not self.result or not self.result.source or self.anonymize
+                or self.result.anonymized or self.result.synthetic):
             return
         result, tool = self.result, self.lhtool
         priority = self.replay_priority
         no_cache = not self.use_saved
         expected = self.data.body['inputs']['recording']['sha256']
+        expected_room = self.data.body['inputs'].get('source_room', {}).get('sha256')
 
         def selected(folder):
             def work(progress, cancel):
@@ -533,7 +589,8 @@ class App:
                 with staged_output(target, cancel) as staged:
                     trim(result.source, staged, start=clip['start_s'], end=clip['end_s'],
                          lhtool=tool, progress=clip_progress, cancel=cancel, scratch_dir=self.scratch,
-                         expected_recording=expected, clip_number=number, announce=messages.append,
+                         expected_recording=expected, expected_room=expected_room,
+                         clip_number=number, announce=messages.append,
                          no_cache=no_cache, replay_priority=priority)
                 # The CLI announcement's second line names the private output.
                 return 'trimmed', messages[0].splitlines()[0]
@@ -553,7 +610,7 @@ class App:
             self.show_error(PLACEMENT_NOTICE)
             return
         result = self.result
-        library = self.sessions.folder if not self.anonymize and self.sessions and self.sessions.entries else None
+        library = self.sessions.folder if not self.anonymize and self.sessions else None
         body = self.data.body if library and result.source and not result.anonymized else None
 
         def write_share(progress, cancel):
@@ -710,7 +767,7 @@ class App:
             count = len(replay._lhtool_candidates())
             tool = replay.find_lhtool(anonymize=True, driver=driver)
         except FileNotFoundError:
-            info = 'Replay tool: no lhtool.exe found. Choose a replay tool from an openhouse release.'
+            info = f'Replay tool: no lhtool.exe found. Go to {replay.TOOL_PICKER}'
             return None, info, replay.driver_note(None, driver, anonymize=not private)
         name = replay.lhtool_build(tool).name(anonymize=not private)
         found = 'found' if count == 1 else f'1 of {count} found'
@@ -728,7 +785,7 @@ class App:
 
     @safety.action('picker')
     def pick_reflections(self):
-        self._pick_file('Choose reflections JSON', Path.home(), ['Reflections report', '*.json'],
+        self._pick_file('Choose reflections file', Path.home(), ['Reflections report', '*.json'],
                         lambda path: setattr(self, 'reflections', path))
 
     @safety.action('picker')
@@ -837,6 +894,8 @@ class App:
                     self.status = stage
                 continue
             worker, self.worker = self.worker, None
+            if self.worker_area == 'radio' and event in ('cancelled', 'error'):
+                self.radio.restore_options()
             if event == 'cancelled':
                 self.fraction = 0.
             worker.join(timeout=0)  # terminal event published, never wait in a frame
@@ -906,6 +965,7 @@ class App:
 
     def _layout(self, title_font):
         from imgui_bundle import imgui
+        from . import theme, tips
 
         style = imgui.get_style()
         if self.room_check or self.previous_failure:
@@ -915,7 +975,29 @@ class App:
         if self.room_check and not self.busy and self.dialog is None:
             if imgui.button('Start next recording'):
                 self._start_queued()
-        height = imgui.get_content_region_avail().y - imgui.get_frame_height_with_spacing() - 6
+        # Reserve space for each wrapped warning outside the page and transient job messages.
+        warnings = []
+        if self.tab == 'Home' and self.data and self.data.cards['Tracking'].warning:
+            warnings.append(self.data.cards['Tracking'].warning)
+        if self.result and self.result.room_note and self.tab in (
+            'Home', 'Overview', 'Timeline', 'Base stations', 'Base station details', '3D room', 'Reflections',
+            'Body', 'Body map', 'Tracker map', 'Wireless loss', 'Laser timing', 'Driver events', 'Export/Share'
+        ):
+            from walkthrough.replay import CLIP_ROOM_NOTE
+
+            if self.result.room_note == CLIP_ROOM_NOTE:
+                warnings.append(CLIP_ROOM_NOTE)
+            else:
+                warnings.append('These positions may be wrong. This replay uses your current room map. '
+                                'If you moved a base station or ran room setup again, use the original map '
+                                'before judging coverage.')
+        status = not warnings or self.busy or self.error or self.status not in (
+            'Ready', 'Reports ready', self.result.room_note)
+        reserved = imgui.get_frame_height_with_spacing() + 6 if status else 0
+        for message in warnings:
+            lines = imgui.calc_text_size(message, wrap_width=imgui.get_content_region_avail().x)
+            reserved += lines.y + 2 * style.item_spacing.y + 1
+        height = imgui.get_content_region_avail().y - reserved
         mark_size = imgui.get_font_size() * 2
         imgui.push_font(title_font)
         title_width = imgui.calc_text_size('Walkthrough').x
@@ -927,7 +1009,7 @@ class App:
         if page_width < 16 * imgui.get_font_size() and self.draw_failures.get('sidebar', 0) < 2:
             # Leave the full width for controls in small windows at high DPI.
             about = self._region('sidebar', self._sidebar, title_font, mark_size, None)
-            height = imgui.get_content_region_avail().y - imgui.get_frame_height_with_spacing() - 6
+            height = imgui.get_content_region_avail().y - reserved
         else:
             if self.draw_failures.get('sidebar', 0) >= 2:
                 imgui.set_next_window_scroll((0, 0))
@@ -950,7 +1032,11 @@ class App:
         imgui.begin_child('page-' + self.tab, (0, height), flags, imgui.WindowFlags_.no_background)
         self._region('tab', self._page, title_font)
         imgui.end_child()
-        self._region('status', self._status)
+        for message in warnings:
+            imgui.separator()
+            tips.colored(theme.WARN, message)
+        if status:
+            self._region('status', self._status)
         self._region('about', self._modal, about, title_font)
 
     def _modal(self, requested, title_font):
@@ -1072,10 +1158,10 @@ class App:
             self.open_details()
         if compact:
             imgui.pop_style_var(2)
-        if inline and self.busy and not self.cancel.is_set():
+        if inline and self.busy and not self._clear_started and not self.cancel.is_set():
             imgui.same_line()
             if button('Cancel'):
-                self.cancel.set()
+                self._cancel_job()
 
     def _sidebar(self, title_font, mark_size, height):
         from imgui_bundle import imgui
@@ -1097,7 +1183,8 @@ class App:
         imgui.spacing()
         imgui.separator()
         imgui.spacing()
-        compact = self.advanced and height < imgui.get_font_size() * 40
+        short = height < imgui.get_font_size() * 24
+        compact = short or (self.advanced and height < imgui.get_font_size() * 40)
         if compact:
             imgui.push_style_var(imgui.StyleVar_.frame_padding, (style.frame_padding.x, theme.scale()))
         imgui.push_style_var(imgui.StyleVar_.item_spacing, (style.item_spacing.x, 2 if compact else 3))
@@ -1109,6 +1196,8 @@ class App:
                 imgui.text_colored((.64, .71, .82, 1), panels.home.GROUPS[tab])
             if home.navigate(tab, selected == tab):
                 self.navigate(tab)
+        if short and home.navigate(home.HELP, self.tab == home.HELP):
+            self.navigate(home.HELP)
         imgui.spacing()
         if imgui.button(('v' if self.advanced else '>') + '  ADVANCED', (-1, 0)):
             self.advanced = not self.advanced
@@ -1118,7 +1207,7 @@ class App:
                 if home.navigate(tab, self.tab == tab):
                     self.navigate(tab)
         imgui.separator()
-        if home.navigate(home.HELP, self.tab == home.HELP):
+        if not short and home.navigate(home.HELP, self.tab == home.HELP):
             self.navigate(home.HELP)
         imgui.pop_style_var(2 if compact else 1)
         imgui.set_cursor_pos_y(max(imgui.get_cursor_pos_y(), height - imgui.get_frame_height_with_spacing() - 9))
@@ -1128,17 +1217,17 @@ class App:
         from imgui_bundle import imgui
         from . import panels, theme
 
-        if self.tab in ('Home', 'Overview'):
-            panels.draw(self)
-            return
-        theme.heading(panels.home.title(self.tab), title_font)
-        imgui.spacing()
-        if self.tab not in ('Live overlay', 'Radio over time') and self.result is not None and self.result.synthetic:
-            from walkthrough.demo import LABEL
-
-            imgui.text_colored(theme.ACCENT, LABEL)
+        if self.tab not in ('Home', 'Overview'):
+            theme.heading(panels.home.title(self.tab), title_font)
             imgui.spacing()
+            if self.tab not in ('Live overlay', 'Radio over time') and self.result is not None and self.result.synthetic:
+                imgui.text_colored(theme.ACCENT, 'Demo recording')
+                imgui.spacing()
         panels.draw(self)
+        if self.anonymize and self.tab in ('Home', 'Sessions'):
+            from walkthrough.findings import ANONYMOUS_COMPARISON
+
+            imgui.text_wrapped(ANONYMOUS_COMPARISON)
 
     def _status(self):
         from imgui_bundle import imgui
@@ -1149,19 +1238,24 @@ class App:
             width = max(1, imgui.get_content_region_avail().x - imgui.get_font_size() * 10)
             queued = ' - the dropped file opens next' if self.queued is not None and not self.room_check else ''
             imgui.progress_bar(self.fraction, (width, 0), self.status + queued)
+            if self._clear_started:
+                return
             imgui.same_line()
             imgui.begin_disabled(self.cancel.is_set())
             if imgui.button('Cancel'):
-                self.cancel.set()
-                self.status = 'Cancelling...'
+                self._cancel_job()
             imgui.end_disabled()
-        elif self.tab == 'Home' and not self.error and self.status in ('Ready', 'Reports ready'):
+        elif self.tab == 'Home' and not self.error and self.status in (
+                'Ready', 'Reports ready', 'Radio history ready', 'No channel readings found'):
             from .home import footer
             footer(self)
         else:
             warning = self.result is not None and self.status == self.result.room_note
             color = theme.WARN if warning else theme.GOOD
-            imgui.text_colored(theme.BAD if self.error else color, self.status.split('\n')[0])
+            line = self.status.split('\n')[0]
+            if imgui.calc_text_size(line).x > imgui.get_content_region_avail().x and '. ' in line:
+                line = line.partition('. ')[0] + '.'
+            imgui.text_colored(theme.BAD if self.error else color, line)
             if self.error or warning or self.status.startswith(('PNG', 'Clip ')):
                 if imgui.is_item_hovered():
                     imgui.set_tooltip(self.status)
@@ -1254,8 +1348,9 @@ def _run_window(app, screenshots=None, *, smoke=False, capture_scale=1, capture_
             app.wake()  # draw the new status at once; the redraw hook does not chain drops
 
         glfw.set_drop_callback(window, drop)
+        start_history = not smoke
 
-        def frame(save_to=None):
+        def draw_frame(save_to):
             renderer.process_inputs()
             imgui.new_frame()
             app.render(title)
@@ -1271,7 +1366,18 @@ def _run_window(app, screenshots=None, *, smoke=False, capture_scale=1, capture_
                 raise RuntimeError(f'{app.tab} did not produce draw data.')
             if save_to is not None:
                 _save_frame(save_to, width, height)
+
+        def frame(save_to=None):
+            nonlocal start_history
+            app._frame_done.clear()
+            try:
+                draw_frame(save_to)
+            finally:
+                app._frame_done.set()
             glfw.swap_buffers(window)
+            if start_history:
+                start_history = False
+                app.start_radio_update(background=True)
 
         if smoke:
             if screenshots is not None:

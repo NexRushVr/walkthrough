@@ -131,8 +131,8 @@ class PanelData:
         return [
             (serial, row['receiver'] or '-', f'{row["received"]:,}',
              f'{row["missing"]:,}' if row['missing'] is not None else '-',
-             _percentage(row.get('missing_pct')) if row.get('motion_measured', True) else 'Not measured',
-             _percentage(loss_map.exchange_percentage(row)),
+             loss_map.display_percentage(row.get('missing_pct')) if row.get('motion_measured', True) else 'Not measured',
+             loss_map.display_percentage(loss_map.exchange_percentage(row), exchange=True),
              sum(int(cell[4]) for cell in row['floor_cells']) if row.get('motion_measured', True) else '-')
             for serial, row in self.radio['devices'].items()
         ]
@@ -168,7 +168,9 @@ class PanelData:
 
     @cached_property
     def default_wireless(self):
-        lead = loss_map.most_missing(self.radio)
+        lead = self.cards['Wireless'].device
+        if not lead or loss_map.exchange_percentage(self.radio['devices'].get(lead, {})) is None:
+            lead = loss_map.most_missing(self.radio)
         return self.wireless_names.index(lead) if lead else 0
 
     @cached_property
@@ -223,10 +225,6 @@ def _number(value, unit='', digits=1):
     return f'{value:.{digits}f}{unit}' if value is not None else '-'
 
 
-def _percentage(value):
-    return f'{value:.2f}%' if loss_map.percentage(value) is not None else 'Unavailable'
-
-
 def _facts(facts):
     k = theme.scale()
     width = max(1, imgui.get_content_region_avail().x)
@@ -276,10 +274,10 @@ def _answer(app, result):
     if result.device:
         imgui.align_text_to_frame_padding()
         tips.text(f'{result.device}     {result.placement}')
-        if imgui.get_content_region_avail().x > 600*k:
-            imgui.same_line()
-        if tips.button('Check tracker placement'):
-            app.navigate('Body')
+        if result.device in app.data.body['devices']:
+            theme.continue_row('Check tracker placement', button=True)
+            if tips.button('Check tracker placement'):
+                app.show_placement(result.device)
     _facts(result.facts)
     for heading, text in [('What this means', result.meaning), ('What to try', result.attempt)]:
         imgui.spacing()
@@ -306,6 +304,41 @@ def _answer(app, result):
     _guide(app, 'Tracking')
 
 
+def _reflection_file(app):
+    imgui.begin_disabled(app.busy or app.dialog is not None)
+    if tips.button('Choose reflections file'):
+        app.pick_reflections()
+    if app.reflections:
+        theme.continue_row('Remove selected file', button=True)
+        if tips.button('Remove selected file'):
+            app.reflections = None
+            app.wake()
+    imgui.end_disabled()
+    if app.reflections:
+        label = 'Selected file' if app.anonymize or app.capturing else app.reflections.name
+        tips.text(f'{label} will be used for new recordings until you remove it.')
+
+
+def _clear_analyses(app):
+    title = 'Clear all saved analyses?'
+    if tips.button('Clear saved analyses'):
+        imgui.open_popup(title)
+    if not imgui.is_popup_open(title):
+        return
+    imgui.set_next_window_size((min(440 * theme.scale(), imgui.get_io().display_size.x * .9), 0))
+    visible, _ = imgui.begin_popup_modal(title, flags=imgui.WindowFlags_.always_auto_resize)
+    if visible:
+        tips.text('Your recordings and finished reports will stay on this PC. '
+                  'Opening a recording again may take longer.')
+        if tips.button('Keep analyses'):
+            imgui.close_current_popup()
+        theme.continue_row('Clear saved analyses', button=True)
+        if tips.button('Clear saved analyses##confirm'):
+            imgui.close_current_popup()
+            app.clear_analyses()
+        imgui.end_popup()
+
+
 def _setup(app):
     imgui.begin_disabled(app.busy or app.dialog is not None)
     if tips.button('Try the demo'):
@@ -325,8 +358,7 @@ def _setup(app):
         imgui.same_line()
     if imgui.radio_button('Re-run from scratch', not app.use_saved):
         app.choose_use_saved(False)
-    if tips.button('Clear saved analyses'):
-        app.clear_analyses()
+    _clear_analyses(app)
     tips.text('Saved analyses include private tracking data, even for anonymous reports. '
                        'Re-running skips both reading and saving.')
     priorities = replay.REPLAY_PRIORITIES
@@ -338,16 +370,13 @@ def _setup(app):
     tips.text('Background gives other apps priority. Fast gives replay more CPU time when busy.')
     if tips.button('Choose scratch folder'):
         app.pick_scratch()
-    if tips.button('Choose reflections JSON'):
-        app.pick_reflections()
+    _reflection_file(app)
     tips.text('Scratch folder selected' if app.anonymize or app.capturing else f'Temporary files: {app.scratch}')
     imgui.end_disabled()
     if app.tool_info and not (app.tool_note or app.tool_warning):
         tips.text(app.tool_info)
     elif app.lhtool and not app.tool_info:
         tips.text('Replay tool selected' if app.anonymize else f'Replay tool: {app.lhtool}')
-    if app.reflections:
-        tips.text('Reflections selected' if app.anonymize else f'Reflections for next run: {app.reflections.name}')
 
 
 def _replay_warnings(app):
@@ -374,17 +403,22 @@ def _header(label, short):
 
 
 def overview(app):
+    from .sessions import pending_placements, rebuild_placements
+
     data = app.data
     k = theme.scale()
     width = imgui.get_content_region_avail().x
     theme.heading('Overview', theme.emphasis())
-    if data and width > 640*k:
+    if data and app.result.synthetic:
+        theme.continue_row('Demo recording')
+        tips.colored(theme.ACCENT, 'Demo recording')
+    elif data and width > 640*k:
         imgui.same_line()
         name = str(data.body.get('recording') or 'Recording')
         if imgui.calc_text_size(name).x > width - 340*k:
             name = 'Recording'
         tips.colored(theme.ACCENT, name + '   /   Replay')
-    if width > 350*k:
+    if width > (520 if data and app.result.synthetic else 350)*k:
         imgui.same_line(imgui.get_cursor_pos_x() + width - 172*k)
     imgui.begin_disabled(app.busy or app.dialog is not None)
     if tips.button('Open recording', (172*k, 36*k)):
@@ -392,10 +426,15 @@ def overview(app):
         app.wake()
     imgui.end_disabled()
     imgui.separator()
+    if data and pending_placements(app):
+        rebuild_placements(app)
+        return
     if data:
         result = data.cards['Tracking']
         _answer(app, result)
-        for note in (result.warning, app.result.room_note, *data.warnings):
+        # The full clip warning is already pinned below the page.
+        room_note = None if app.result.room_note == replay.CLIP_ROOM_NOTE else app.result.room_note
+        for note in (result.warning, room_note, *data.warnings):
             if note:
                 imgui.push_style_color(imgui.Col_.text, theme.WARN)
                 tips.text(note)
@@ -417,7 +456,7 @@ def overview(app):
             app.navigate('Base station details')
         if _header('Details   /   Other checks, recording length and devices', 'Details   /   Recording'):
             _details(app)
-    else:
+    elif not app.checking_recording:
         tips.text('Open a bug-report ZIP with its recording and room map, or drop a recording with '
                            'roommap.json. For a recording alone, Walkthrough may use the current room map.')
     expert = not data or _header('Expert   /   Recording clocks and replay settings', 'Expert   /   Replay settings')
@@ -454,25 +493,33 @@ def _details(app):
             if imgui.get_content_region_avail().x >= 440*theme.scale():
                 imgui.same_line()
             if tips.button('Check tracker placement'):
-                app.open_report(role_link)
-                app.wake()
+                app.show_placement(row.device)
         imgui.pop_id()
         imgui.spacing()
+    stations = data.coverage['bases'].values()
+    seen = sum(bool(base.get('active_s')) for base in stations)
     tips.separator('Session')
     theme.table('session', ('Field', 'Value'), (
         ('Recording', data.body['recording']), ('Duration', recording_time(data.room['duration'])),
         ('Tracked devices', len(data.body['devices'])), ('Wireless devices', len(data.radio['devices'])),
-        ('Base stations', len(data.coverage['bases'])),
+        ('Base stations', f'{seen} seen, {len(stations)} in the room map' if seen < len(stations) else seen),
         ('Floor', _number(data.coverage['floor']['y_m'], ' m', 2)),
     ))
 
 
 def body(app):
-    from .sessions import placement_editor
+    from .sessions import pending_placements, placement_editor, rebuild_placements
 
-    placement_editor(app)
-    if app.data is None:  # Rebuilding the report cleared this view.
-        return
+    outdated = pending_placements(app)
+    if outdated:
+        rebuild_placements(app)
+        if app.data is None:  # Rebuilding the report cleared this view.
+            return
+    duplicate = placement_editor(app)
+    if outdated:
+        tips.separator('Previous report')
+    elif not duplicate:
+        _check_summary(app, 'Trackers')
     devices = app.data.body['devices']
     if not any(row['evidence']['pose_s'] for row in devices.values()):
         tips.text('Too few known positions to guess where you wore the trackers.')
@@ -483,7 +530,10 @@ def body(app):
         labels, warnings = placements(app.data.body)
         for warning in warnings:
             tips.colored(theme.WARN, warning)
-        theme.table('placement', ('Tracker', 'Body placement'), labels.items())
+        rows = labels.items()
+        if app.placement_device:  # Read-only reports have no editor to select the tracker.
+            rows = sorted(rows, key=lambda row: row[0] != app.placement_device)
+        theme.table('placement', ('Tracker', 'Body placement'), rows)
     if tips.header('Details   /   Placement evidence'):
         tips.text('Placement confidence is a matching score. It does not give the probability of a correct guess.')
         theme.table('roles', ('Device', 'Placement', 'Placement confidence', 'Time with a known position',
@@ -545,9 +595,6 @@ def radio(app):
     if not devices:
         tips.text('No wireless devices in this recording.')
     else:
-        interval = f"{app.data.radio['time_bin_s']:g} seconds per point"
-        tips.separator('Missing motion samples over time')
-        tips.text(interval + '. Higher means more movement measurements were missing.')
         names = app.data.wireless_names
         imgui.set_next_item_width(min(imgui.get_font_size() * 22, imgui.get_content_region_avail().x * .7))
         _, app.radio_device = tips.combo('Device', app.radio_device, names)
@@ -556,13 +603,17 @@ def radio(app):
             open_details()
         serial = names[app.radio_device]
         row = devices[serial]
-        if row.get('motion_measured', True):
-            tips.text('Missing motion samples   ' + _percentage(row.get('missing_pct')))
         value = loss_map.exchange_percentage(row)
-        tips.text('Failed radio exchanges   ' + _number(value, '%', 2) if value is not None
+        tips.text('Failed radio exchanges   ' + loss_map.display_percentage(value, exchange=True) if value is not None
                   else 'Receiver readings unavailable for this device.')
+        if row.get('motion_measured', True):
+            tips.text('Missing motion samples   ' + loss_map.display_percentage(row.get('missing_pct')))
+            tips.separator('Missing motion samples over time')
+            tips.text(f"{app.data.radio['time_bin_s']:g} seconds per point. Higher means more missing samples.")
         seconds, loss = app.data.timelines[serial]
         maximum = app.data.loss_maxima[serial]
+        if maximum is None:
+            app.wireless_plot_device = None
         if maximum is not None and implot.begin_plot('##wireless-timeline', (-1, imgui.get_font_size() * 12),
                                                      implot.Flags_.no_legend):
             try:
@@ -570,8 +621,11 @@ def radio(app):
                 implot.setup_axes('Time in recording (min:sec)', 'Missing motion samples (%)')
                 implot.setup_axis_ticks(implot.ImAxis_.x1, 0., float(end), 6,
                                         [recording_time(i * end / 5) for i in range(6)], False)
-                implot.setup_axes_limits(0, end,
-                                         0, max(1, maximum * 1.2))
+                # ImPlot remembers zoom across frames. Fit both axes on the first frame of a new series.
+                same = app.wireless_plot_device == serial
+                implot.setup_axes_limits(0, end, 0, max(1, maximum * 1.2),
+                                         implot.Cond_.once if same else implot.Cond_.always)
+                app.wireless_plot_device = serial
                 implot.set_next_line_style(theme.ACCENT, 2)
                 implot.set_next_marker_style(implot.Marker_.circle, 2)
                 implot.plot_line('Missing motion samples', seconds, loss)
@@ -648,7 +702,12 @@ def base_stations(app):
 
 
 def reflections(app):
+    tips.text('Optional reflection check. This needs a separate reflections report made for this room. '
+              'You can skip it and still check tracking.')
+    _reflection_file(app)
     layer = app.data.room['reflections'] if app.data is not None else None
+    if layer:
+        tips.separator('This recording')
     if layer and layer['note'] != 'None found. No reflections JSON supplied.':
         tips.text(layer['note'])
         theme.table('reflected', ('Layer', 'Count'), (('Fitted surfaces', layer['surface_count']),
@@ -656,9 +715,8 @@ def reflections(app):
         if tips.button('Open reflections in 3D view'):
             app.open_report('room3d.html#reflections')
             app.wake()
-    else:
-        tips.colored(theme.WARN, "Reflections haven't been checked")
-        tips.text('Choose a reflections JSON in Replay settings before opening a recording.')
+    elif layer:
+        tips.text('To check reflections, choose a file and reopen this recording.')
 
 
 def _ruler(app, clips, start, end):
@@ -797,9 +855,15 @@ def activity(app):
             app.clip_roll = tuple(values)
         tips.text('Private ZIPs include extra replay warm-up, starting at 15 s and extending back to '
                   'the recording start if needed. The entire displayed range must pass the parity check.')
-    allowed = app.result.source is not None and not (app.anonymize or app.result.synthetic)
-    if not allowed:
-        tips.text('Open the original in private mode to trim.')
+    anonymous = app.anonymize or app.result.anonymized
+    allowed = app.result.source is not None and not (anonymous or app.result.synthetic)
+    if app.result.synthetic:
+        tips.text('Trimming is available with your own recording. Open a recording to save a shorter clip.')
+    if anonymous:
+        tips.text('To trim a clip, restart Walkthrough without --anonymize. Open your original recording '
+                  'and return to Timeline.')
+    elif not app.result.synthetic and not allowed:
+        tips.text('Open the original recording to trim a clip.')
     for group, (summary, title, rows) in (('clips', problems), ('highlights', highlights)):
         if summary:
             tips.text(summary)
@@ -826,9 +890,17 @@ def activity(app):
 def share(app):
     from .sessions import pending_placements, rebuild_placements
 
+    if app.result is None:
+        tips.text('Open a recording first. Then you can save a copy with device identifiers replaced.')
+        imgui.begin_disabled(app.busy or app.dialog is not None)
+        if tips.button('Open recording'):
+            app.pick_recording()
+            app.wake()
+        imgui.end_disabled()
+        return
     tips.text('Save HTML pages and PNG images on this computer with tracker, station and receiver identifiers replaced.')
     tips.text('The pages still show room geometry and device paths. Review them before sharing.')
-    imgui.begin_disabled(app.result is None or app.busy or app.dialog is not None)
+    imgui.begin_disabled(app.busy or app.dialog is not None)
     try:
         if pending_placements(app):
             rebuild_placements(app)
@@ -891,7 +963,22 @@ TABS = {
 }
 
 
+def _check_summary(app, name):
+    check = home.timeline_check(app) if name == 'Timeline' else app.data.cards[name]
+    tips.text(f'{check.rating}   /   {check.headline}')
+    if name == 'Timeline' and check is not app.data.cards[name]:
+        saved = len(app.data.activity['clips'])
+        unit = 'clip' if saved == 1 else 'clips'
+        tips.text(f'The saved report contains {saved} {unit} using the original settings.')
+    if tips.header('What this means and what to try'):
+        tips.text(check.meaning)
+        tips.text(check.attempt)
+    _guide(app, name)
+
+
 def draw(app):
+    from .sessions import pending_placements, rebuild_placements
+
     tab = app.tab
     for index, (target, label) in enumerate(home.VIEWS.get(tab, {}).items()):
         if index:
@@ -902,17 +989,20 @@ def draw(app):
             app.navigate(target)
         if tab == target:
             imgui.pop_style_color()
-    if app.data is None and tab in {'Timeline', 'Body', 'Body map', 'Tracker map', 'Wireless loss', 'Base stations',
-                                    'Base station details', '3D room', 'Laser timing', 'Driver events'}:
+    needs_data = tab in {'Timeline', 'Body', 'Body map', 'Tracker map', 'Wireless loss', 'Base stations',
+                         'Base station details', '3D room', 'Laser timing', 'Driver events'}
+    if app.data is None and app.checking_recording and (needs_data or tab == 'Export/Share'):
+        tips.text('Your results will appear here when the replay finishes.')
+        return
+    if app.data is None and needs_data:
         tips.text('Open a recording on Home or Overview to see results.')
         return
-    if app.data and tab not in ('Home', 'Overview'):
+    # The maps group by body part and both diagnostic pages include placement labels.
+    if tab in ('Body map', 'Tracker map', 'Driver events', 'Laser timing') and pending_placements(app):
+        rebuild_placements(app)
+        return
+    if app.data and tab not in ('Home', 'Overview', 'Body'):
         for name, route in home.DESTINATIONS.items():
             if route == tab:
-                check = app.data.cards[name]
-                tips.text(f'{check.rating}   /   {check.headline}')
-                if tips.header('What this means and what to try'):
-                    tips.text(check.meaning)
-                    tips.text(check.attempt)
-                _guide(app, name)
+                _check_summary(app, name)
     TABS[tab](app)

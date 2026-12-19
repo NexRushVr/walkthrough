@@ -74,7 +74,7 @@ Compare these baseline, change and repeat reports, mapping epochs, activity note
 
 - **Inputs** — Your symptom and the suggested clips from a reviewed Timeline report.
 - **Expected output** — A choice of event to inspect and a reason.
-- **Status** — Covered by [`walkthrough trim`](timeline-and-trim.md). Choosing the event that best matches your symptom remains manual.
+- **Status** — Covered by [`python -m walkthrough trim`](timeline-and-trim.md). Choosing the event that best matches your symptom remains manual.
 
 ```text
 Which suggested clip best matches what I saw? Point to the evidence, flag any timing uncertainty and explain what I should look for when I review it.
@@ -116,7 +116,7 @@ Given a closed-file manifest, report hashes, run errors and free-space budget, p
 
 - **Inputs** — Symptom, all five report JSON files, optional sensor summaries and a trusted local cache.
 - **Expected output** — A before, during and after timeline, a competing explanation and one test.
-- **Status** — partly: see [Driver log and tracking losses](diagnostics.md#driver-log-and-tracking-losses), Wireless loss and Laser planes
+- **Status** — partly: see [Driver log and tracking interruptions](diagnostics.md#driver-log-and-tracking-losses), Wireless details and Laser planes
 
 ```text
 Read my symptom, body_roles.json, loss_map.json, occlusion_map.json, driver_log.json, light_planes.json and optional sensor stats and kept cache. Build a three-row timeline before, during and after the worst relevant loss. Compare recorded sweeps, rejected versus used light, restart and recovery bases. Report motion gaps separately using the recording windows in loss_map.json. Check mixed-case rejection reasons. Separate live display cost from tracking. Give one next check and what would disprove your lead.
@@ -156,7 +156,7 @@ From confirmed roles, coverage, paths, aligned grid data and allowed mount sketc
 
 - **Inputs** — Loss bins, wired and wireless host gaps, link logs, boundaries and activity markers.
 - **Expected output** — An exception timeline with overlaps and limits on the host-stall claim.
-- **Status** — partly: see [Wireless loss](../README.md#what-the-pages-show)
+- **Status** — partly: see [Wireless details](../README.md#what-the-pages-show)
 
 ```text
 Given loss bins, wired and wireless host gaps, sync/link/repeater logs, part boundaries and activity marks, test common stalls against one weak link. Compare matched time, place, load and heading. Return a timeline of exceptions with overlap counts. Do not diagnose a host stall from wireless data alone.
@@ -176,7 +176,7 @@ From the group sidecar, role mapping and marked log, compare member, carrier and
 
 - **Inputs** — Copied channel logs, location blocks and watch summaries.
 - **Expected output** — Matched signal and loss evidence plus one supported experiment.
-- **Status** — partly: see [Wireless loss](../README.md#what-the-pages-show) for receiver summaries
+- **Status** — partly: see [Wireless details](../README.md#what-the-pages-show) for receiver summaries
 
 ```text
 Using copied receiver channel logs, spot blocks and watch summaries, deduplicate overlapping readings. Distinguish poll failures from missing motion samples. Show day/evening exposure, off periods, relay use, two-way signal and peer comparisons. Recommend one controlled spot or channel test only if supported. No settings output or changes.
@@ -198,7 +198,7 @@ Given take notes, sync anchors, role confidence, tracking flags and available co
 
 - **Inputs** — Decoder summaries, battery and sensor tables, device modes and healthy comparison.
 - **Expected output** — The first divergence and evidence that requires more data.
-- **Status** — partly: see [Wireless loss and Laser planes](diagnostics.md) for gaps and repeated hits
+- **Status** — partly: see [Wireless details and Laser planes](diagnostics.md) for gaps and repeated hits
 
 ```text
 From raw decoder summaries, battery and sensor tables, device modes and a matched healthy window, compare motion sample rates, saturation, light lag, resets, missed turns and base identity decodes. Return the first divergent window by device, evidence of any mode change and fields that require a richer capture.

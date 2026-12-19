@@ -1,6 +1,7 @@
 """Home page, its navigation and shared verdict badges."""
 
-from functools import partial
+from dataclasses import replace
+from functools import lru_cache, partial
 
 from imgui_bundle import IM_COL32, imgui
 
@@ -63,14 +64,21 @@ PATHS = {
 }
 
 
+@lru_cache(maxsize=128)
+def _paths(label, x, y, unit):
+    # Navigation and cards use the same geometry across frames. Only cache points, never a draw list.
+    return [[imgui.ImVec2(x + (a - 12) * unit, y + (b - 12) * unit) for a, b in path]
+            for path in PATHS.get(label, ())]
+
+
 def icon(label, draw, x, y, size, color):
     label = {'Overview': 'Tracking', 'Body map': 'Trackers', '3D room': 'Room coverage',
              'Room map': 'Room coverage', 'Radio history': 'Wireless', 'Compare sessions': 'Open recording',
              'Base station details': 'Room coverage', 'Driver events': 'Timeline', 'Laser timing': 'Tracking',
              'Replay settings': 'Save a copy'}.get(label, label)
     unit = size / 24
-    for path in PATHS.get(label, []):
-        draw.add_polyline([(x + (a - 12) * unit, y + (b - 12) * unit) for a, b in path], color, 0, max(1.4, unit * 1.6))
+    for path in _paths(label, x, y, unit):
+        draw.add_polyline(path, color, 0, max(1.4, unit * 1.6))
     if label == 'Tracking':
         draw.add_circle((x, y), 5 * unit, color, thickness=1.6 * unit)
         draw.add_circle_filled((x, y), 1.8 * unit, color)
@@ -199,6 +207,8 @@ def _check(app, name, result, first, width):
     x, y = imgui.get_cursor_screen_pos()
     h = 169*k
     clicked, active = _button(name, width, h, result is not None)
+    if result is None and not imgui.is_item_visible():
+        return
     draw = imgui.get_window_draw_list()
     color = IM_COL32(*RATINGS[result.rating], 255) if first else BLUE if active else LINE
     fill = (41, 39, 36) if first else (29, 32, 41) if result else (25, 28, 36)
@@ -211,18 +221,11 @@ def _check(app, name, result, first, width):
         icon('arrow', draw, x+width-29*k, y+97*k, 18*k, color if first else MUTED)
         if active:
             details = result.headline + '\n' + result.meaning + '\n' + result.attempt
-            imgui.set_tooltip((details + '\n\n' + glossary.tooltip(name + ' ' + details)).strip())
+            tips.tooltip((details + '\n\n' + glossary.tooltip(name + ' ' + details)).strip())
     else:
         icon('lock', draw, x+width-29*k, y+42*k, 20*k, MUTED)
     font = theme.emphasis()
     draw.add_text(font, font.font_size, (x+19*k, y+84*k), INK if result else MUTED, name)
-    if first:
-        left = x+width-155*k
-        top = y+96*k
-        if left < x+30*k+_width(name, font):
-            left, top = x+83*k, y+73*k
-        icon('flag', draw, left, top, 16*k, color)
-        draw.add_text((left+12*k, top-10*k), color, 'Look here first')
     text = result.headline if result else 'Open a recording to check this'
     font = imgui.get_font()
     # Keep short messages on one line. Longer explanations remain available on focus and on the section.
@@ -238,45 +241,149 @@ def _check(app, name, result, first, width):
         app.navigate(DESTINATIONS[name])
 
 
-def draw(app):
-    k = theme.scale()
-    width = imgui.get_content_region_avail().x
-    gap = 16*k
+def _compare(app):
+    if tips.button('Did my change help?'):
+        app.advanced = True
+        app.navigate('Sessions')
+
+
+def timeline_check(app):
+    """Use the same cached groups as Timeline, without changing the saved report."""
     data = app.data
-    cards = data.cards if data else {}
-    priority = v.first(cards) if cards else None
+    check = data.cards['Timeline']
+    activity = data.activity
+    # A disconnect can give Timeline a Check even when there are no clips.
+    if not activity or not activity.get('clips') or check.rating not in (v.CHECK, v.PROBLEM):
+        return check
+    original = activity.get('pre_roll_s', 15.), activity.get('post_roll_s', 10.)
+    if app.clip_roll == original:
+        return check
+    count = len(data.clips(app.clip_roll)[0][2])
+    return replace(check, headline=f'{count} {"clip" if count == 1 else "clips"} with your current settings.')
+
+
+def _results(app, cards, priority, width):
+    from .sessions import pending_placements, rebuild_placements
+
+    k = theme.scale()
+    name = 'Demo recording' if app.result.synthetic else str(app.data.body.get('recording') or 'Recording')
+    if not app.result.synthetic and (app.anonymize or imgui.calc_text_size(name).x > width - 340*k):
+        name = 'Recording'
+    imgui.align_text_to_frame_padding()
+    tips.colored(theme.ACCENT, name)
+    theme.continue_row('Open recording', button=True)
+    imgui.begin_disabled(app.busy or app.dialog is not None)
+    if tips.button('Open recording'):
+        app.pick_recording()
+        app.wake()
+    imgui.end_disabled()
+    theme.continue_row('Live overlay (OBS)', button=True)
+    if tips.button('Live overlay (OBS)'):
+        app.navigate('Live overlay')
+    if not app.anonymize and width >= 760*k:
+        theme.continue_row('Did my change help?', button=True)
+        _compare(app)
+    imgui.separator()
+    if pending_placements(app):
+        rebuild_placements(app)
+        return True
+    lead = priority or 'Tracking'
+    result = cards[lead]
+    headline = result.headline
+    if not priority and all(card.rating == v.GOOD for card in cards.values()):
+        headline = 'All six checks look good.'
+    imgui.push_font(theme.emphasis(True))
+    tips.text(headline)
+    imgui.pop_font()
+    if lead == 'Tracking' and result.clip and result.moment is not None:
+        when = recording_time(result.moment, 2).removesuffix('.00')
+        tips.text(f'At {when}, {result.device} stopped reporting a position.')
+        if tips.button('Show on timeline'):
+            app.show_moment(result.device, result.moment)
+        if result.device in app.data.body['devices']:
+            theme.continue_row('Check placement', button=True)
+            if tips.button('Check placement'):
+                app.show_placement(result.device)
+    else:
+        label = title(DESTINATIONS[lead]) if lead != 'Reflections' else lead
+        if tips.button('View ' + label):
+            app.navigate(DESTINATIONS[lead])
+    imgui.spacing()
+    return False
+
+
+def _start(app, width, gap):
+    k = theme.scale()
+    if app.checking_recording:
+        theme.heading('Checking your recording...', theme.emphasis())
+        tips.text('Your results will appear here when the replay finishes.')
+        imgui.spacing()
+        _action(app, True, width)
+        return
     imgui.push_font(theme.emphasis(True))
     heading = 'What would you like to do?'
-    heading_width = imgui.calc_text_size(heading).x
     imgui.text_wrapped(heading)
     imgui.pop_font()
-    if not app.anonymize:
-        button_width = min(width, 205*k)
-        if heading_width + gap + button_width <= width:
-            imgui.same_line(imgui.get_cursor_pos_x() + width - button_width)
-        if tips.button('Did my change help?', (button_width, 34*k)):
-            app.advanced = True
-            app.navigate('Sessions')
-    imgui.dummy((1, 8*k))
+    theme.continue_row('Try the demo', button=True)
+    imgui.begin_disabled(app.busy or app.dialog is not None)
+    if tips.button('Try the demo'):
+        app.start_demo()
+    imgui.end_disabled()
+    if app.error:
+        tips.colored(theme.BAD, app.status)
+    else:
+        tips.text('Open an openhouse bug-report ZIP with your recording and room map.')
     columns = 2 if width >= 692*k else 1
     for i in range(2):
         if i % columns:
             imgui.same_line(spacing=gap)
         _action(app, bool(i), min(imgui.get_content_region_avail().x, (width-gap*(columns-1))/columns))
+    imgui.begin_disabled(app.busy or app.dialog is not None)
+    label = 'Save a private analysis on this PC'
+    if width >= 460*k:
+        label += ' for faster replays'
+    changed, save = imgui.checkbox(label, app.use_saved)
+    if changed:
+        app.choose_use_saved(save)
+    imgui.end_disabled()
+    if app.error:
+        tips.text('You can also drop a recording and its matching roommap.json together.')
+    if not app.anonymize:
+        imgui.dummy((1, 11*k))
+        _compare(app)
     imgui.dummy((1, 11*k))
     x, y = imgui.get_cursor_screen_pos()
     theme.heading('Recording checks', theme.emphasis())
-    if data and width > 710*k:
-        name = str(data.body.get('recording') or 'Replay')
-        if _width(name, imgui.get_font()) > width-500*k:
-            name = 'Replay'
-        imgui.get_window_draw_list().add_text((x+204*k, y+3*k), MUTED, '|    ' + name)
     if width > 540*k:
         right = x+width
         for level in (v.PROBLEM, v.CHECK, v.GOOD):
             right -= badge(imgui.get_window_draw_list(), level, right, y+13*k, right=True, small=True) + 18*k
     imgui.dummy((1, 8*k))
-    columns = min(3, max(1, int((width+gap)/(280*k+gap))))
+
+
+def draw(app):
+    k = theme.scale()
+    width = imgui.get_content_region_avail().x
+    gap = 16*k
+    cards = app.data.cards if app.data else {}
+    priority = v.first(cards) if cards else None
+    if cards:
+        timeline = timeline_check(app)
+        if timeline is not cards['Timeline']:
+            cards = dict(cards, Timeline=timeline)
+        if _results(app, cards, priority, width):
+            if not app.data:
+                return
+            priority = None
+            cards = dict(cards)
+            for section in ('Tracking', 'Trackers'):
+                cards[section] = replace(cards[section], rating=v.UNKNOWN, headline='Placements changed.',
+                                         meaning='These results are outdated.', attempt='Rebuild the report.')
+    else:
+        _start(app, width, gap)
+        if app.checking_recording:
+            return
+    columns = min(3, max(1, int((width+gap)/(248*k+gap))))
     for i, name in enumerate(v.CARDS):
         if i % columns:
             imgui.same_line(spacing=gap)
@@ -284,16 +391,17 @@ def draw(app):
             imgui.dummy((1, 1))
         card_width = min(imgui.get_content_region_avail().x, (width-gap*(columns-1))/columns)
         _check(app, name, cards.get(name), name == priority, card_width)
+    if cards and not app.anonymize and width < 760*k:
+        _compare(app)
 
 
 def footer(app):
     data = app.data
     if data:
-        result = data.cards['Tracking']
-        text = result.warning or result.headline
+        text = 'Demo recording' if app.result.synthetic else 'Recording checks'
         end = f'{recording_time(data.room.get("duration"))} replay   /   {len(data.body["devices"])} devices'
     else:
-        text, end = 'No recording open', 'You can also drop a recording or ZIP here'
+        text, end = 'No recording open', 'Drop a recording and its matching roommap.json together.'
     if imgui.get_content_region_avail().x > 40 * imgui.get_font_size():
         imgui.set_cursor_pos_x(12 + 11 * imgui.get_font_size())
     width = imgui.get_content_region_avail().x

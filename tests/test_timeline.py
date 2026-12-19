@@ -479,6 +479,28 @@ def test_parity_rejects_missing_states_counts_and_empty_overlap(tmp_path):
         trim.parity(full, full, 10, 20)
 
 
+def test_desktop_trim_checks_open_room(tmp_path, raw, monkeypatch):
+    pytest.importorskip('imgui_bundle')
+    from imgui_bundle import portable_file_dialogs
+    from test_app_smoke import wait_for_worker
+    from walkthrough.app.main import App
+
+    path, tool = raw
+    app = App(tmp_path / 'reports', tmp_path / 'scratch')
+    app.lhtool = tool
+    app.load(cli.run_all(path, tmp_path / 'original', lhtool=tool))
+    room = tmp_path / 'roommap.json'
+    data = json.loads(room.read_bytes())
+    data['rooms'][0]['bases'][0]['pose']['position'][0] = 2
+    room.write_text(json.dumps(data))
+    monkeypatch.setattr(portable_file_dialogs, 'select_folder', lambda *_: None)
+    app.pick_trim(dict(start_s=21, end_s=51), 1)
+    app.dialog_action(tmp_path)
+    wait_for_worker(app)
+    assert app.error and 'Open the recording again' in app.status
+    assert not (tmp_path / 'clip-1.zip').exists()
+
+
 def test_desktop_trim_keeps_loaded_report(tmp_path, raw, monkeypatch):
     pytest.importorskip('imgui_bundle')
     from types import SimpleNamespace
@@ -530,7 +552,8 @@ def test_export_rebuilds_timeline_and_only_trusts_stamped_labels(tmp_path, stamp
         assert 'copied page secret' not in text and 'Synthetic' not in text
         assert ('Tracker 928' in text) == stamped
         assert 'Shared session' in text
-    assert 'walkthrough trim' in (tmp_path / 'timeline.html').read_text(encoding='utf-8')
+    assert '<code>python -m walkthrough trim report.zip --clip 1 ' in (
+        tmp_path / 'timeline.html').read_text(encoding='utf-8')
 
 
 @pytest.mark.parametrize('synthetic', [False, True])

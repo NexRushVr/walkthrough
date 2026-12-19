@@ -169,6 +169,7 @@ def test_label_shaped_receiver_names_do_not_reach_the_reports(run_cli, tmp_path,
 
 @pytest.mark.parametrize('device_id', ['Tracker 834921', 'Receiver Willow'])
 def test_label_shaped_reflection_ids_are_replaced_and_survive_share(run_cli, tmp_path, monkeypatch, device_id):
+    pytest.importorskip('websocket')
     from walkthrough.app import share
 
     run, _, _ = run_cli

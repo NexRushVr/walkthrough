@@ -8,6 +8,7 @@ import numpy as np
 
 from .body_roles import frame
 from .light_planes import LH2_REQUIRED
+from .replay import interruptible
 from .report import fmt, load, lower_priority, map_svg, pct, quat_to_matrix, table, walk_voxels, write_report
 from .extract import SOB_PERIOD_TICKS
 
@@ -77,7 +78,7 @@ def carve(base, cells, occupied, floor):
     """Carve by independent endpoint voxels. Clear rays veto their crossed voxels."""
     shadow, lit = defaultdict(list), Counter()
     lit_cells = [c for c in cells if c['classification'] == 'lit']
-    for cell in lit_cells:
+    for cell in interruptible(lit_cells, 8):
         p = np.asarray(cell['centre_xyz_m'])
         # Add four off-centre rays to protect nearby bright paths from centre rounding.
         targets = np.vstack((p, p + VOXEL * .24 * np.array([[1,1,1],[-1,-1,1],[1,-1,-1],[-1,1,-1]])))
@@ -85,7 +86,7 @@ def carve(base, cells, occupied, floor):
         lit.update(crossed)
     if len(lit_cells) < 5:
         return [], [], len(lit_cells)
-    for cell in (c for c in cells if c['classification'] == 'shadow'):
+    for cell in interruptible((c for c in cells if c['classification'] == 'shadow'), 32):
         for v in walk_voxels(base, cell['centre_xyz_m'], VOXEL):
             if v not in lit and v not in occupied:
                 shadow[v].append(cell)
@@ -280,8 +281,8 @@ def ranked_stations(data, *, supported=True):
         else:
             rank, note = CLEAR, 'No low coverage found'
         label = f'Base station {base["channel"]}' if base.get('channel') else str(name).replace('Base ch ', 'Base station ')
-        rows.append((rank, i, label, note))
-    return sorted(rows)
+        rows.append(((rank, min(ratios, default=1), i), (rank, i, label, note)))
+    return [row for _, row in sorted(rows)]
 
 
 def render(data, *, short_stations=True):

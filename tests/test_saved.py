@@ -20,6 +20,34 @@ def session(tmp_path, monkeypatch):
     return source, tool
 
 
+@pytest.mark.parametrize('mode', ['fresh', 'no cache', 'upgrade'])
+def test_decoded_recording_hash(session, tmp_path, monkeypatch, mode):
+    from walkthrough import analysis
+
+    source, tool = session
+    if mode == 'upgrade':
+        run = analysis.analyze(source, tmp_path, tool, lambda *_: None, None, None, need_arrays=False)
+        run.save(None)
+        monkeypatch.setattr(replay, 'run', lambda *a, **kw: pytest.fail('unexpected replay'))
+    build = extract.build
+
+    def swap(path, result, cancel, decoded=None):
+        data = decoded() if decoded else extract.decode(path, cancel)
+        original, info = path.read_bytes(), path.stat()
+        try:
+            path.write_bytes(original.replace(b'controller', b'Controller'))
+            return build(path, result, cancel, lambda: data)
+        finally:
+            path.write_bytes(original)
+            os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+    monkeypatch.setattr(extract, 'build', swap)
+    out = tmp_path / 'report'
+    with pytest.raises(replay.InputError, match='changed'):
+        cli.run_all(source, out, lhtool=tool, scratch_dir=tmp_path, no_cache=mode == 'no cache')
+    assert not out.exists()
+
+
 def published(out):
     assert {path.name for path in out.iterdir()} == set(cli.OUTPUT_FILES)
     return {name: (out / name).read_bytes() for name in cli.OUTPUT_FILES}

@@ -73,10 +73,16 @@ def replay_key(recording, room, tool, executable, options, anonymize):
 
 def verify_replay(identity, inputs, tool, options, anonymize, cancel=None):
     """Recompute the entire key, including the tool's adjacent release metadata."""
-    current = replay_key(extract.sha256(inputs.recording, cancel), extract.sha256(inputs.room, cancel),
-                         tool, extract.sha256(tool, cancel), options, anonymize)
+    try:
+        # The decoder and replay read separately. Catch a replacement even if the original bytes returned.
+        if inputs.recording_signature and replay.file_signature(inputs.recording.stat()) != inputs.recording_signature:
+            raise replay.InputError(replay.INPUT_CHANGED)
+        current = replay_key(extract.sha256(inputs.recording, cancel), extract.sha256(inputs.room, cancel),
+                             tool, extract.sha256(tool, cancel), options, anonymize)
+    except OSError as error:
+        raise replay.InputError(replay.INPUT_CHANGED) from error
     if current != identity:
-        raise replay.InputError('The recording, room map or replay tool changed. Run the analysis again.')
+        raise replay.InputError(replay.INPUT_CHANGED)
 
 
 @contextmanager

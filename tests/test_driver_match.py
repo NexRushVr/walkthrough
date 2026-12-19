@@ -431,14 +431,15 @@ def stages_for(replay, tmp_path, source, tool=None, anonymize=False, **kwargs):
 
 
 GUESS = 'Your SteamVR driver is 1.2.3 (1a2b3c4); guessing the recording was made with it.'
-HELP = ('Browse to the lhtool.exe built with it, or set OPENHOUSE_HOME to a folder that has apps\\lhtool.exe '
+HELP = ('Select the lhtool.exe built with it, or set OPENHOUSE_HOME to a folder that has apps\\lhtool.exe '
         'and the BUILD.json or VERSION.txt from that build.')
 NO_MATCH = f'Your SteamVR driver is 1.2.3 (1a2b3c4). No lhtool.exe from that build was found. {HELP}'
 NO_VERSION = ('Your SteamVR driver is 1.2.3 (1a2b3c4). This lhtool has no version file, so Walkthrough cannot tell '
               'whether it matches your driver. Put the BUILD.json or VERSION.txt from the same build beside '
               'lhtool.exe, or in the folder above its apps folder.')
 NO_TOOL = ('Your SteamVR driver is 1.2.3 (1a2b3c4). No lhtool.exe was found. ' + HELP +
-           ' Extract a matching or newer Windows release ZIP and select apps\\lhtool.exe with --lhtool or Browse. '
+           ' Extract a matching or newer Windows release ZIP and select apps\\lhtool.exe '
+           'with --lhtool or use Advanced > Replay settings > Choose replay tool... '
            'https://github.com/YusufOzmen01/openhouse/releases')
 
 
@@ -829,7 +830,7 @@ def test_mcp_wording_for_the_driver_help(replay):
 
     for text in (NO_MATCH, NO_TOOL, NO_VERSION):
         worded = mcp_server._wording(text.replace(' (1a2b3c4)', ''), 'preflight')
-        assert 'Browse' not in worded and 'OPENHOUSE_HOME' not in worded and '\\' not in worded
+        assert 'Choose replay tool' not in worded and 'OPENHOUSE_HOME' not in worded and '\\' not in worded
         assert mcp_server._public(worded)
     worded = mcp_server._wording(NO_MATCH.replace(' (1a2b3c4)', ''), 'preflight')
     assert worded.endswith('restart it with --lhtool set to the lhtool.exe built with it, with the BUILD.json or '

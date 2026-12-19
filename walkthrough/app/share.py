@@ -77,7 +77,7 @@ def close_views_in_background():
 def open_page(page, scratch, anchor=''):
     edge = find_edge()
     if edge is None:
-        raise FileNotFoundError(f'Edge is unavailable. The HTML report is at {page}.')
+        raise safety.MissingEdge(page.name)
     close_views_in_background()  # earlier views, never on the UI thread
     # Made like every other work folder, then released: Edge owns it while the window is open.
     folder = TemporaryFolder(prefix='edge-view-', dir=scratch, delete=False)
@@ -218,7 +218,7 @@ def _render_pngs(edge, staging, scratch, on_progress, cancel):
 
 def export(result, parent, scratch, on_progress=lambda *_: None, cancel=None):
     load_report_set(result.out, pages=HTML)
-    parent = replay._scratch_location(parent)
+    out = destination(parent, 'Walkthrough-share-')
     scratch = replay._scratch_location(scratch)
     scratch.mkdir(parents=True, exist_ok=True)
     on_progress('Replacing identifiers', .15)
@@ -236,7 +236,10 @@ def export(result, parent, scratch, on_progress=lambda *_: None, cancel=None):
         label = demo.LABEL if result.synthetic else 'Shared session'
         # Every page is rebuilt from the checked data, the demo's Timeline included.
         anonymize.apply(staging, result.share_labels or {}, shared_recording=label)
-        cli._write_index(staging / 'index.html', label, note=replay.SAVED_ROOM_NOTE if result.room_note else None)
+        room_note = result.room_note
+        if room_note and room_note != replay.CLIP_ROOM_NOTE:
+            room_note = replay.SAVED_ROOM_NOTE
+        cli._write_index(staging / 'index.html', label, note=room_note)
         if result.synthetic:
             demo.fit_body_table(staging)
         # Never trust the flag alone: a page copied in from another run must not carry identifiers out.
@@ -258,7 +261,6 @@ def export(result, parent, scratch, on_progress=lambda *_: None, cancel=None):
             note = 'PNGs skipped because Microsoft Edge is unavailable.'
 
         on_progress('Writing share bundle', .98)
-        out = destination(parent, 'Walkthrough-share-')
         with staged_output(out, cancel) as bundle:
             bundle.mkdir()
             for source in [*(staging / name for name in HTML), *images]:

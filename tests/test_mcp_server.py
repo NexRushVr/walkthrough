@@ -540,6 +540,7 @@ def test_anonymous_reads_match_the_cli_anonymizer(tmp_path, monkeypatch):
     shared = root / 'shared'
     cli.run_all(source, private, scratch_dir=tmp_path, lhtool=tool)
     cli.run_all(source, shared, True, scratch_dir=tmp_path, lhtool=tool)
+    files = snapshot(root)
     # A label forged only in the Timeline breaks its digest, so the anonymizer replaces it.
     path = shared / 'timeline.json'
     path.write_bytes(path.read_bytes().replace(b'"Tracker 1"', b'"Tracker 777777"'))
@@ -551,7 +552,6 @@ def test_anonymous_reads_match_the_cli_anonymizer(tmp_path, monkeypatch):
             shutil.copyfile(folder / f'{stem}.json', copy / f'{stem}.json')
         anonymize.apply(copy, {}, shared_recording='Shared session')
         expected[folder.name] = {stem: json.loads((copy / f'{stem}.json').read_bytes()) for stem in report.DATA_STEMS}
-    files = snapshot(root)
 
     async def exercise():
         async with client(root) as (_, call):
@@ -562,9 +562,22 @@ def test_anonymous_reads_match_the_cli_anonymizer(tmp_path, monkeypatch):
             body = expected['private']['body_roles']
             alias = next(iter(body['devices']))
             assert alias not in DEVICES
+            assert 'changed or is damaged' in await call('compare_sessions', error=True, a='private', b='shared',
+                                                         mappings=[f'A:{alias}=B:{alias}'])
+            timeline = shared / 'timeline.json'
+            timeline.write_bytes(files[timeline])
             # Confirmed aliases are the ones get_section shows; the comparison runs on the private sets.
             result = await call('compare_sessions', a='private', b='shared', mappings=[f'A:{alias}=B:{alias}'])
             assert len(result['pairs']) == 1 and result['pairs'][0]['device'] not in DEVICES
+            # Damaged readings can still be read, but never decide a comparison.
+            path = shared / 'loss_map.json'
+            original = path.read_bytes()
+            path.write_bytes(original.replace(b'"received":0', b'"received":1', 1))
+            assert path.read_bytes() != original
+            assert await call('get_section', report='shared', section='loss_map')
+            assert 'changed or is damaged' in await call('compare_sessions', error=True, a='private', b='shared',
+                                                         mappings=[f'A:{alias}=B:{alias}'])
+            path.write_bytes(original)
         async with client(root, '--show-identifiers') as (_, call):
             body = await call('get_section', report='private', section='body_roles')
             assert body == json.loads((private / 'body_roles.json').read_bytes())
@@ -929,7 +942,8 @@ def test_radio_summary_reads_the_saved_history_only(tmp_path, private):
             settings.parent.mkdir()
             settings.mkdir()  # a folder where the file should be: opening it fails like a permission error
             unreadable = await call('radio_summary')
-            assert unreadable['split_reasons']['day'] == "openhouse's channel settings could not be read, so there is no suggestion."
+            assert unreadable['split_reasons']['day'] == (
+                'The openhouse channel settings could not be read, so there is no suggestion.')
             assert unreadable['readings'] == 10
             settings.rmdir()
             receivers = data['receivers']

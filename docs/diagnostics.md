@@ -11,20 +11,30 @@ the onset of a loss. In a controlled replay with only the scale file restored, t
 duration closely matched the live duration. The isolated run showed a longer loss.
 Keep the resource policy the same when comparing runs and use the live log for live timing.
 
-## What went wrong?
+## Which interruption should I check?
 
-Overview and the index show the longest completed replay loss first when available.
-Use **See evidence** to open its row. Follow the device link to check a guessed role.
-Only the demo supplies confirmed foot placements. The summary shows representative
-rows. Use the full pages for other devices or shorter episodes.
+Start with the headline in `index.html` or **Overview** in the app. Both give priority
+to repeated interruptions on the same device or one lasting at least one second.
+Among those, the longest comes first. Choose **Show on timeline** to find it.
 
-- **Finding** identifies a measured event or pattern. Check its clock and try the suggested test.
-- **No finding** applies only to the named check. Other devices, times or unmeasured signals can differ.
-- **Insufficient evidence** means a check lacks usable data or a pattern is ambiguous.
-  A missing count stays unknown.
+Choose **Details > Show what happened**. The replay row shows the
+longest completed interruption, which can be on another tracker. For example,
+two quarter-second drops on one foot can lead the overview while a single
+three-quarter-second drop on the other foot appears in Details.
 
-Open **Wireless loss** for sample counts and rates. The summary gives no wireless
-verdict. Motion loss divides missing samples by received plus missing samples.
+Choose **Check tracker placement** to check a guess against what you wore.
+The demo has confirmed placements. For your own recording, use **Trackers**,
+pick the tracker and body part, then choose **Save placement privately**.
+See [how to use your saved placements](sessions.md#did-my-change-help).
+
+The rows in **Details** use three labels.
+
+- **Worth checking** marks a measured event or pattern. Check its time and try the suggested test.
+- **No issue detected** applies only to that check. Other devices or times can differ.
+- **Can't tell from this recording** means there is too little data or the pattern is unclear.
+
+Open **Wireless details** in the report or **Wireless** in the app for sample counts and rates.
+Motion loss divides missing samples by received plus missing samples.
 A gap belongs to the bin where the next sample arrived, so it can start before
 the displayed window. A zero rate does not establish continuous reception.
 Radio loss divides failed exchanges by attempted exchanges in each link window.

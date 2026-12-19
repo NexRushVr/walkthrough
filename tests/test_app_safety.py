@@ -53,6 +53,9 @@ def wait(app, ready=None):
         sleep(.01)
 
 
+_button = imgui.button  # tests replace imgui.button
+
+
 @contextmanager
 def frames(app, size=(1200, 735), scale=1):
     context = imgui.create_context()
@@ -73,6 +76,13 @@ def frames(app, size=(1200, 735), scale=1):
             assert imgui.get_draw_data().total_vtx_count > 0
 
         yield render
+        # imgui_bundle's duplicate ID check outlives a context and compares only frame numbers. Move it past frame 1,
+        # or the next context's first frame can look like a second copy of this one.
+        imgui.new_frame()
+        imgui.begin('end of test context')
+        _button('end of test context')
+        imgui.end()
+        imgui.end_frame()
     finally:
         implot.destroy_context(plots)
         imgui.destroy_context(context)
@@ -381,6 +391,40 @@ def test_log_limits_and_unavailable_disk(app, monkeypatch):
     monkeypatch.setattr(safety, 'folder', broken)
     app.open_details()
     assert app.error and SECRET not in app.status
+
+
+def test_desktop_install_steps():
+    readme = (Path(__file__).parents[1] / 'README.md').read_text(encoding='ascii')
+    quick = readme.split('## Try the synthetic demo')[0]
+    desktop = readme.split('## Desktop app (optional)')[1]
+    for section in (quick, desktop):
+        assert '64-bit Python 3.12' in section and '3.10 to 3.12' in section
+    assert '3.10 or later' in quick
+    assert 'py -3.12 -m pip install ".[app]"' in desktop and 'py -3.12 -m walkthrough.app' in desktop
+
+
+@pytest.mark.parametrize('module', ['imgui_bundle', 'glfw', 'OpenGL', 'PIL', 'websocket', 'numpy'])
+def test_missing_desktop_package(app, monkeypatch, module):
+    error = ModuleNotFoundError(r'D:\zqprivate', name=module)
+    messages = []
+    monkeypatch.setattr(safety, '_message_box', lambda message=safety.FATAL: messages.append(message))
+    safety.Hooks().fatal(type(error), error, None)
+    for hint in (messages[0], safety.failure('report', error)):
+        assert 'python -m pip install ".[app]"' in hint and 'zqprivate' not in hint
+
+
+@pytest.mark.parametrize('page, expected', [('index.html', 'index.html'),
+                                            ('driver_log.html#replay-loss-0', 'driver_log.html'),
+                                            ('zqprivate.html', 'index.html')])
+def test_missing_edge_names_only_the_page(app, monkeypatch, page, expected):
+    from walkthrough.app import share
+
+    monkeypatch.setattr(share, 'find_edge', lambda: None)
+    app.anonymize = True
+    app.result = SimpleNamespace(out=Path(r'D:\zqprivate'))
+    app.open_report(page)
+    assert app.error and 'Edge' in app.status and expected in app.status
+    assert 'zqprivate' not in app.status and '#' not in app.status
 
 
 @pytest.mark.parametrize('startup', [False, True])
@@ -1237,6 +1281,111 @@ def test_about_creates_the_start_menu_shortcut_after_confirming(app, tmp_path, m
         assert (programs / shell.SHORTCUT).read_bytes() == b'someone else'
     else:
         assert app.shortcut_note.startswith('Added Walkthrough') and len(written) == 1
+
+
+@pytest.mark.parametrize('kind', ['analyses', 'history'])
+@pytest.mark.parametrize('early', [True, False])
+def test_clear_only_offers_cancel_before_delete(app, monkeypatch, kind, early):
+    from walkthrough import radio_history, saved
+
+    started, release = Event(), Event()
+    deleted = []
+    buttons = []
+    run = app._run_task
+
+    def hold():
+        started.set()
+        assert release.wait(10)
+
+    def pause(*args):
+        if early:
+            hold()
+        return run(*args)
+
+    def clear():
+        deleted.append(True)
+        if not early:
+            hold()
+        return True
+
+    monkeypatch.setattr(saved, 'clear', clear)
+    monkeypatch.setattr(radio_history, 'clear_history', clear)
+    monkeypatch.setattr(app, '_run_task', pause)
+    button = imgui.button
+
+    def observe(label, *args, **kwargs):
+        buttons.append(label)
+        return button(label, *args, **kwargs)
+
+    app.navigate('Replay settings' if kind == 'analyses' else 'Radio over time')
+    with frames(app) as render:
+        if kind == 'analyses':
+            app.clear_analyses()
+        else:
+            radio.clear(app)
+        try:
+            assert started.wait(5)
+            if early:
+                press(render, 'Cancel')
+            else:
+                monkeypatch.setattr(imgui, 'button', observe)
+                render()
+                app.draw_failures['status'] = 2  # The fallback status bar has its own Cancel button.
+                render()
+                assert app.draw_failures.pop('status') == 2
+        finally:
+            release.set()
+            wait(app)
+    assert not app.draw_failures and 'Cancel' not in buttons
+    assert deleted == ([] if early else [True])
+    assert app.status == 'Cancelled' if early else 'cleared' in app.status
+
+
+@pytest.mark.parametrize('blocked_by', ['picker', 'worker'])
+def test_start_refuses_a_second_foreground_job(app, monkeypatch, blocked_by):
+    started = []
+    monkeypatch.setattr(desktop, 'Thread', lambda **kwargs: SimpleNamespace(start=lambda: started.append(True)))
+    if blocked_by == 'picker':
+        app.dialog = object()
+    else:
+        app._start(None, keep_result=True)
+        started.clear()
+    original = app.worker
+    app.cancel.set()
+    try:
+        app._start(None, area='radio')
+        assert not started and app.worker is original and app.cancel.is_set()
+    finally:
+        app.worker = None
+
+
+def test_picker_disables_radio_options(app, monkeypatch):
+    from walkthrough.app import tips
+
+    app.navigate('Radio over time')
+    app.radio.view = radio.demo_view(False)
+    picker = SimpleNamespace(done=False, ready=lambda _: picker.done, result=lambda: 'clips')
+    app.dialog = picker
+    app.dialog_action = lambda path: app._start(lambda *_: ('trimmed', 'Clip ready'), area='clip')
+    levels = {}
+    combo = tips.combo
+
+    def observe(label, *args, **kwargs):
+        levels[label] = imgui.get_style().alpha
+        result = combo(label, *args, **kwargs)
+        # Even a late change from a control that was already active must not start another job.
+        return (True, 1) if label == 'Timeline bins' else result
+
+    monkeypatch.setattr(tips, 'combo', observe)
+    with frames(app) as render:
+        render()
+        alpha = imgui.get_style().alpha
+    assert not app.draw_failures
+    assert levels['Timeline bins'] < alpha
+    assert not app.busy and app.radio.bins == 0
+    picker.done = True
+    wait(app)
+    assert app.status == 'Clip ready' and not app.error
 
 
 def test_failed_shortcut_shows_only_the_fixed_message(app, tmp_path, monkeypatch):

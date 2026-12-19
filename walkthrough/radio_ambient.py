@@ -18,7 +18,7 @@ GUIDE = (
     'scan tool. Walkthrough reads the saved file.',
     'Use the computer clock. Note the date and six local times in order. Start with the source off, turn it on '
     'with traffic, turn it off, repeat on and off, then note the end. Keep each phase long enough for several scans.',
-    'Import the scan JSONL into Radio over time. Select the receiver and enter those times and expected frequencies '
+    'Open Advanced > Radio history and import the scan JSONL. Select the receiver and enter the times and frequencies '
     'under Check the scan readings. Run the check in the private app. Use six HH:MM:SS times separated by spaces.',
     f'Each phase needs at least {MIN_SCANS} scans. Each selected channel must rise by at least {RISE_DB} dB '
     'in both on phases compared with both adjacent off phases, using medians. A pass checks response only. '
@@ -207,7 +207,7 @@ def _overlap(scans, baseline, reports):
     """Match driver windows (end - 30 s, end] before coarser display or anonymous aggregation."""
     times = [row['time'] for row in scans]
     losses, sync = ([], []), ([], [])
-    for report in reports:
+    for report in replay.interruptible(reports):
         end = report['time']
         rows = scans[bisect_right(times, end - timedelta(seconds=30)):bisect_right(times, end)]
         if not rows:
@@ -257,7 +257,7 @@ def maps(events, names, *, anonymous=False, minutes=None, morning=time(6), eveni
     for serial, events_for_receiver in sorted(receivers.items()):
         bins, misses = [[] for _ in columns], [0] * width
         scans = []
-        for event in sorted(events_for_receiver, key=lambda e: e['time']):
+        for event in replay.interruptible(sorted(events_for_receiver, key=lambda e: e['time'])):
             i = column(event['time'])
             if 0 <= i < width:
                 if event['type'] == 'miss':
@@ -266,7 +266,7 @@ def maps(events, names, *, anonymous=False, minutes=None, morning=time(6), eveni
                     bins[i].append(event['rssi_dbm'])
                     scans.append(event)
         baseline, deltas = {}, []
-        for freq in map(str, history.FREQUENCIES):
+        for freq in replay.interruptible(map(str, history.FREQUENCIES), 1):
             if scans:
                 baseline[freq] = median(row['rssi_dbm'][freq] for row in scans)
             deltas.append([median(sample[freq] for sample in group) - baseline[freq] if group else None

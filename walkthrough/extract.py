@@ -5,6 +5,7 @@ import bisect
 import collections
 from collections import defaultdict
 from contextlib import contextmanager
+import gzip
 import hashlib
 import json
 import math
@@ -456,30 +457,63 @@ def read_poses(trace, t0, devices, n, *, changes=None, cancel=None):
     return pos, quat, kind
 
 
-def room_data(room_path, stdout):
-    with room_path.open(encoding='utf-8') as f:
-        rooms = json.load(f).get('rooms', [])
+# Labels used by openhouse for Lighthouse 2 and stock Lighthouse 1.
+CHANNELS = [str(n) for n in range(1, 17)] + ['A', 'b', 'c']
+CHANNEL_NAMES = {name.lower(): name for name in CHANNELS}
+
+
+def station_id(value):
+    if isinstance(value, int):
+        return value
+    return int(value.upper().removeprefix('LHB-'), 16)
+
+
+def select_room(room_map, events):
+    """Use the stations heard during replay, then the paired stations, in both reports and video."""
+    rooms = [room for room in room_map.get('rooms', []) if room.get('bases')]
     if not rooms:
-        raise ValueError('The replay roommap.json contains no solved rooms.')
-    room = max(rooms, key=lambda item: len(item.get('bases', [])))
-    stations = sorted(({'name': 'LHB-%08X' % base['serial'],
+        raise ValueError('No solved room in the recording. Include its matching room map.')
+    channels = {}
+    for line in events:
+        if '"channel"' in line and '"base"' in line:
+            event = json.loads(line)
+            channel = CHANNEL_NAMES.get(str(event.get('channel')).strip().lower())
+            if channel and event.get('base') is not None:
+                channels[station_id(event['base'])] = channel
+    known = {station_id(b['serial']) for b in room_map.get('bluetooth', [])}
+
+    def score(room):
+        keys = {station_id(b['serial']) for b in room['bases']}
+        return len(keys & channels.keys()), len(keys & known), room.get('updated', 0), len(keys)
+
+    def layout(room):
+        return {station_id(b['serial']): (b['pose']['position'], quat_to_matrix(b['pose']['orientation']).tolist())
+                for b in room['bases']}
+
+    room = max(rooms, key=score)
+    # Recency breaks display ties but cannot establish which layout was used. Maps often keep older layouts of the
+    # same stations, so name the tied layouts: two recordings with the same ones make the same choice.
+    tied = {json.dumps(sorted(layout(other).items())) for other in rooms if score(other)[:2] == score(room)[:2]}
+    ambiguous = hashlib.sha256('\n'.join(sorted(tied)).encode()).hexdigest() if len(tied) > 1 else None
+    return room, channels, known, ambiguous
+
+
+def room_data(room_path, stdout):
+    with room_path.open(encoding='utf-8') as f, open_text(stdout) as events:
+        room, channels, _, ambiguous = select_room(json.load(f), events)
+    stations = sorted(({'name': 'LHB-%08X' % station_id(base['serial']),
                         'pos': np.array(base['pose']['position'], float),
                         'R': quat_to_matrix(base['pose']['orientation'])}
                        for base in room.get('bases', [])), key=lambda station: station['name'])
-    channels = {}
-    with open_text(stdout) as f:
-        for line in f:
-            if '"channel"' in line and '"base"' in line:
-                j = json.loads(line)
-                channels[j['base']] = int(j['channel'])
     floor = next((room[k] for k in ('floorY', 'floor_y') if isinstance(room.get(k), (float, int))), None)
     if room.get('floorAligned') is True:
         floor = 0.
     bases = [s['name'] for s in stations]
-    ch = [channels.get(s, 0) for s in bases]
+    heard = {'LHB-%08X' % key: int(ch) if ch.isdecimal() else 0 for key, ch in channels.items()}
+    ch = [heard.get(s, 0) for s in bases]
     if len({c for c in ch if c}) != sum(c != 0 for c in ch):
         raise ValueError('Replay assigned the same channel to more than one room station')
-    return stations, bases, ch, floor
+    return stations, bases, ch, floor, sorted(heard), ambiguous
 
 
 @contextmanager
@@ -527,6 +561,20 @@ def sha256(path, cancel=None):
             check_cancel(cancel)
             h.update(chunk)
     return h.hexdigest()
+
+
+def recording_content(path, digest, cancel=None):
+    """Match the same recording across gzip wrappers, including compressed .lhraw members."""
+    with path.open('rb') as stream:
+        if stream.read(2) != b'\x1f\x8b':
+            return digest
+        stream.seek(0)
+        h = hashlib.sha256()
+        with gzip.GzipFile(fileobj=stream) as capture:
+            for chunk in iter(lambda: capture.read(1 << 20), b''):
+                check_cancel(cancel)
+                h.update(chunk)
+        return h.hexdigest()
 
 
 def build(recording, replay_result, cancel=None, decoded=None):
@@ -675,7 +723,7 @@ def build_cache(recording, replay_result, out, wait=None, *, cancel=None, decode
     if wait:
         wait()
     print('Reading the completed replay and counting gaps.', flush=True)
-    stations, bases, channels, floor = room_data(replay_result.roommap, replay_result.stdout)
+    stations, bases, channels, floor, heard, ambiguous = room_data(replay_result.roommap, replay_result.stdout)
     shape = (n, len(devices))
     motion = np.zeros((*shape, 3), np.float32)
     received = np.zeros(shape, np.uint32)
@@ -721,6 +769,9 @@ def build_cache(recording, replay_result, out, wait=None, *, cancel=None, decode
     inputs = {k: {'file': p.name, 'sha256': sha256(p, cancel)} for k, p in
               (('recording', recording), ('trace', trace), ('room', replay_result.roommap),
                ('replay_events', replay_result.stdout))}
+    inputs['recording']['content_sha256'] = recording_content(recording, inputs['recording']['sha256'], cancel)
+    inputs['replay_events']['stations'] = heard
+    inputs['room']['ambiguous'] = ambiguous
     info = {'recording': recording.name.removesuffix('.lhraw'), 'capture_start': sink.t0,
             'bin_s': BIN, 'devices': devices, 'device_order': device_order, 'metadata': metadata, 'stations': bases,
             'channels': channels, 'documented_floor_y_m': floor, 'inputs': inputs}

@@ -466,7 +466,7 @@ def render_radio(row, markers, duration):
         return '<p>Receiver readings unavailable for this device.</p>'
     cap = max(1., mean * 2)
     dots = [((x+.5)*CELL, (z+.5)*CELL, CELL, .12 + .88 * min(1., loss/cap),
-             f'({(x+.5)*CELL:.2f}, {(z+.5)*CELL:.2f}) m: {loss:.2f}% failed radio exchanges on average, '
+             f'({(x+.5)*CELL:.2f}, {(z+.5)*CELL:.2f}) m: {display_percentage(loss, exchange=True)} failed radio exchanges on average, '
              f'{seconds:.1f} s of poses across {n} reports') for x, z, seconds, loss, n in radio['floor_cells']]
     fits = [(receiver, *radio_fit_row(fit)) for receiver, fit in radio['receiver_directions'].items()]
     windows = radio['windows']
@@ -474,7 +474,7 @@ def render_radio(row, markers, duration):
     cadence_text = (f'Median interval between same-slot reports {cadence:.3f} s.' if cadence is not None else
                     'The capture has no consecutive reports on a slot for a cadence estimate.')
     return ('<h3>Doorman failed radio exchanges</h3>'
-            f'<p>Mean share of failed radio exchanges {mean:.2f}% across {len(windows)} slot reports. '
+            f'<p>Mean share of failed radio exchanges {escape(display_percentage(mean, exchange=True))} across {len(windows)} slot reports. '
             f'{cadence_text}</p>'
             '<div class="maps"><div><h3>Floor grid</h3>' +
             (map_svg([('loss', dots)], markers, ['Across the room (m)', 'Along the room (m)']) if dots else
@@ -494,6 +494,20 @@ def percentage(value):
 def exchange_percentage(row):
     radio = row.get('radio_exchange')
     return percentage(radio.get('mean_loss_pct')) if isinstance(radio, dict) else None
+
+
+def display_percentage(value, *, exchange=False):
+    """Keep rounding from implying zero loss or crossing the receiver warning threshold."""
+    from .radio_page import MAX_LOSS
+
+    if percentage(value) is None:
+        return 'Unavailable'
+    if 0 < value < .01:
+        return '<0.01%'
+    shown = f'{value:.2f}'
+    if exchange and value < MAX_LOSS <= float(shown):
+        return f'<{MAX_LOSS}%'
+    return shown.rstrip('0').rstrip('.') + '%'
 
 
 def most_missing(data):
@@ -600,7 +614,7 @@ def render(data, *, short_stations=True):
     positions = escape(data.get('position_note', 'Position comes from fresh replay poses.'))
     if lead is not None:
         value = data['devices'][lead]['missing_pct']
-        note = (f'<p>{escape(lead)} had the highest share of missing motion samples ({value:.2f}%). '
+        note = (f'<p>{escape(lead)} had the highest share of missing motion samples ({escape(display_percentage(value))}). '
                 'Compare the same movement closer to the receiver.</p>') + note
         parts.insert(0, parts.pop(list(data['devices']).index(lead)))
     return ('<section><h2>Wireless motion samples</h2>' + note +

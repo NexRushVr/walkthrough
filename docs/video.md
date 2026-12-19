@@ -37,7 +37,9 @@ For dollar signs or backticks, replace the outer double quotes with single quote
 python -m walkthrough video 'D:\Clips\$dance`1\2026-01-01 15-30-00.mp4' --recording 'D:\Clips\Pat''s take.zip' --lhtool 'openhouse\apps\lhtool.exe' --preview
 ```
 
-Add `--preview --start 5` to try ten seconds from second 5. Add `--start 20 --end 50` for a 30-second cut. Times are seconds from the start of the OBS video. A preview still replays the recording and measures motion. Allow several minutes and several GB of free disk space. CPU encoding can be much slower than NVIDIA hardware encoding.
+Add `--preview --start 5` to try ten seconds from second 5. Add `--start 20 --end 50` for a 30-second cut. Times are seconds from the start of the OBS video.
+
+A preview measures motion and can reuse a [saved analysis](#before-sharing). If none matches, Walkthrough replays the recording. Allow several minutes and several GB of free disk space. CPU encoding can be much slower than NVIDIA hardware encoding.
 
 The folder named after your video with `-walkthrough-video` added appears in the folder where you ran the command. Use `--out "second-cut"` to choose another folder. Existing videos stay intact.
 
@@ -75,7 +77,7 @@ that follows the avatar will break the alignment. The video extra includes SciPy
 for fitting. Use the guided beta for your first overlay.
 
 ```powershell
-walkthrough video "2026-01-01 15-30-00.mp4" --recording "session.zip" --lhtool "openhouse\apps\lhtool.exe" --style overlay --guided --start 5 --preview
+python -m walkthrough video "2026-01-01 15-30-00.mp4" --recording "session.zip" --lhtool "openhouse\apps\lhtool.exe" --style overlay --guided --start 5 --preview
 ```
 
 Keep the terminal open. When replay finishes, a page opens on this computer.
@@ -217,6 +219,14 @@ coverage, not measurements of physical alignment.
 - **Audio and titles.** Use `--audio "mix.wav"` for a replacement soundtrack starting at video second zero. Use `--label "IN VR"`, `--logo "logo.png"` or `--end-title "Thanks for watching"` to personalize the video. By default there is no logo. Clips of at least 12 seconds get a title over the final 5.5 seconds unless you add `--no-end-card`.
 
 ## Before sharing
+
+**Previews and exports can leave a saved analysis on your PC.** Walkthrough
+can reuse it to speed up later cuts. It can include device identifiers,
+your room map and movements. It stays in `%LOCALAPPDATA%\Walkthrough\Analyses`
+even if you remove the video output folder.
+
+- Add `--no-cache` to the video command to skip reading and saving analyses for that run. Existing copies stay in place.
+- To remove saved analyses, open the desktop app and choose **Advanced > Replay settings > Clear saved analyses**. This keeps your recordings and exports.
 
 **Keep the output folder private.** During export, a private `.scratch-*`
 folder inside it holds the replay capture, room map, trace and temporary

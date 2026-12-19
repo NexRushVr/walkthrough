@@ -5,13 +5,15 @@ import os
 from pathlib import Path
 from secrets import token_hex
 
-from walkthrough import replay, safe_tree, saved
+from walkthrough import catalog, replay, safe_tree, saved
 
 
 def destination(parent, prefix):
     parent = replay._scratch_location(parent)
     saved.check_output(parent)
-    return parent / (prefix + token_hex(8))
+    target = parent / (prefix + token_hex(8))
+    catalog.check_report_folder(target)
+    return target
 
 
 @contextmanager
@@ -26,6 +28,8 @@ def staged_output(target, cancel):
         # The private root stays held. Only its completed child leaves the tree.
         staged = Path(temporary) / target.name
         yield staged
+        if staged.is_dir():
+            catalog.check_report_folder(target)
         if os.name != 'nt' and staged.is_file():
             # A racing file must never be overwritten by a clip on POSIX.
             replay.check_cancel(cancel)

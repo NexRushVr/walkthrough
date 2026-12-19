@@ -1,5 +1,6 @@
 """Take in an openhouse capture and run lhtool in an isolated scratch folder."""
 
+from contextvars import ContextVar
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass, replace
@@ -24,6 +25,7 @@ from .recording import open_lhraw
 
 
 CAPTURE_SUFFIXES = ('.lhraw', '.lhraw.gz')
+CLIP_NAMES = ('clip.lhraw', 'clip.lhraw.gz')
 GB = 10 ** 9
 SCRATCH_BYTES_PER_HOUR = 2.2 * GB
 BELOW_NORMAL = getattr(subprocess, 'BELOW_NORMAL_PRIORITY_CLASS', 0)
@@ -42,12 +44,16 @@ FULL_OPTIONS = ('--smoothing', '0.06')
 RELEASES = 'https://github.com/YusufOzmen01/openhouse/releases'
 REMEMBERED_ALTERNATIVE = 'Choose Search for lhtool automatically to use it.'
 SELECTED_ALTERNATIVE = 'Omit --lhtool, or choose Search for lhtool automatically in the app, to use it.'
+TOOL_PICKER = 'Advanced > Replay settings > Choose replay tool...'
 TOOL_HELP = (r'Extract a matching or newer Windows release ZIP and select apps\lhtool.exe '
-             f'with --lhtool or Browse. {RELEASES}')
+             f'with --lhtool or use {TOOL_PICKER} {RELEASES}')
 STEAMVR_MESSAGE = 'SteamVR is running (vrserver.exe). Exit SteamVR before replaying.'
 ZIP_READ_ERROR = 'Could not read the bug-report zip. Export it again and retry.'
+INPUT_CHANGED = 'The recording, room map or replay tool changed. Open the recording again.'
+ZIP_NAME_ERROR = ('Invalid recording name inside the zip. Use A-Z, a-z, 0-9, hyphens, underscores and dots. '
+                  'Avoid spaces, leading dots and Windows device names. Export a new report.')
 MISSING_LHTOOL = f'lhtool.exe was not found. The openhouse installer may not include it. {TOOL_HELP}'
-DRIVER_HELP = (r'Browse to the lhtool.exe built with it, or set OPENHOUSE_HOME to a folder that has '
+DRIVER_HELP = (r'Select the lhtool.exe built with it, or set OPENHOUSE_HOME to a folder that has '
                r'apps\lhtool.exe and the BUILD.json or VERSION.txt from that build.')
 DRIVER_MATCH = 'This lhtool is from that build.'
 DRIVER_SAME_VERSION = ('This lhtool is the same version. The driver names no build hash, '
@@ -59,6 +65,8 @@ CAPTURE_MESSAGE = ('lhtool could not open the recording. This lhtool may be olde
                    'Update openhouse, or pass --lhtool with a newer lhtool.exe.')
 SAVED_ROOM_NOTE = ('Room map: your current saved room, not one stored with this recording. '
                    'If you ran room setup again since, positions may not match.')
+CLIP_ROOM_MARKER = 'Current saved room used. Check it matches this recording.'
+CLIP_ROOM_NOTE = 'Room map may not match. This clip uses a map saved separately from the original recording.'
 NEWER_ROOM_WARNING = ('Your saved room file is newer than this recording. '
                       'If you moved a base station since then, its position in this report may be wrong.')
 EXTENDED_DRIVE = re.compile(r'^\\\\\?\\[a-z]:\\', re.I | re.ASCII)
@@ -97,6 +105,11 @@ class InputError(ValueError):
 class MissingLHTool(InputError):
     """No usable replay tool was found, with or without a detected driver."""
 
+    def __init__(self, message, *, driver=None):
+        super().__init__(message)
+        # Comparisons match private device IDs even when the outer command hides diagnostics.
+        self.recovery = driver_note(None, driver, anonymize=True) if driver else MISSING_LHTOOL
+
 
 class MissingRoom(InputError):
     """A loose recording can still be inventoried, but cannot be replayed."""
@@ -105,6 +118,22 @@ class MissingRoom(InputError):
 def check_cancel(cancel):
     if cancel is not None and cancel():
         raise RunCancelled('Cancelled')
+
+
+# Long inner loops are shared with the CLI. Only desktop workers install a callback.
+worker_cancel = ContextVar('worker_cancel', default=None)
+
+
+def interruptible(items, batch=1024):
+    """Give the worker a cancellation point between batches without changing iteration order."""
+    cancel = worker_cancel.get()
+    if cancel is None:
+        yield from items
+        return
+    for i, item in enumerate(items):
+        if i % batch == 0:
+            check_cancel(cancel)
+        yield item
 
 
 @dataclass(frozen=True)
@@ -117,6 +146,11 @@ class Inputs:
     openhouse_log: Path | None = None
     previous_log: Path | None = None
     info: Path | None = None
+    archive: Path | None = None
+    clip: dict | None = None
+    archive_hash: str | None = None
+    room_hash: str | None = None
+    recording_signature: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -279,7 +313,7 @@ def _rank(index, build, recorded, downloaded):
       0. new enough: an exact version and commit match, then clean builds newest first, then modified newest first;
       1. unknown versions, in search order;
       2. known older, newest first. Preflight stops only when this group is picked, so every candidate is older.
-    Unknown recording version (loose recordings, video):
+    Unknown recording version (loose recordings or zips without a version):
       0. install locations and PATH, in search order, as before versions were read;
       1. unpacked Downloads releases with a known version, newest first, clean first;
       2. unpacked Downloads releases of unknown version, in search order.
@@ -376,7 +410,8 @@ def pair_dropped(paths: list[Path]) -> Path | Inputs:
         stem = _capture_stem(recording.name)
         if stem is not None and room.name.lower() == 'roommap.json' and recording.is_file() and room.is_file():
             sidecar = recording.with_name(stem + '.driver.jsonl.gz')
-            return Inputs(recording, room, driver_log=_first_file([sidecar]))
+            return Inputs(recording, room, driver_log=_first_file([sidecar]),
+                          room_note=SAVED_ROOM_NOTE if is_saved_room(room) else None)
     raise ValueError(message)
 
 
@@ -418,6 +453,8 @@ def intake(path, *, scratch: Path | None = None, cancel=None, room_override=None
                               'or select a bug-report zip that includes config/roommap.json.')
         room = saved.resolve()
         room_note = SAVED_ROOM_NOTE
+    elif room_override and is_saved_room(room):
+        room_note = SAVED_ROOM_NOTE
     return Inputs(path, room, _first_file(logs), room_note=room_note)
 
 
@@ -442,6 +479,16 @@ def _zip_chunks(archive, member):
         raise InputError(ZIP_READ_ERROR) from error
 
 
+def reserved_name(name):
+    """Check one Windows filename, including ZIP members on other platforms."""
+    if hasattr(os.path, 'isreserved'):
+        return os.path.isreserved(name)
+    # Older Python treats device names as reserved even with an extension.
+    stem = name.partition('.')[0].partition(':')[0].rstrip(' ').upper()
+    return (stem in {'CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$'}
+            or re.fullmatch(r'(COM|LPT)[1-9\xb9\xb2\xb3]', stem) is not None)
+
+
 def _intake_zip(archive, scratch, cancel):
     files = [item for item in archive.infolist() if not item.is_dir()]
     names = [item.filename for item in files]
@@ -460,8 +507,8 @@ def _intake_zip(archive, scratch, cancel):
 
     capture = captures[0]
     filename = capture.split('/')[1]
-    if not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*', filename) or PureWindowsPath(filename).is_reserved():
-        raise ValueError('The recording name in the bug-report zip is invalid. Export a new report.')
+    if not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*', filename) or reserved_name(filename):
+        raise InputError(ZIP_NAME_ERROR)
     sidecar = _capture_stem(filename) + '.driver.jsonl.gz'
     logs = [(f'recording/{sidecar}', sidecar), ('steamvr/vrserver.txt', 'vrserver.txt'),
             ('steamvr/vrserver.previous.txt', 'vrserver.previous.txt')]
@@ -488,15 +535,34 @@ def _intake_zip(archive, scratch, cancel):
         raise InputError('Could not write the extracted files to the scratch folder (is the disk full?).') from error
     # A repacked report can retain the original recent-capture name only
     # in info.txt. Treat it as clock metadata, never an extraction path.
-    original_name = None
-    if 'info.txt' in members and not _capture_stem(filename).lower().endswith('-last'):
-        with archive.open(members['info.txt']) as info:
-            match = re.search(rb'^recording: (recording-\d{8}-\d{6}-last\.lhraw(?:\.gz)?)\r?$',
-                              info.read(4096), re.M | re.I)
-            if match:
-                original_name = match[1].decode('ascii')
+    original_name = clip = room_note = None
+    if 'info.txt' in members:
+        with (target / 'info.txt').open('rb') as info:
+            note = info.read(4096)
+        if CLIP_ROOM_MARKER.encode() in note.splitlines():
+            room_note = CLIP_ROOM_NOTE
+        match = re.search(rb'^recording: (recording-\d{8}-\d{6}-last\.lhraw(?:\.gz)?)\r?$', note, re.M | re.I)
+        if match and not _capture_stem(filename).lower().endswith('-last'):
+            original_name = match[1].decode('ascii')
+        # Only carry the fixed fields written by trim. Older clips have just the immediate source.
+        spans = {}
+        for label, digest, start, end in re.findall(
+                rb'^(trimmed from|original recording) ([0-9a-f]{64}) at (\d{1,12}\.\d{6}) to (\d{1,12}\.\d{6}) s\.\r?$',
+                note, re.M):
+            if float(start) < float(end):
+                spans[label] = dict(sha256=digest.decode('ascii'), start_s=float(start), end_s=float(end))
+        clip = spans.get(b'original recording') or spans.get(b'trimmed from')
+        if clip:
+            if len(spans) == 2:
+                clip['parent'] = spans[b'trimmed from']
+            for label, key in ((b'original archive', 'archive_sha256'), (b'recording content', 'content_sha256')):
+                if match := re.search(rb'^' + label + rb' ([0-9a-f]{64})\r?$', note, re.M):
+                    clip[key] = match[1].decode('ascii')
+        elif re.search(rb'^(?:trimmed from|original recording) ', note, re.M):
+            clip = dict(unknown=True)
     return Inputs(target / filename, target / 'roommap.json', target / log[1] if log else None,
-                  original_name=original_name, **{field: target / name for field, name in extra.items()})
+                  original_name=original_name, archive=Path(archive.filename), clip=clip, room_note=room_note,
+                  **{field: target / name for field, name in extra.items()})
 
 
 def estimate_scratch_bytes(seconds: float) -> int:
@@ -1006,7 +1072,7 @@ def _automatic_alternative(recorded):
 def _compare_versions(tool, recorded, *, anonymize=False, origin='selected'):
     """Say before replay whether this tool can be expected to read the recording.
 
-    origin is 'found' (automatic search), 'selected' (--lhtool or Browse) or 'remembered' (the app's stored choice).
+    origin is 'found' (automatic search), 'selected' (--lhtool or the picker) or 'remembered' (the app's stored choice).
     A tool found automatically that is known to be older stops here: the search already preferred a newer one.
     One chosen by the person may still read the recording, so it continues with a warning.
     """
@@ -1031,7 +1097,7 @@ def _compare_versions(tool, recorded, *, anonymize=False, origin='selected'):
             return f'{text} If it cannot open the capture, choose a newer one. {TOOL_HELP}'
         # The search ranks every new enough and every unknown version first, so all found tools are older.
         recovery = (f'{older} Every lhtool.exe found is older. {TOOL_HELP} '
-                    'To try this one anyway, select it with --lhtool or Browse.')
+                    f'To try this one anyway, select it with --lhtool or use {TOOL_PICKER}')
         message = recovery if anonymize else f'{description}. {recovery} Found: {tool}'
         raise LHToolError(message, recovery=recovery)
     if build.commit and recorded.commit and build.commit[:7].lower() != recorded.commit[:7].lower():
@@ -1055,11 +1121,13 @@ def prepare(source, scratch, tool, stage, cancel=None, room_override=None, *, an
     inputs = source if paired else intake(source, scratch=scratch, cancel=cancel, room_override=room_override)
     if zipped:
         stage('Zip contains one recording and embedded config/roommap.json', .02)
-    elif inputs.room_note:
-        if anonymize:
+    elif not inputs.room_note and is_saved_room(inputs.room):
+        inputs = replace(inputs, room_note=SAVED_ROOM_NOTE)
+    if inputs.room_note:
+        if anonymize and inputs.room_note != CLIP_ROOM_NOTE:
             inputs = replace(inputs, room_note=SAVED_ROOM_NOTE)
         stage(f'Warning! {inputs.room_note} Use a paired map for spatial checks.', .02)
-    else:
+    elif not zipped:
         origin = 'selected with recording' if paired or room_override else 'beside recording'
         # The file name only: a transcript of a failed check that follows may be pasted somewhere public.
         stage(f'Room map {origin}' if anonymize else f'Room map {origin} ({inputs.room.name})', .02)
@@ -1080,7 +1148,7 @@ def prepare(source, scratch, tool, stage, cancel=None, room_override=None, *, an
         tool = find_lhtool(tool, anonymize=anonymize, recorded=recorded, driver=driver)
     except FileNotFoundError as error:
         if driver is not None and tool is None:
-            raise MissingLHTool(driver_note(None, driver, anonymize=anonymize)) from error
+            raise MissingLHTool(driver_note(None, driver, anonymize=anonymize), driver=driver) from error
         raise MissingLHTool(MISSING_LHTOOL) from error
     stage(f'Replay tool {origin}' if anonymize else f'Replay tool {origin}: {tool}', .03)
     stage(_compare_versions(tool, recorded, anonymize=anonymize, origin=origin), .04)
@@ -1291,7 +1359,7 @@ def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, pro
         with inputs.room.open('rb') as reader, result.roommap.open('xb') as writer:
             _copy(reader, writer, cancel, room_digest)
     room = None
-    saved = bool(inputs.room_note)
+    saved = bool(inputs.room_note) and not inputs.archive
     if not saved:
         try:
             saved = is_saved_room(inputs.room)  # --room can name the current saved room as well

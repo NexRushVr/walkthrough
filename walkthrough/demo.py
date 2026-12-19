@@ -7,7 +7,7 @@ from tempfile import gettempdir
 
 import numpy as np
 
-from . import anonymize, cli, light_planes, occlusion_map, replay
+from . import anonymize, catalog, cli, light_planes, occlusion_map, replay
 from . import safe_tree, saved
 from .safe_tree import TemporaryFolder
 from .extract import ChannelLight, SOB_PERIOD_TICKS
@@ -273,6 +273,7 @@ def run(out, on_progress=None, cancel=None, *, scratch_dir=None, no_cache=False,
 
     out = replay._scratch_location(out)
     saved.check_output(out, cache_root)
+    catalog.check_report_folder(out, require_empty=True)
     cli._check_output(out)
     parent = replay._scratch_location(gettempdir() if scratch_dir is None else scratch_dir)
     parent.mkdir(parents=True, exist_ok=True)
@@ -296,6 +297,7 @@ def run(out, on_progress=None, cancel=None, *, scratch_dir=None, no_cache=False,
         if not no_cache and not hit:
             saved.save(root, identity, scratch, _INPUTS, cancel)
         stage('Writing reports', .98)
+        catalog.check_report_folder(out, require_empty=True)
         cli._publish(pages, out)
     if on_progress is not None:
         on_progress('Reports ready', 1.)

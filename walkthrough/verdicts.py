@@ -10,6 +10,7 @@ from .report import recording_time
 
 GOOD, CHECK, PROBLEM, UNKNOWN = 'Good', 'Check', 'Problem', 'Not enough data'
 CARDS = ('Tracking', 'Timeline', 'Room coverage', 'Trackers', 'Wireless', 'Reflections')
+SHUTDOWN_SECONDS = 5
 
 
 # Short controlled repeats. Keep the movement and tracker fixed while changing one condition.
@@ -85,8 +86,10 @@ def _valid(value):
 def seconds(value):
     if value is None:
         return 'Unknown'
-    if 0 < value < .1:
-        return f'{value * 1000:.3g} milliseconds'
+    if 0 < value < 1:
+        ms = value * 1000
+        return f'{ms:.3g} milliseconds' if ms < 100 else f'{ms:.0f} milliseconds'
+    value = round(value, 2)  # Replay times carry microseconds.
     return f'{value:g} second' + ('' if value == 1 else 's')
 
 
@@ -197,6 +200,18 @@ def _timed_losses_match(activity, section, losses):
     return True
 
 
+def disconnects(section):
+    """Disconnects after a device first tracked. Devices also start out disconnected, which is normal."""
+    tracked, found = set(), []
+    for event in map(_dict, _rows(_dict(section).get('timeline'))):
+        kind, device = event.get('kind'), str(event.get('device'))
+        if kind == 'tracking':
+            tracked.add(device)
+        elif kind == 'disconnected' and device in tracked:
+            found.append(event)
+    return found
+
+
 def tracking(section, body=None, activity=None, roles=None):
     section = _dict(section)
     timeline = [_dict(e) for e in _rows(section.get('timeline'))]
@@ -218,6 +233,25 @@ def tracking(section, body=None, activity=None, roles=None):
                 return missing
     if not _transitions_match(timeline, losses) or not _timed_losses_match(activity, section, losses):
         return missing
+    # Only the final state change of each device can be a normal shutdown.
+    last_state = {e['device']: e for e in timeline
+                  if e['kind'] in ('tracking', 'lost', 'disconnected', 'coasting', 'acquiring')
+                  and isinstance(e.get('device'), str)}
+    length = _dict(activity).get('duration_s')
+    offset = section.get('recording_offset_s')
+    disconnect = ''
+    for event in disconnects(section):
+        when = event['t'] + offset if _number(offset) else None
+        if (event is last_state[event['device']] and _valid(length) and _valid(when)
+                and when >= length - SHUTDOWN_SECONDS):
+            continue
+        disconnect = f"{event['device']} disconnected during the recording."
+        if not losses:
+            return Verdict(CHECK, disconnect, 'A disconnect is separate from a tracking interruption.',
+                           'Keep the device connected until you finish recording.',
+                           (('Disconnected at', recording_time(when, 2)), ('Tracking interruptions', '0')),
+                           device=event['device'])
+        break
     if not losses:
         return Verdict(GOOD, 'No tracking interruptions were detected.',
                        'Tracking held during the measured part of this replay. Other checks cover light and wireless data.',
@@ -238,6 +272,8 @@ def tracking(section, body=None, activity=None, roles=None):
     warning = ''
     if any(x['duration_s'] is None for x in losses):
         warning = 'Tracking stopped before a disconnect or the end of the recording. Recovery time unknown.'
+    if disconnect:
+        warning = (warning + ' ' + disconnect).strip()
     if len(losses) > 1:
         headline = f'{len(losses)} tracking interruptions in replay.'
     elif duration is None:
@@ -291,6 +327,8 @@ def timeline(activity, section, result):
                 for e in events) or not _rejections_match(section, events)):
         return missing
     if not clips:
+        if result.rating == CHECK and not _dict(section).get('losses'):
+            return result
         if result.rating != GOOD or not any(
                 _dict(b).get('activity') in ('still', 'light', 'active', 'fast')
                 for row in _dict(data.get('devices')).values() for b in _rows(_dict(row).get('bins'))):
@@ -367,12 +405,13 @@ def trackers(body):
         for role, group in by_role.items():
             names = [name for name, confirmed in group if confirmed or not conflict]
             if len(names) >= 2:
-                pair = ' and '.join(names[:2])
-                if all(name.startswith('Tracker ') for name in names[:2]):
-                    pair = 'Trackers ' + ' and '.join(name[8:] for name in names[:2])
-                verb = 'are assigned to' if conflict else 'both fit'
-                return Verdict(PROBLEM if conflict else CHECK, f'{pair} {verb} {role}.',
-                               'Two devices have the same placement. Guesses come from movement.',
+                short = all(name.startswith('Tracker ') for name in names)
+                listed = [name[8:] for name in names] if short else names
+                subject = ('Trackers ' if short else '') + ', '.join(listed[:-1]) + ' and ' + listed[-1]
+                verb = 'are assigned to' if conflict else 'both fit' if len(names) == 2 else 'all fit'
+                return Verdict(PROBLEM if conflict else CHECK, f'{subject} {verb} {role}.',
+                               f'{"Two" if len(names) == 2 else len(names)} devices have the same placement. '
+                               'Guesses come from movement.',
                                'Check both placements against what you wore.')
     if missing:
         return Verdict(UNKNOWN, 'Some tracker placements are unknown.',
@@ -383,24 +422,24 @@ def trackers(body):
 
 
 def wireless(radio):
-    from . import radio_page
+    from . import loss_map, radio_page
 
-    values = [_dict(_dict(row).get('radio_exchange')).get('mean_loss_pct')
-              for row in _dict(_dict(radio).get('devices')).values()]
-    measured = [v for v in values if _valid(v) and v <= 100]
-    peak = max(measured, default=0)
-    if not measured or (peak == 0 and len(measured) != len(values)):
+    devices = _dict(_dict(radio).get('devices'))
+    measured = {name: rate for name, row in devices.items()
+                if (rate := loss_map.exchange_percentage(_dict(row))) is not None}
+    device = max(measured, key=measured.get, default='')
+    peak = measured.get(device, 0)
+    if not measured or (peak == 0 and len(measured) != len(devices)):
         headline = 'Some receiver readings are missing.' if measured else 'No matching receiver readings.'
         return Verdict(UNKNOWN, headline,
                        'Missing motion samples cannot tell us how many radio exchanges failed.',
                        'Include receiver logs from this recording to check wireless communication.')
     rating = PROBLEM if peak >= radio_page.MAX_LOSS else CHECK if peak else GOOD
-    shown = '<0.01' if 0 < peak < .01 else f'{peak:.2f}'.rstrip('0').rstrip('.')
-    if peak < radio_page.MAX_LOSS and float(f'{peak:.2f}') == radio_page.MAX_LOSS:
-        shown = f'<{radio_page.MAX_LOSS}'
-    return Verdict(rating, f'{shown}% failed radio exchanges.',
-                   'This is the highest device average among receivers with readings.',
-                   'Repeat the move closer to the receiver and compare the failed exchanges.')
+    shown = loss_map.display_percentage(peak, exchange=True)
+    return Verdict(rating, f'{device} had {shown} failed radio exchanges.',
+                   'This is the highest rate measured. A retry may still get through. '
+                   'This alone cannot tell you if tracking stopped.',
+                   'Repeat the move closer to the receiver and compare the failed exchanges.', device=device)
 
 
 def reflections(layer):
@@ -408,7 +447,7 @@ def reflections(layer):
     hits, surfaces = layer.get('hits'), layer.get('surfaces')
     if layer.get('aligned') is not True or not isinstance(hits, list) or not isinstance(surfaces, list):
         return Verdict(UNKNOWN, 'No verified reflection analysis.', 'Reflection data must match the room.',
-                       'Choose a reflections file for this room on Overview before opening the recording.')
+                       'On Reflections, choose a file for this room and reopen the recording.')
     if layer.get('complete') is not True:
         return Verdict(UNKNOWN, 'Reflection analysis is incomplete.', 'No usable results were supplied.',
                        'Check the reflections file and repeat the analysis.')
@@ -440,7 +479,8 @@ def overview(body, driver, activity, roles):
 
 def checks(body, radio, optical, planes, driver, activity, roles, layer, *, paired=True):
     section = _dict(driver).get('replay')
-    result = overview(body, driver, activity, roles)
+    result = overview(body, driver, activity or radio, roles)
+    paired = paired and not _dict(_dict(body).get('inputs')).get('current_room')
+    room = coverage(optical, bool(_rows(_dict(planes).get('pairs'))), paired)
     return dict(zip(CARDS, (result, timeline(activity, section, result),
-                            coverage(optical, bool(_rows(_dict(planes).get('pairs'))), paired),
-                            trackers(body), wireless(radio), reflections(layer))))
+                            room, trackers(body), wireless(radio), reflections(layer) if paired else room)))

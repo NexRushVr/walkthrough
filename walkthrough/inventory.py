@@ -43,6 +43,9 @@ def files(roots):
                     yield path, info.st_size
 
 
+DAMAGED = 'A report file changed or is damaged. Open the recording again.'
+
+
 def member_hash(path, cancel=None):
     """Hash only a unique recording member. Do not unpack archives to disk."""
     try:
@@ -63,7 +66,20 @@ def member_hash(path, cancel=None):
     return None
 
 
-def report_set(folder):
+def check_stamps(folder, reports):
+    """Older sets have no stamps. In a stamped set every present file must verify."""
+    reports = dict(reports)
+    for stem in report.OPTIONAL:
+        if stem not in reports:
+            reports[stem] = report.load_optional(folder, stem)
+    if not any(data and 'walkthrough_sha256' in data for data in reports.values()):
+        return
+    for stem, data in reports.items():
+        if data and not report.verifies(folder / f'{stem}.json', data['session_id']):
+            raise report.OldReport(DAMAGED)
+
+
+def report_set(folder, *, stamps=True):
     """Require five physical data files with an actual shared session ID.
 
     As in report.load_report_set, a Timeline or body-part map is checked like the others whenever it is present.
@@ -75,7 +91,7 @@ def report_set(folder):
     if not all(replay._physical_entry(folder / name, stat.S_ISREG) for name in present):
         raise report.OldReport()
     try:
-        reports = report.load_reports(folder)
+        reports, extras = report.validated_reports(folder)
     except report.OldReport:
         raise
     except (ValueError, TypeError, RecursionError) as error:
@@ -86,13 +102,15 @@ def report_set(folder):
             and isinstance(session, str) and re.fullmatch('[0-9a-f]{16}', session)
             and isinstance(body.get('recording'), str) and body['recording']):
         raise report.OldReport()
+    if stamps:
+        check_stamps(folder, {**dict(zip(report.REPORTS, reports)), **extras})
     return reports
 
 
 def regenerable(folder):
     """A missing, edited or unstamped member makes the whole report uncertain."""
     try:
-        session = report_set(folder)[0]['session_id']
+        session = report_set(folder, stamps=False)[0]['session_id']
         return (all(replay._physical_entry(folder / name, stat.S_ISREG) for name in PAGES)
                 and all(report.verifies(folder / name, session) for name in DATA | PAGES))
     except (OSError, report.OldReport):

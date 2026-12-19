@@ -7,7 +7,7 @@ the IMU. That combination can cause repeated losses. Use the real stock driver.
 
 ## Set up matched runs
 
-1. From the Walkthrough folder, install the optional recorder with `pip install ".[ab]"`.
+1. From the Walkthrough folder, install the optional recorder with `python -m pip install ".[ab]"`.
    Offline comparison needs only NumPy.
 2. With SteamVR closed, use `openhouse-installer.exe` from the openhouse release.
    **Uninstall Driver** restores stock. **Install Driver** selects openhouse.

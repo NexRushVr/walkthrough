@@ -24,7 +24,8 @@ from .textures import Image
 
 BIN_LABELS = ('Automatic', *(f'{minutes} min' for minutes in radio_page.BIN_CHOICES))
 FLUSH_SECONDS = 60
-NO_HISTORY = 'There is no radio history yet. Start SteamVR with openhouse, then update or import logs.'
+NO_HISTORY = ('No wireless history yet. Import an openhouse log or a scan JSONL. '
+              'You can also choose Watch while playing to collect readings.')
 KEEP_OPENING = ('Open Walkthrough at least every other SteamVR session, or keep Watch on while you play, to keep a '
                 'full history: openhouse keeps only its last two logs.')
 
@@ -186,6 +187,7 @@ class RadioView:
     settings: dict  # period -> settings JSON with exact serials; empty in anonymous mode
     options: Options = field(default_factory=Options)  # what the charts and the split were built with
     ambient: dict = field(default_factory=dict)
+    history_version: tuple | None = None  # synthetic views have no backing history
 
     @cached_property
     def channel_receivers(self):
@@ -214,10 +216,11 @@ class RadioView:
         return self.options.evening
 
     @classmethod
-    def build(cls, events, lines, *, limited=False, anonymous=False, options=Options(), cancel=None, validated=()):
+    def build(cls, events, lines, *, limited=False, anonymous=False, options=Options(), cancel=None, validated=(),
+              known_aliases=None):
         morning, evening = options.morning, options.evening
         events = radio_history.canonical_events(events)
-        names = radio_page.names_for(events, anonymous)
+        names = radio_page.names_for(events, anonymous, known_aliases)
         clock = {data['dongle']: RadioChart.build(data) for data in
                  radio_page.clock_maps(events, names, anonymous=anonymous, morning=morning, evening=evening)}
         replay.check_cancel(cancel)
@@ -261,10 +264,14 @@ class RadioView:
 class RadioState:
     view: RadioView | None = None
     error: str | None = None  # the last update or report failure, also shown in the status line
+    saved_note: str | None = None  # history saved before chart preparation stopped
     receiver: int = 0
     timeline: bool = False
     ambient: bool = False
     scanner: int = 0
+    aliases: dict = field(default_factory=dict)  # canonical receiver -> label for this app session
+    missing_receiver: str | None = None
+    missing_scanner: str | None = None
     check_date: str = ''
     check_times: str = ''
     check_channels: str = ''
@@ -298,6 +305,23 @@ class RadioState:
         return Options(self.bin_minutes, morning, evening, self.days, tuple(sorted(self.exclude)),
                        None if self.receivers is None else tuple(sorted(self.receivers)), self.settings)
 
+    def restore_options(self):
+        if self.view is None:
+            return
+        options = self.view.options
+        self.days = options.days
+        self.bins = 0 if options.bin_minutes is None else radio_page.BIN_CHOICES.index(options.bin_minutes) + 1
+        self.morning, self.evening = options.morning.hour, options.evening.hour
+        self.exclude = set(options.exclude)
+        self.receivers = None if options.receivers is None else set(options.receivers)
+        self.settings = options.settings
+
+
+def _ready(app):
+    state = app.radio
+    return (not app.busy and app.dialog is None and state.loading is None
+            and state.view is not None and state.options() == state.view.options)
+
 
 def _failure(error):
     message = safety.failure('radio', error)
@@ -313,26 +337,49 @@ def _failure(error):
 def _view_task(app, options, imports, update_logs):
     """Update the history (optional), read the chosen days and build the view. Returns a finished event."""
     anonymous = app.anonymize
+    aliases = app.radio.aliases.copy() if anonymous else None
+    previous = None if update_logs or imports else app.radio.view
 
     def task(progress, cancel):
+        added = 0
         try:
             lines = []
-            if update_logs:
+            snapshot = radio_history.HistorySnapshot() if update_logs and not imports else None
+            if update_logs or imports:
                 progress('Updating radio history', .1)
-                lines = radio_cli.history_lines(radio_history.update_history(cancel=cancel), anonymous)
-            if imports:
-                extra = radio_history.update_history(sources=imports, cancel=cancel)
-                lines = [f'Imported {len(imports)} file{"s" if len(imports) != 1 else ""}.',
-                         *radio_cli.history_lines(extra, anonymous)]
+                # Collect all sources before the single write, so cancelling an import saves nothing.
+                update = radio_history.update_history(sources=imports or None, include_logs=update_logs,
+                                                       cancel=cancel, snapshot=snapshot)
+                added = update.added
+                lines = radio_cli.history_lines(update, anonymous)
+                if imports:
+                    lines.insert(0, f'Imported {len(imports)} file{"s" if len(imports) != 1 else ""}.')
             progress('Preparing radio charts', .5)
-            events, limited = radio_history.view_events(days=options.days, cancel=cancel)
-            if not update_logs and not imports and app.radio.view is not None:
-                lines = app.radio.view.lines
-            return 'radio', RadioView.build(events, lines, limited=limited, anonymous=anonymous, options=options,
-                                            cancel=cancel, validated=radio_history.validated_receivers())
+            replay.check_cancel(cancel)
+            version = radio_history.history_version()
+            unchanged = previous is not None and previous.history_version == version
+            if unchanged:
+                lines = previous.lines
+            if unchanged and previous.options.days == options.days and previous.options.settings == options.settings:
+                events, limited = previous.events, previous.limited
+            else:
+                events, limited = radio_history.view_events(days=options.days, cancel=cancel, snapshot=snapshot)
+            view = RadioView.build(events, lines, limited=limited, anonymous=anonymous, options=options,
+                                   cancel=cancel, validated=radio_history.validated_receivers(), known_aliases=aliases)
+            replay.check_cancel(cancel)
+            if version == radio_history.history_version():
+                view.history_version = version
+            else:
+                view.lines = []
+            return 'radio', view
         except replay.RunCancelled:
+            if added:
+                return 'radio_saved', (added, False)
             raise  # the worker reports Cancelled
         except Exception as error:
+            if added:
+                safety.record('radio', error)
+                return 'radio_saved', (added, True)
             return 'radio_failed', _failure(error)
 
     return task
@@ -340,6 +387,7 @@ def _view_task(app, options, imports, update_logs):
 
 def _valid(app):
     if app.radio.morning >= app.radio.evening:
+        app.radio.restore_options()
         app.status, app.error = 'The morning must come before the evening.', True
         return False
     return True
@@ -351,6 +399,8 @@ def update(app, imports=None):
     if app.busy or app.radio.loading is not None or not _valid(app):
         return
     app._start(_view_task(app, app.radio.options(), imports, update_logs=True), keep_result=True, area='radio')
+    if not app.busy:
+        app.radio.restore_options()
 
 
 @safety.action('radio')
@@ -364,7 +414,7 @@ def update_in_background(app):
 
     def run():
         try:
-            event = task(lambda *_: None, stop.is_set)
+            event = app._run_task(task, lambda *_: None, stop.is_set)
         except replay.RunCancelled:
             event = None
         except (Exception, SystemExit) as error:
@@ -378,10 +428,12 @@ def update_in_background(app):
 
 @safety.action('radio')
 def rebuild(app):
-    """Apply changed options: read the history again (openhouse's logs are not read) and rebuild the view."""
+    """Rebuild the charts, reusing the loaded period while its source is unchanged."""
     if app.radio.view is None or app.busy or app.radio.loading is not None or not _valid(app):
         return
     app._start(_view_task(app, app.radio.options(), None, update_logs=False), keep_result=True, area='radio')
+    if not app.busy:
+        app.radio.restore_options()
 
 
 @safety.action('picker')
@@ -489,6 +541,8 @@ def clear(app):
 
     def task(progress, cancel):
         try:
+            progress('Clearing radio history', .5)
+            app._begin_clear(cancel)
             removed = radio_history.clear_history()
             return 'radio_cleared', 'Radio history cleared.' if removed else 'There was no radio history.'
         except replay.RunCancelled:
@@ -504,9 +558,9 @@ def open_report(app):
     """Write the radio page into a new reports folder, then open it. Anonymous mode writes the anonymous page."""
     from .output import staged_output
 
-    view = app.radio.view
-    if view is None or app.busy:
+    if not _ready(app):
         return
+    view = app.radio.view
     options = view.options
 
     def task(progress, cancel):
@@ -515,7 +569,8 @@ def open_report(app):
             out = app._report_output('radio-')
             with staged_output(out, cancel) as staged:
                 page = radio_page.write(view.events, staged / 'report', bin_minutes=options.bin_minutes,
-                                        anonymous=app.anonymize, limited=view.limited, notes=view.lines[1:],
+                                        anonymous=app.anonymize, limited=view.limited, days=options.days,
+                                        known_aliases=view.names, notes=view.lines[1:],
                                         morning=options.morning, evening=options.evening, split=view.split,
                                         split_error=view.split_error, cancel=cancel)
             return 'radio_report', out / 'report' / page.name
@@ -529,7 +584,9 @@ def open_report(app):
 
 @safety.action('radio')
 def copy_settings(app, period, clipboard=None):
-    text = app.radio.view.settings.get(period) if app.radio.view else None
+    if app.anonymize or not _ready(app):
+        return
+    text = app.radio.view.settings.get(period)
     if text:
         (clipboard or imgui.set_clipboard_text)(text)
         app.status = f'Copied the {period} settings. They contain receiver serials: keep them private.'
@@ -542,24 +599,41 @@ def handle(app, event, value):
     if event == 'radio_background':
         state.loading = None
         if value is not None:
-            quiet = (app.busy or app.error) and value[0] == 'radio'
+            quiet = value[0] in ('radio', 'radio_saved') and (
+                app.busy or app.error or app.tab != 'Radio over time' or (app.result and app.result.room_note))
             status = app.status, app.error
             handle(app, *value)
             if quiet:
                 app.status, app.error = status
         return True
     if event == 'radio':
-        names = sorted(value.clock)
-        shown = sorted(state.view.clock) if state.view else []
-        previous = shown[state.receiver] if state.receiver < len(shown) else None
+        def selection(before, index, missing, choices):
+            # A shorter period can hide the selected receiver. Remember it until the user picks another.
+            serial = missing
+            if serial is None and 0 <= index < len(before):
+                serial = next((key for key, name in state.view.names.items() if name == before[index]), None)
+            label = value.names.get(serial)
+            return (choices.index(label), None) if label in choices else (0, serial)
+
+        names = value.receivers
+        shown = state.view.receivers if state.view else []
         scanners = sorted(value.ambient)
         old = sorted(state.view.ambient) if state.view else []
-        scanner = old[state.scanner] if state.scanner < len(old) else None
-        state.scanner = scanners.index(scanner) if scanner in scanners else 0
+        state.receiver, state.missing_receiver = selection(shown, state.receiver, state.missing_receiver, names)
+        state.scanner, state.missing_scanner = selection(old, state.scanner, state.missing_scanner, scanners)
+        if app.anonymize:
+            state.aliases.update(value.names)
         state.ambient = bool(scanners) and (not value.clock or state.ambient or not old)
-        state.view, state.error = value, None
-        state.receiver = names.index(previous) if previous in names else 0
+        state.view, state.error, state.saved_note = value, None, None
         app.status, app.error = ('Radio history ready' if names or scanners else 'No channel readings found'), False
+    elif event == 'radio_saved':
+        added, failed = value
+        state.restore_options()
+        state.view = None
+        state.saved_note = (f'Saved {added:,} new reading{"s" if added != 1 else ""}. '
+                            'Charts were not updated. Choose Update from openhouse logs to try again.')
+        state.error = state.saved_note if failed else None
+        app.status, app.error = state.saved_note, failed
     elif event == 'radio_checked':
         serial, result, status = value
         state.check_result = (serial, result)
@@ -567,16 +641,22 @@ def handle(app, event, value):
             state.view.ambient[serial].data['status'] = status
         app.status, app.error = ('Scan check finished' if status else result), not status
     elif event == 'radio_failed':
+        state.restore_options()
         state.error = value
         app.show_error(value)
     elif event == 'radio_cleared':
-        state.view, state.error, state.receiver = None, None, 0
+        state.view, state.error, state.saved_note, state.receiver = None, None, None, 0
+        state.scanner = 0
+        state.missing_receiver = state.missing_scanner = None
         state.check_result = None
         state.check_date = state.check_times = state.check_channels = ''
         app.status, app.error = value, False
     elif event == 'radio_report':
         from .share import open_page
 
+        if not _ready(app):
+            app.show_error('The radio options changed. Open the report again when the charts are ready.')
+            return True
         try:
             open_page(value, app.scratch)
             app.status, app.error = 'Radio report opened', False
@@ -683,8 +763,8 @@ def _split(app, view):
     names = radio_page.split_names(view.split, view.names)
     # The hours the split was computed for, not the sliders' current position.
     morning, evening = view.morning, view.evening
-    for period, hours in (('day', f'{morning:%H:%M}-{evening:%H:%M}'), ('evening', f'{evening:%H:%M}-{morning:%H:%M}')):
-        tips.colored(theme.ACCENT, f'{period.title()} ({hours} local)')
+    for period, label in zip(('day', 'evening'), radio_page.period_labels(morning, evening, app.anonymize)):
+        tips.colored(theme.ACCENT, label)
         columns = ['Receiver', 'Current (MHz)', 'Estimated failed radio exchanges', 'Observed failed radio exchanges (windows)']
         reason = view.split['reasons'][period]
         if reason:
@@ -793,7 +873,7 @@ def _split_options(app, view):
 
 def _watch_options(app):
     state = app.radio
-    imgui.begin_disabled(state.watch is not None)
+    imgui.begin_disabled(state.watch is not None or app.dialog is not None or app.busy)
     label = 'Stop after (min, 0 = when you stop it)'
     width = imgui.get_font_size() * 6
     if width + imgui.calc_text_size(label).x + imgui.get_style().item_inner_spacing.x > imgui.get_content_region_avail().x:
@@ -827,7 +907,7 @@ def _clear_popup(app):
         imgui.end_popup()
 
 
-def _collection(app, view):
+def _collection(app):
     state = app.radio
     imgui.begin_disabled(app.busy or app.dialog is not None or state.loading is not None)
     if tips.button('Update from openhouse logs'):
@@ -836,9 +916,12 @@ def _collection(app, view):
     if tips.button('Import logs, scans or bug reports'):
         pick_import(app)
     theme.continue_row('Open wireless details', button=True)
-    if tips.button('Open wireless details') and view is not None:
+    ready = _ready(app)
+    imgui.begin_disabled(not ready)
+    if tips.button('Open wireless details') and ready:
         open_report(app)
         app.wake()
+    imgui.end_disabled()
     imgui.end_disabled()
     if state.watch is None and tips.button('Watch while playing'):
         toggle_watch(app)
@@ -883,7 +966,7 @@ def _scan_guide(app, name=None):
     if app.anonymize or not name:
         return
     state = app.radio
-    imgui.begin_disabled(app.busy or state.loading is not None)
+    imgui.begin_disabled(app.busy or app.dialog is not None or state.loading is not None)
     for attr, label, hint in (
             ('check_date', 'Start date', 'YYYY-MM-DD'),
             ('check_times', 'Local times', 'Start, on, off, on, off, end (HH:MM:SS)'),
@@ -911,7 +994,9 @@ def _ambient(app, view):
         tips.text(label)
         label = '##' + label
     imgui.set_next_item_width(width)
-    _, state.scanner = tips.combo(label, state.scanner, scanners)
+    changed, state.scanner = tips.combo(label, state.scanner, scanners)
+    if changed:
+        state.missing_scanner = None
     name = scanners[state.scanner]
     chart = view.ambient[name]
     data = chart.data
@@ -932,24 +1017,22 @@ def draw(app):
         tips.colored(theme.GOOD, 'Watching for new receiver readings while Walkthrough is open.')
         if tips.button('Stop watching'):
             toggle_watch(app)
-    if not view or not (view.clock or view.ambient):
-        tips.text("There isn't enough wireless history to compare yet.")
-        tips.text('Drop an all-channel scan JSONL here, import receiver logs or watch while playing.')
     if state.error:
-        imgui.push_style_color(imgui.Col_.text, theme.BAD)
-        tips.text(state.error)
-        imgui.pop_style_color()
-    if view is None:  # A first import is available even before history is loaded.
-        tips.text('Loading radio history...' if app.busy or state.loading is not None else
-                           'Use Update from openhouse logs to read the radio history.')
-    else:
+        tips.colored(theme.BAD, state.error)
+    elif state.loading is not None or (app.busy and view is None):
+        tips.text('Loading radio history...')
+    elif state.saved_note:
+        tips.text(state.saved_note)
+    elif not view or not view.events:
+        tips.text(NO_HISTORY)
+        if view is None:
+            tips.text('Use Update from openhouse logs to read the latest logs on this PC.')
+    if view:
         for line in view.lines:
             tips.text(line)
         if view.limited:
             tips.text(f'Showing the newest {radio_page.days_label(view.options.days)}.')
-        if not view.events:
-            tips.text(NO_HISTORY)
-        elif not view.clock and not view.ambient:
+        if view.events and not view.clock and not view.ambient:
             tips.text(radio_page.NO_ROWS + '. ' + radio_page.NO_ROWS_HELP)
     if view and view.ambient:
         if view.clock:
@@ -966,7 +1049,9 @@ def draw(app):
         names = view.receivers
         state.receiver = min(state.receiver, len(names) - 1)
         imgui.set_next_item_width(imgui.get_font_size() * 12)
-        _, state.receiver = tips.combo('Receiver', state.receiver, names)
+        changed, state.receiver = tips.combo('Receiver', state.receiver, names)
+        if changed:
+            state.missing_receiver = None
         label = 'Day and evening' if app.anonymize else 'Hour of day'
         extra = imgui.get_frame_height() + imgui.get_style().item_inner_spacing.x
         if imgui.radio_button(label, not state.timeline):
@@ -985,8 +1070,8 @@ def draw(app):
             tips.text('No channel readings in this period.')
     if not view or not view.ambient:
         _scan_guide(app)
-    _collection(app, view)
-    imgui.begin_disabled(app.busy or state.loading is not None)
+    _collection(app)
+    imgui.begin_disabled(app.busy or app.dialog is not None or state.loading is not None)
     changed = _options(app)
     imgui.end_disabled()
     if view and view.events and (view.clock or not view.ambient or any(
@@ -998,7 +1083,9 @@ def draw(app):
         imgui.begin_disabled(app.busy or state.loading is not None or app.dialog is not None)
         changed |= _split_options(app, view)
         imgui.end_disabled()
+        imgui.begin_disabled(not _ready(app))
         _split(app, view)
+        imgui.end_disabled()
     imgui.spacing()
     tips.text(KEEP_OPENING)
     if changed:

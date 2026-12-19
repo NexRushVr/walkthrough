@@ -16,6 +16,9 @@ VERSION = '0.2.0b5'
 FATAL = ('Walkthrough hit a problem and has to close. Details were saved to the Walkthrough folder '
          'in your local app data.')
 UNSAVED = 'Walkthrough hit a problem and has to close. Details could NOT be saved.'
+INSTALL_APP = ('A desktop package is missing. In the folder with pyproject.toml, run '
+               'python -m pip install ".[app]" in PowerShell. If you start with py -3.12, '
+               'run py -3.12 -m pip install ".[app]" instead.')
 MESSAGES = {
     'window layout': 'The window layout hit a problem.',
     'tab': 'This tab hit a problem. Details were saved.',
@@ -165,30 +168,58 @@ def record(where, error, tb=None, *, fatal=False):
         return False
 
 
+class MissingEdge(FileNotFoundError):
+    """The report was saved but the desktop could not find its viewer."""
+
+
+def _missing_package(error):
+    return isinstance(error, ModuleNotFoundError) and (error.name or '').partition('.')[0] in {
+        'imgui_bundle', 'glfw', 'OpenGL', 'PIL', 'websocket', 'numpy'}
+
+
 def failure(where, error):
     from walkthrough import replay
 
     if isinstance(error, replay.RunCancelled):
         return 'Cancelled'
     record(where, error)
+    if _missing_package(error):
+        return INSTALL_APP
+    if isinstance(error, MissingEdge):
+        from walkthrough.findings import PAGES
+
+        pages = {'index.html', 'radio_history.html', *(name for name, _ in PAGES)}
+        page = error.args[0] if len(error.args) == 1 else None
+        if type(page) is not str or page not in pages:
+            page = 'index.html'
+        return f'Microsoft Edge was not found. Open {page} in the report folder with your browser.'
     if isinstance(error, replay.RoomChanged):
         return 'Room changed. Stop and check your room setup before replaying.'
     if isinstance(error, replay.InsufficientSpace) or any(
             isinstance(cause, OSError) and cause.errno == errno.ENOSPC for cause in (error, error.__cause__)):
         return 'Not enough space. Free disk space or choose another scratch folder.'
     if isinstance(error, replay.LHToolError):
-        return 'lhtool may be incompatible. Choose a matching or newer build.'
+        return f'lhtool may be incompatible. Select a matching or newer build in {replay.TOOL_PICKER}'
     if isinstance(error, replay.MissingLHTool):
-        return 'lhtool.exe was not found. Browse for the replay tool on Overview.'
+        return f'lhtool.exe was not found. Go to {replay.TOOL_PICKER}'
+    if isinstance(error, replay.InputError):
+        from walkthrough import catalog
+
+        if str(error) in (catalog.LIBRARY_CONFLICT, catalog.REPORT_CONFLICT):
+            return str(error)
     if isinstance(error, (ValueError, replay.SteamVRRunning)) and len(error.args) == 1 and type(error.args[0]) is str:
         hint = error.args[0]
-        for text in (*_INPUT_HINTS, replay.ZIP_READ_ERROR, replay.STEAMVR_MESSAGE):
+        for text in (*_INPUT_HINTS, replay.ZIP_READ_ERROR, replay.ZIP_NAME_ERROR, replay.STEAMVR_MESSAGE, replay.INPUT_CHANGED):
             if text == hint:
                 return text
         if hint == replay.MISSING_LHTOOL:
-            return 'lhtool.exe was not found. Browse for the replay tool on Overview.'
+            return f'lhtool.exe was not found. Go to {replay.TOOL_PICKER}'
         if hint.startswith('The bug-report zip is missing recording/'):
             return 'The zip has no recording. Export a bug report with a recording included.'
+        if hint == 'The bug-report zip is missing config/roommap.json. Export a bug report with its saved room map.':
+            return 'This ZIP is missing the room map. Export another bug report with the recording and room map.'
+        if hint == 'The bug-report zip contains several recordings. Extract the intended recording and its room map.':
+            return 'This ZIP contains several recordings. Choose a report with only the session you want to check.'
         if hint in _report_set_messages():
             return hint
     if where == 'replay' and isinstance(error, FileNotFoundError):
@@ -232,7 +263,9 @@ class Hooks:
         self.shown = True
         saved = record('startup or window loop', error, tb, fatal=True)
         with suppress(Exception):
-            if saved:
+            if _missing_package(error):
+                _message_box(INSTALL_APP)
+            elif saved:
                 _message_box()
             else:
                 _message_box(UNSAVED)

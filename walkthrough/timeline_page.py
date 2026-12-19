@@ -100,12 +100,14 @@ def _clips(data, clips, first):
         start, end = clip['start_s'], clip['end_s']
         first_time, last_time = clip_times(start, end)
         rows = sorted(clip['evidence'], key=lambda e: -e['severity'])
-        command = (f'walkthrough trim report.zip --clip {number} --pre-roll {data["pre_roll_s"]} '
+        command = (f'python -m walkthrough trim report.zip --clip {number} --pre-roll {data["pre_roll_s"]} '
                    f'--post-roll {data["post_roll_s"]} --out clip-{number}.zip')
         parts.append(f'<article id="clip-{number}"><h3 title="{start:.3f} to {end:.3f} s">#{number} &nbsp; {first_time} to {last_time}</h3>'
                      f'<p>{escape(evidence(rows[0]))}</p>')
         parts.extend(f'<p>{escape(evidence(row))}</p>' for row in rows[1:] if row['kind'] == 'loss')
-        parts.append(f'<details><summary>Expert · Trim this clip</summary><code>{escape(command)}</code></details>')
+        parts.append('<details><summary>Expert · Trim this clip</summary>'
+                     '<p>Run this in the folder with pyproject.toml. Replace report.zip with your original file.</p>'
+                     f'<code>{escape(command)}</code></details>')
         other = [row for row in rows[1:] if row['kind'] != 'loss']
         if other:
             items = ''.join(f'<li>{escape(evidence(e))}</li>' for e in other)

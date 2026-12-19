@@ -21,6 +21,8 @@ UNKNOWN = 'Insufficient evidence'
 CLOCKS = ('Recording time starts at the first captured report. Each live log starts at its own first minute. '
           'Do not align them without a shared marker. Replay cannot prove what a game saw.')
 LIMITS = f'Timing needs {MIN_SWEEPS} sweeps and {MIN_PAIRS} timed pairs per device and base.'
+ANONYMOUS_COMPARISON = ('To compare, restart Walkthrough without --anonymize. Reopen your private original recordings '
+                        'one at a time. For each, choose Advanced > Compare sessions > Add open recording to library.')
 
 
 @dataclass(frozen=True)
@@ -278,12 +280,16 @@ def notices(driver, planes, optical, roles):
     return warnings
 
 
-def _intro(result, timeline, roles=None):
+def _intro(result, timeline, body, roles=None):
     symbol, color = {v.GOOD: ('&#10003;', 'var(--lit)'), v.CHECK: ('&#9888;', 'var(--hot)'),
                      v.PROBLEM: ('&#10006;', '#e34545'), v.UNKNOWN: ('&minus;', 'var(--muted)')}[result.rating]
     facts = ''.join(f'<div><dt>{escape(key)}</dt><dd>{escape(value)}</dd></div>' for key, value in result.facts)
-    who = (f'<p><strong>{escape(result.device)}</strong> &middot; {escape(result.placement)} '
-           '<a href="body_roles.html">Check tracker placement</a></p>') if result.device else ''
+    who = ''
+    if result.device:
+        link = role(body, result.device)[1]
+        check = f' <a href="{link}">Check tracker placement</a>' if link else ''
+        label = f' &middot; {escape(result.placement)}' if result.placement else ''
+        who = f'<p><strong>{escape(result.device)}</strong>{label}{check}</p>'
     actions = []
     if timeline:
         link = f'#clip-{result.clip}' if result.clip else ''
@@ -325,6 +331,9 @@ def write_index(path, recording, note=None):
     tests = ''.join(f'<details><summary>{escape(name)}</summary><ol>'
                     + ''.join(f'<li>{escape(step)}</li>' for step in steps)
                     + '</ol></details>' for name, steps in v.TESTS.items())
+    comparison = (escape(ANONYMOUS_COMPARISON) if body.get('anonymized') else
+                  'Open each recording in Walkthrough and choose <strong>Did my change help?</strong> '
+                  'on Home to add it to your private library.')
     page = f'''{index_header(reports[0])}<style>{STYLE}
 a{{color:var(--blue)}}nav ul{{display:flex;flex-wrap:wrap;gap:8px 24px;padding:0;list-style:none}}
 article{{display:flex;flex-direction:column;gap:6px;border-top:1px solid var(--line);padding:16px 0}}
@@ -338,11 +347,10 @@ grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));padding:18px;
 dt{{color:var(--muted)}}dd{{font-size:1.4rem;font-weight:600;margin:0}}main{{overflow-wrap:anywhere}}
 #glossary dl{{display:block}}#glossary dt{{font-weight:bold}}#glossary dd{{font-size:1rem;margin:0 0 12px}}
 </style></head><body><main><header><p class="sub">{escape(recording)}</p></header>
-{annotate(_intro(result, timeline, usable))}{warning}
+{annotate(_intro(result, timeline, body, usable))}{warning}
 <nav aria-label="Analysis pages"><ul>{links}</ul></nav>
 <details><summary>Try this test</summary>
-<p>Keep the same trackers and room map. Open each recording in Walkthrough and choose
-<strong>Did my change help?</strong> on Home to add it to your private library.</p>{tests}</details>
+<p>Keep the same trackers and room map. {comparison}</p>{tests}</details>
 <details><summary>Details &middot; Other checks and recording information</summary>
 {line}<p>Missing motion samples are gaps in movement data. Failed radio exchanges are reported by the receiver.
 Neither count measures tracking interruptions.</p>{annotate(''.join(rows))}</details>

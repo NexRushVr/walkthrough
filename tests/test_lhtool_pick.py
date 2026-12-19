@@ -394,7 +394,9 @@ def test_automatic_older_tool_stops_before_replay(cli_run, tmp_path, capsys):
     error = capsys.readouterr().err
     assert started == []
     assert 'This lhtool (1.2.2) is older than the recording (1.2.3). Every lhtool.exe found is older.' in error
-    assert 'To try this one anyway, select it with --lhtool or Browse.' in error and str(old) in error
+    assert ('To try this one anyway, select it with --lhtool or use '
+            'Advanced > Replay settings > Choose replay tool...') in error
+    assert str(old) in error
     assert 'Measuring recording duration' not in error
     assert run(report_zip(tmp_path / 'again'), '--anonymize') == 1
     anonymous = capsys.readouterr().err
@@ -686,7 +688,7 @@ def test_mcp_wording_for_lhtool_warnings(replay):
     text = (f'Warning! Replaying anyway because you selected it. The automatic search would use lhtool 1.2.4. '
             f'{replay.SELECTED_ALTERNATIVE}')
     worded = mcp_server._wording(text, 'preflight')
-    assert 'Browse' not in worded and 'in the app' not in worded and '--lhtool set to that tool' in worded
+    assert 'Choose replay tool' not in worded and 'in the app' not in worded and '--lhtool set to that tool' in worded
     assert 'because the server was started with it' in worded
     assert mcp_server._wording(replay.TOOL_HELP, 'preflight').startswith('Ask the person running the server')
 

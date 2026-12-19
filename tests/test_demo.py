@@ -73,6 +73,36 @@ def test_planted_loss_and_control(reports):
     assert 'expected motion' not in html and 'receiving light' not in html
 
 
+def test_anonymous_report_comparison_guidance(reports):
+    html = reports.index.read_text(encoding='utf-8')
+    assert 'without --anonymize' in html and 'original recordings' in html
+    assert 'Did my change help?' not in html
+
+
+def test_anonymous_app_comparison_guidance(tmp_path, monkeypatch):
+    pytest.importorskip('imgui_bundle')
+    from imgui_bundle import imgui
+    from test_app_safety import frames
+    from walkthrough.app.main import App
+
+    app = App(tmp_path, tmp_path, anonymize=True)
+    lines, wrapped = [], imgui.text_wrapped
+
+    def observe(line):
+        lines.append(line)
+        wrapped(line)
+
+    monkeypatch.setattr(imgui, 'text_wrapped', observe)
+    with frames(app) as render:
+        for tab in ('Home', 'Sessions'):
+            lines.clear()
+            app.advanced = tab == 'Sessions'
+            app.navigate(tab)
+            render()
+            assert not app.draw_failures and app.sessions is None
+            assert any('without --anonymize' in line and 'original recordings' in line for line in lines)
+
+
 def test_demo_cli_is_deterministic_and_local(reports, tmp_path, monkeypatch):
     def unexpected_replay(*args, **kwargs):
         pytest.fail('The demo should never start a replay')

@@ -1,7 +1,7 @@
 """The full replay shared by reports, clip selection and trim validation."""
 
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 from pathlib import Path
@@ -29,6 +29,12 @@ class Analysis:
     def verify(self, cancel):
         if self.identity:
             saved.verify_replay(self.identity, self.inputs, self.tool, replay.FULL_OPTIONS, self.anonymize, cancel)
+        if self.inputs.archive_hash:
+            try:
+                if extract.sha256(self.inputs.archive, cancel) != self.inputs.archive_hash:
+                    raise replay.InputError(replay.INPUT_CHANGED)
+            except OSError as error:
+                raise replay.InputError(replay.INPUT_CHANGED) from error
 
     def save(self, cancel):
         if self.pending:
@@ -50,7 +56,7 @@ def _restore(root, identity, scratch, inputs, recording_hash, cancel):
         for value in fields.values():
             json.loads(str(value))
         source = info['inputs']['recording']
-        if source['sha256'] != recording_hash:
+        if source['sha256'] != recording_hash or 'stations' not in info['inputs']['replay_events']:
             return None
         # A renamed loose file or a repacked zip can have the same capture. Its current
         # display name belongs in reports. Only change the verified private scratch copy.
@@ -68,28 +74,40 @@ def _restore(root, identity, scratch, inputs, recording_hash, cancel):
     return result, cache
 
 
+def _check_decoded(cache, recording_hash):
+    info, _ = report.load(cache)
+    if info['inputs']['recording']['sha256'] != recording_hash:
+        raise replay.InputError(replay.INPUT_CHANGED)
+
+
 def analyze(source, scratch, tool, stage, cancel, room, *, anonymize=False, remembered=False,
             keep_scratch=False, no_cache=False, cache_root=None, need_arrays=True, expected_recording=None,
-            replay_priority='normal'):
+            expected_room=None, replay_priority='normal'):
+    archive_hash = None
+    if not isinstance(source, replay.Inputs) and Path(source).suffix.lower() == '.zip':
+        archive_hash = extract.sha256(replay.local_path(source), cancel)
     inputs, tool = replay.prepare(source, scratch, tool, stage, cancel, room, anonymize=anonymize,
                                   remembered=remembered)
     # Kept scratch promises the actual replay copies, command logs and inventory.
     reuse = not (no_cache or keep_scratch)
-    recording_hash = extract.sha256(inputs.recording, cancel) if reuse or expected_recording else None
-    if expected_recording and recording_hash != expected_recording:
-        raise ValueError('The recording changed. Open it again to rebuild the Timeline.')
-
-    identity = pending = room_digest = None
+    signature = replay.file_signature(inputs.recording.stat())
+    recording_hash = extract.sha256(inputs.recording, cancel)
+    room_hash = extract.sha256(inputs.room, cancel)
+    if ((expected_recording and recording_hash != expected_recording)
+            or (expected_room and room_hash != expected_room)):
+        raise replay.InputError(replay.INPUT_CHANGED)
+    inputs = replace(inputs, room_hash=room_hash, archive_hash=archive_hash, recording_signature=signature)
+    tool_hash = extract.sha256(tool, cancel)
+    identity = saved.replay_key(recording_hash, room_hash, tool, tool_hash, replay.FULL_OPTIONS, anonymize)
+    pending = None
     if reuse:
         root = cache_root or saved.location()
-        room_hash = extract.sha256(inputs.room, cancel)
-        tool_hash = extract.sha256(tool, cancel)
-        identity = saved.replay_key(recording_hash, room_hash, tool, tool_hash, replay.FULL_OPTIONS, anonymize)
         hit = _restore(root, identity, scratch, inputs, recording_hash, cancel)
         if hit:
             saved.verify_replay(identity, inputs, tool, replay.FULL_OPTIONS, anonymize, cancel)
             replay._check_steamvr()
-            if inputs.room_note and inputs.room.stat().st_mtime_ns > inputs.recording.stat().st_mtime_ns:
+            if (inputs.room_note and not inputs.archive
+                    and inputs.room.stat().st_mtime_ns > inputs.recording.stat().st_mtime_ns):
                 print(replay.NEWER_ROOM_WARNING, file=sys.stderr, flush=True)
             stage('Using saved analysis', .55)
             result, cache = hit
@@ -101,12 +119,14 @@ def analyze(source, scratch, tool, stage, cancel, room, *, anonymize=False, reme
                 except (ValueError, KeyError, IndexError, TypeError, OverflowError):
                     # The decoder could not consume this trace. Retry once through the normal path.
                     hit = None
+                else:
+                    _check_decoded(cache, recording_hash)
                 saved.verify_replay(identity, inputs, tool, replay.FULL_OPTIONS, anonymize, cancel)
                 pending = root, identity
             if hit:
                 return Analysis(inputs, tool, result, cache, pending, identity, anonymize)
-        room_digest = hashlib.sha256()
 
+    room_digest = hashlib.sha256()
     seconds = replay.measure(inputs, scratch, stage, cancel)
     # Join on every exit and preserve replay-first error ordering, including trim retries.
     with extract.decoding(inputs.recording, cancel) if need_arrays else nullcontext() as decoded:
@@ -117,11 +137,12 @@ def analyze(source, scratch, tool, stage, cancel, room, *, anonymize=False, reme
         if need_arrays:
             stage('Extracting tracking data', .55)
             cache = extract.build(inputs.recording, result, cancel, decoded)
+            _check_decoded(cache, recording_hash)
+    # The solver may rewrite its room map. Compare the bytes copied before it started.
+    if (room_digest.hexdigest() != room_hash
+            or extract.sha256(result.trace.with_name('capture.lhraw'), cancel) != recording_hash):
+        raise replay.InputError(replay.INPUT_CHANGED)
+    saved.verify_replay(identity, inputs, tool, replay.FULL_OPTIONS, anonymize, cancel)
     if reuse:
-        # The solver may rewrite its room map. Compare the bytes copied before it started.
-        if (room_digest.hexdigest() != room_hash
-                or extract.sha256(result.trace.with_name('capture.lhraw'), cancel) != recording_hash):
-            raise replay.InputError('The recording or room map changed during replay. Run the analysis again.')
-        saved.verify_replay(identity, inputs, tool, replay.FULL_OPTIONS, anonymize, cancel)
         pending = root, identity
     return Analysis(inputs, tool, result, cache, pending, identity, anonymize)

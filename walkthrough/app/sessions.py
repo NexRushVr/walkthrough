@@ -1,5 +1,7 @@
 """Private Sessions tab. Reading the library requires an explicit action."""
 
+from pathlib import PureWindowsPath
+
 from imgui_bundle import imgui, portable_file_dialogs
 
 from walkthrough import body_roles, catalog, compare, replay, report, verdicts
@@ -11,6 +13,21 @@ from .output import staged_output
 def shown(value):
     """Display any stored text. Unpaired surrogates and NUL characters are escaped, never passed to ImGui."""
     return str(value).encode('utf-8', 'backslashreplace').decode('utf-8').replace('\0', '\\0')
+
+
+def _location(label, path, stale):
+    tips.colored(theme.WARN if stale else theme.ACCENT, label + (' (unverifiable)' if stale else ''))
+    imgui.push_text_wrap_pos(0.)
+    imgui.text_unformatted(shown(PureWindowsPath(path).name or path))
+    imgui.pop_text_wrap_pos()
+    if tips.button('Copy location'):
+        imgui.set_clipboard_text(shown(path))
+    theme.continue_row('Show full location', extra=imgui.get_frame_height())
+    if imgui.tree_node('Show full location'):
+        imgui.push_text_wrap_pos(0.)
+        imgui.text_unformatted(shown(path))
+        imgui.pop_text_wrap_pos()
+        imgui.tree_pop()
 
 
 class Sessions:
@@ -32,6 +49,8 @@ class Sessions:
         self.confirmed = {}
         self.sort = 0
         self.cards = []
+        self._layout = None
+        self._focused_card = None
         self.edit_device = self.edit_role = 0
         self.edit_result = None
         self.priority = {}
@@ -46,7 +65,7 @@ class Sessions:
         body, radio, _, _, driver = reports
         catalog.apply_roles(body, self.entries)
         self.confirmed[path] = {name for name, row in body['devices'].items() if row.get('confirmed_role')}
-        tracking = verdicts.tracking(driver.get('replay'))
+        tracking = verdicts.tracking(driver.get('replay'), activity=radio)
         self.priority[path] = tracking.device
         self.badges[path] = (tracking.rating, verdicts.wireless(radio).rating)
 
@@ -113,6 +132,7 @@ class Sessions:
         return shown(f"{number}{date}   /   {report.recording_time(entry['duration_s'])}")
 
     def sort_cards(self):
+        self._layout = None
         field = 'capture_time' if self.sort < 2 else 'duration_s'
         self.cards.sort(key=lambda card: self.entries[card[0]][field] or ('' if self.sort < 2 else 0),
                         reverse=self.sort in (0, 2))
@@ -142,11 +162,15 @@ class Sessions:
         imgui.text_unformatted(f"Verified copies: {state['copies']}   Devices: {len(entry['devices'])}")
         if catalog.invalid_map(entry):
             tips.text(catalog.map_reason(entry))
-        for item in entry['copies']:
-            for field, stale in [('source', 'stale_sources'), ('report', 'unverifiable_reports')]:
+        for index, item in enumerate(entry['copies']):
+            for field, label, stale in [('source', 'Recording file', 'stale_sources'),
+                                        ('report', 'Report folder', 'unverifiable_reports')]:
                 if field in item:
-                    flag = ' (unverifiable)' if item[field] in state[stale] else ''
-                    imgui.text_unformatted(shown(f"{field.title()}{flag}: {item[field]}"))
+                    imgui.push_id(f'{index}-{field}')
+                    try:
+                        _location(label, item[field], item[field] in state[stale])
+                    finally:
+                        imgui.pop_id()
             imgui.text_unformatted(shown(f"Map: {item['map_source']}   Build: {item['build'] or 'unknown'}"))
             if item.get('report') not in state['unverifiable_reports']:
                 for row in item.get('worst_intervals', []):
@@ -159,7 +183,8 @@ class Sessions:
         reports = catalog.linked_report(*self.bindings[path])
         if reports is None:
             raise report.OldReport('Report link unverifiable. Refresh the catalog or select another report.')
-        catalog.apply_roles(reports[0], self.entries)
+        # A placement can change while this library stays open.
+        catalog.apply_roles(reports[0], catalog.read(self.folder))
         return reports
 
     def _devices(self, path):
@@ -293,22 +318,95 @@ class Sessions:
                     imgui.pop_font()
         tips.text(compare.REPEAT)
 
+    def _card_runs(self, width, columns):
+        """Group consecutive rows with the same layout. Let ImGui measure each kind once."""
+        layout = width, columns, imgui.get_font_size(), tuple(self.reports), len(self.cards)
+        if layout != self._layout:
+            # Stretch columns split the space between the borders, with any spare pixel on the right.
+            space = int(width) - columns - 1
+            padding = 2 * imgui.get_style().cell_padding.x
+            self._runs, self._heights, self._linked = [], {}, {}
+            for start in range(0, len(self.cards), columns):
+                row = []
+                for col, (key, index) in enumerate(self.cards[start:start + columns]):
+                    entry = self.entries[key]
+                    warning = entry['map_mismatch'] or catalog.invalid_map(entry)
+                    title = self.link_labels[index] if index is not None else self._title(key, index)
+                    wrap = (space + col) // columns - padding
+                    height = imgui.calc_text_size(title, wrap_width=wrap).y
+                    ratings = self.badges[self.links[index]] if index is not None else None
+                    if index is not None:
+                        self._linked[index] = start + col
+                    side = self.reports.index(index) if index in self.reports else None
+                    row.append((height, warning, ratings, side))
+                kind = tuple(row)
+                if self._runs and self._runs[-1][0] == kind:
+                    self._runs[-1][2] += 1
+                else:
+                    self._runs.append([kind, start, 1])
+            self._layout = layout
+        return self._runs
+
+    def _draw_cards(self, app, width, columns):
+        runs = self._card_runs(width, columns)
+        context = imgui.get_current_context()
+        draw = imgui.get_window_draw_list()
+        top, bottom = draw.get_clip_rect_min().y, draw.get_clip_rect_max().y
+        # Keep the focused control alive after wheel scrolling. Tab may cross any number
+        # of recordings without a usable report, so include the adjacent linked cards.
+        keep = []
+        if self._focused_card and self._focused_card[0] == context.nav_id:
+            index = self._focused_card[1]
+            keep = [self._linked[index]]
+            if context.nav_move_scoring_items:
+                linked = list(self._linked)
+                pos = linked.index(index)
+                keep = [self._linked[i] for i in linked[max(0, pos - 1):pos + 2]]
+
+        clipper = imgui.ListClipper()
+        for kind, start, rows in runs:
+            height = self._heights.get(kind, -1)
+            clipper.begin(rows, height)
+            needed = False
+            for number in keep:
+                row = (number - start) // columns
+                if 0 <= row < rows:
+                    clipper.include_item_by_index(row)
+                    needed = True
+            y = clipper.start_pos_y
+            end = y + rows * height
+            if context.nav_move_scoring_items:
+                target = context.nav_scoring_no_clip_rect
+                needed |= y < target.max.y and end > target.min.y
+                needed |= y < bottom + height and end > top - height
+            while clipper.step():
+                # Step includes at least one row even for a wholly clipped run.
+                if height > 0 and not needed and (y >= bottom or end <= top):
+                    clipper.end()
+                    break
+                first = start + columns * clipper.display_start
+                stop = min(len(self.cards), start + columns * clipper.display_end)
+                for number in range(first, stop):
+                    key, index = self.cards[number]
+                    imgui.table_next_column()
+                    imgui.push_id(index if index is not None else key)
+                    try:
+                        self.card(app, key, index)
+                    finally:
+                        imgui.pop_id()
+            self._heights[kind] = clipper.items_height
+
     def library(self, app):
         tips.separator('Private recordings')
         imgui.set_next_item_width(min(210 * theme.scale(), imgui.get_content_region_avail().x * .6))
         changed, self.sort = tips.combo('Sort by', self.sort, ['Newest', 'Oldest', 'Longest', 'Shortest'])
         if changed:
             self.sort_cards()
-        columns = 2 if imgui.get_content_region_avail().x >= 850 * theme.scale() else 1
+        width = imgui.get_content_region_avail().x
+        columns = 2 if width >= 850 * theme.scale() else 1
         if imgui.begin_table('library', columns, imgui.TableFlags_.borders | imgui.TableFlags_.row_bg):
             try:
-                for number, (key, index) in enumerate(self.cards):
-                    imgui.table_next_column()
-                    imgui.push_id(number)
-                    try:
-                        self.card(app, key, index)
-                    finally:
-                        imgui.pop_id()
+                self._draw_cards(app, width, columns)
             finally:
                 imgui.end_table()
         if tips.header('Private file links and recording details'):
@@ -343,6 +441,8 @@ class Sessions:
                     if tips.button(label) and not selected:
                         self.pick(app, side, index)
                         app.navigate('Sessions')
+                    if imgui.is_item_focused():
+                        self._focused_card = imgui.get_item_id(), index
                 finally:
                     imgui.end_disabled()
         imgui.spacing()
@@ -365,6 +465,12 @@ def _start(app, task):
 def handle(app, event, value):
     """Publish complete results. Failed selections keep both previous devices."""
     panel = app.sessions
+    if event == 'sessions_rebuild':
+        if not app.cancel.is_set() and app.result is value.edit_result:
+            app.sessions = value
+            _rebuild(app)
+            return
+        event = 'sessions_confirmed'  # The save finished before cancellation.
     if event == 'sessions_unavailable':
         panel.notice = value
         app.show_error(value)
@@ -413,7 +519,7 @@ def _can_save(app):
             and not app.result.anonymized)
 
 
-PLACEMENT_NOTICE = 'The open report has earlier placements. Build an updated report before saving a copy.'
+PLACEMENT_NOTICE = 'Your report still uses the old placements. These results are outdated.'
 
 
 def placements_changed(body, entries):
@@ -426,14 +532,38 @@ def pending_placements(app):
     return bool(_can_save(app) and app.sessions and placements_changed(app.data.body, app.sessions.entries))
 
 
+def _rebuild(app):
+    app.start_recording(app.result.source, expected_recording=catalog.input_hash(app.data.body, 'recording'),
+                        expected_room=catalog.input_hash(app.data.body, 'source_room'))
+
+
+def _edited_placement(app):
+    panel = app.sessions
+    if panel.edit_result is not app.result or not panel.edit_role:
+        return None
+    body = app.data.body
+    device = list(body['devices'])[panel.edit_device]
+    role = sorted(body_roles.ROLES)[panel.edit_role - 1]
+    saved = panel.entries.get(catalog.input_hash(body, 'recording'), {}).get('confirmed_roles', {})
+    # An untouched suggestion in Worn on is not a private confirmation.
+    if role != saved.get(device, compare.role(body['devices'][device])):
+        return device, role
+    return None
+
+
 def rebuild_placements(app):
     tips.colored(theme.WARN, PLACEMENT_NOTICE)
-    if tips.button('Build report with saved placements'):
-        app.start_recording(app.result.source)
+    imgui.begin_disabled(app.busy or app.dialog is not None)
+    if tips.button('Save and rebuild report'):
+        if choice := _edited_placement(app):
+            save_open(app, choice, rebuild=True)
+        else:
+            _rebuild(app)
+    imgui.end_disabled()
 
 
 @safety.action('sessions')
-def save_open(app, confirmation=None):
+def save_open(app, confirmation=None, *, rebuild=False):
     if not _can_save(app) or app.busy:
         return
     panel, result = _panel(app), app.result
@@ -448,12 +578,15 @@ def save_open(app, confirmation=None):
         fresh = Sessions(panel.folder)
         fresh.sort = panel.sort
         path = str(replay._path_key(result.out))
-        fresh._read(progress, cancel, preferred=path)
+        # A written placement is final. Finish refreshing so Cancel cannot hide that save.
+        fresh._read(progress, None if confirmation else cancel, preferred=path)
         fresh.select(list(fresh.entries).index(key))
         if confirmation:
             fresh.edit_result = result
             fresh.edit_device = panel.edit_device
             fresh.edit_role = panel.edit_role
+            if rebuild:
+                return 'sessions_rebuild', fresh
         return ('sessions_confirmed' if confirmation else 'sessions_added'), fresh
 
     _start(app, write)
@@ -468,8 +601,10 @@ def placement_editor(app):
     saved = panel.entries.get(key, {}).get('confirmed_roles', {})
     choices = sorted(body_roles.ROLES)
     devices = list(rows)
-    if panel.edit_result is not app.result:
-        panel.edit_device = devices.index(app.focus_device) if app.focus_device in rows else 0
+    if app.placement_device or panel.edit_result is not app.result:
+        target = app.placement_device or app.focus_device
+        panel.edit_device = devices.index(target) if target in rows else 0
+        app.placement_device = None
         panel.edit_result = app.result
         panel.edit_role = None
     tips.separator('Confirm or correct a placement')
@@ -484,17 +619,19 @@ def placement_editor(app):
             panel.edit_role = choices.index(role) + 1 if role in choices else 0
         imgui.set_next_item_width(width)
         _, panel.edit_role = tips.combo('Worn on', panel.edit_role, ['Choose a placement', *choices])
+        duplicate = False
         if panel.edit_role:
             role = choices[panel.edit_role - 1]
-            if any(saved.get(d, compare.role(r)) == role for d, r in rows.items() if d != device):
-                tips.colored(theme.WARN, 'Another tracker also has this placement. Check both trackers.')
-            if tips.button('Save placement privately'):
+            other = next((d for d, r in rows.items() if d != device and saved.get(d, compare.role(r)) == role), None)
+            duplicate = other is not None
+            if duplicate:
+                tips.colored(theme.WARN, f'{shown(other)} also has this placement. Check both trackers.')
+            if saved.get(device) != role and tips.button('Save placement privately'):
                 save_open(app, (device, role))
-        tips.text('Saves this recording and placement in your private library for future reports and comparisons.')
         if device in saved:
-            tips.colored(theme.GOOD, 'Saved placement for this recording - ' + saved[device])
-        if pending_placements(app):
-            rebuild_placements(app)
+            tips.text(f'{shown(device)} is saved as {saved[device]} in your private library.')
+        tips.text('To reuse saved placements, open your library in Compare sessions before opening the recording.')
+        return duplicate
     finally:
         imgui.end_disabled()
 

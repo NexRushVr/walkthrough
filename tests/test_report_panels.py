@@ -82,8 +82,6 @@ def test_scaled_controls_fit_content(report, tmp_path, monkeypatch, size, scale)
     from walkthrough.app import radio
 
     app = App(tmp_path, tmp_path)
-    app.load(report)
-    assert app.data
     monkeypatch.setattr(radio.radio_history, 'default_settings', lambda: tmp_path / 'settings.json')
     events = [radio.radio_history.parse_line(line) for line in TELEMETRY.splitlines()]
     app.radio.view = radio.RadioView.build(events, [])
@@ -104,11 +102,21 @@ def test_scaled_controls_fit_content(report, tmp_path, monkeypatch, size, scale)
     for widget in ('button', 'input_int', 'slider_int', 'slider_float', 'combo', 'checkbox', 'radio_button'):
         monkeypatch.setattr(imgui, widget, measure(getattr(imgui, widget)))
     with frames(app, size, scale) as render:
+        for _ in range(3):
+            render()
+            assert not app.draw_failures
+        assert {'##Open recording', '##Live overlay (OBS)'} <= drawn
+        drawn.clear()
+        app.load(report)
+        assert app.data
         for app.tab in panels.TABS:
             for _ in range(3):
                 render()
                 assert not app.draw_failures
-    assert {'##Tracking', '##Open recording', 'Clear history', 'Open full report', 'Receiver'} <= drawn
+            if app.tab == 'Home':
+                assert {'##Tracking', 'Open recording', 'Live overlay (OBS)'} <= drawn
+                assert '##Open recording' not in drawn
+    assert {'Clear history', 'Open full report', 'Receiver'} <= drawn
     assert not overflow, sorted(overflow)
 
 

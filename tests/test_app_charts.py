@@ -10,6 +10,57 @@ from walkthrough import timeline
 from walkthrough.app import panels, textures
 
 
+@pytest.mark.parametrize('switch', ['device', 'recording'])
+def test_wireless_zoom_stays_with_the_open_series(tmp_path, monkeypatch, switch):
+    from types import SimpleNamespace
+
+    import numpy as np
+    from imgui_bundle import implot
+    from test_app_safety import frames
+    from walkthrough import report
+    from walkthrough.app.main import App
+
+    app = App(tmp_path, tmp_path)
+    devices = {name: dict(direction={}) for name in ('Tracker 1', 'Tracker 2')}
+    wireless = dict(devices=devices, time_bin_s=1, schema_version=report.SCHEMA_VERSION)
+    small = np.arange(5.), np.array([0., 0., 2., 0., 0.])
+    large = np.arange(50.), np.array([0.] * 48 + [40., 0.])
+
+    def load(first):
+        data = panels.PanelData({}, wireless, {}, {}, {'Tracker 1': first, 'Tracker 2': large}, [], {}, {})
+        data.default_wireless = 0
+        app.load(SimpleNamespace(synthetic=True, room_note=None), data)
+        app.navigate('Wireless loss')
+
+    limits = []
+    plot = implot.plot_line
+
+    def measure(*args):
+        plot(*args)
+        bounds = implot.get_plot_limits()
+        limits.append((bounds.x.min, bounds.x.max, bounds.y.min, bounds.y.max))
+
+    monkeypatch.setattr(panels, 'draw', panels.radio)
+    monkeypatch.setattr(implot, 'plot_line', measure)
+    load(small)
+    with frames(app) as render:
+        render()
+        setup = implot.setup_axes_limits
+        with monkeypatch.context() as zoom:
+            zoom.setattr(implot, 'setup_axes_limits', lambda *args: setup(1, 3, 0, 1, implot.Cond_.always))
+            render()
+        render()
+        assert not app.draw_failures and limits[-1] == (1, 3, 0, 1)
+        if switch == 'device':
+            app.radio_device = 1
+        else:
+            load(large)
+        render()
+        assert not app.draw_failures
+        left, right, low, high = limits[-1]
+        assert left <= 0 and right >= 49 and low <= 0 and high >= 40
+
+
 def test_activity_pixels_and_clip_inputs(monkeypatch):
     colors = [(66, 78, 91), (87, 191, 132), (110, 168, 255), (255, 145, 60), (160, 160, 160)]
     devices = {key: dict(bins=[dict(activity=c) for c in levels])

@@ -140,6 +140,25 @@ def directory_link(link, target):
         link.symlink_to(target, target_is_directory=True)
 
 
+@pytest.mark.parametrize('stem', ['loss_map', 'timeline'])
+def test_partially_stamped_reports(run_cli, tmp_path, stem):
+    run, source, _ = run_cli
+    out = tmp_path / 'report'
+    assert run(out) == 0
+    key, entry, _ = catalog.add(tmp_path / 'library', source, report_dir=out)
+    item = entry['copies'][0]
+    path = out / f'{stem}.json'
+    data = json.loads(path.read_bytes())
+    del data['walkthrough_sha256']
+    path.write_text(json.dumps(data))
+    readable = inventory.report_set(out, stamps=False)
+    with pytest.raises(report.OldReport, match='damaged'):
+        inventory.check_stamps(out, dict(zip(report.REPORTS, readable)))
+    with pytest.raises(report.OldReport, match='damaged'):
+        inventory.report_set(out)
+    assert catalog.linked_report(key, item) is None
+
+
 def test_catalog_rejects_linked_paths(tmp_path):
     source, _ = replay_inputs(tmp_path / 'source')
     library = tmp_path / 'library'
@@ -885,13 +904,13 @@ def test_room_signature_matrix(anonymous, edit, status, reason):
     elif edit == 'bad-matrix':
         first['rotation'] = [[0, 0, 0]] * 3
     elif edit == 'turn':
-        first['rotation'] = [[1, -.00011, 0], [.00011, 1, 0], [0, 0, 1]]
+        first['rotation'] = [[1, -.00051, 0], [.00051, 1, 0], [0, 0, 1]]
     elif edit == 'jitter':
-        first['base_xyz_m'][0] = .00049
-        first['rotation'][0][1] = .000049
-        first['rotation'][1][0] = -.000049
+        first['base_xyz_m'][0] = .0007
+        first['rotation'][0][1] = .00023
+        first['rotation'][1][0] = -.00023
     elif edit == 'move':
-        first['base_xyz_m'][0] = .0011
+        first['base_xyz_m'][0] = .0035
     elif edit == 'rotate':
         first['rotation'] = [[0, -1, 0], [1, 0, 0], [0, 0, 1]]
     elif edit == 'remove':
@@ -911,6 +930,22 @@ def test_room_signature_matrix(anonymous, edit, status, reason):
     if anonymous == 2:
         hide_ids(a)
     check_room(a, b, status, reason)
+
+
+def test_retired_map_stations_do_not_block_a_comparison():
+    a, b = room_pair()
+    for i, side in enumerate((a, b)):
+        row = deepcopy(side[2]['bases']['LHB-11223344'])
+        side[2]['bases']['LHB-DEADBEEF'] = dict(row, channel=0, active_s=0.0, base_xyz_m=[9, i, 0])
+    check_room(a, b, 'same')
+    # Seen by one recording: the station counts again.
+    b[2]['bases']['LHB-DEADBEEF'].update(channel=7, active_s=60.0)
+    check_room(a, b, 'differs', 'poses')
+    for side in (a, b):
+        for row in side[2]['bases'].values():
+            row.update(channel=0, active_s=0.0)
+    b[2]['bases']['LHB-DEADBEEF']['base_xyz_m'] = [9, 0, 0]
+    check_room(a, b, 'unknown', 'channels')
 
 
 def test_physical_ids_only_with_two_private_maps():
@@ -1137,7 +1172,7 @@ def test_desktop_comparison_error_balances_disabled_scopes(run_cli, tmp_path, mo
         path = folder / 'loss_map.json'
         radio = json.loads(path.read_bytes())
         radio['devices'] = None
-        path.write_text(json.dumps(radio))
+        report.write_json(path, radio)  # Valid file stamp, malformed readings.
         message = 'Malformed linked report'
     with frames(app) as render:
         press(render, 'Confirm pair and compare')
@@ -1165,8 +1200,8 @@ def test_comparison_refuses_a_destination_in_or_around_a_catalog(tmp_path):
     from walkthrough import catalog, replay
 
     library = tmp_path / 'library'
-    library.mkdir()
-    (library / 'sessions.json').write_text('{}', encoding='utf-8')
+    with catalog.edit(library):
+        pass
     for destination in (library, library / 'cmp', tmp_path):
         with pytest.raises(replay.InputError, match='session catalog'):
             catalog.check_location(destination, forbid_catalog=True)
@@ -1195,7 +1230,7 @@ def test_recompressed_copy_with_identical_paths_is_not_independent(run_cli, tmp_
     path = b / 'body_roles.json'
     data = json.loads(path.read_bytes())
     data['inputs']['recording']['sha256'] = 'f' * 64
-    path.write_text(json.dumps(data), encoding='utf-8')
+    report.write_json(path, data)
     out = tmp_path / 'cmp'
     assert cli.main(['compare', str(a), str(b), '--map', f'A:{DEVICES[0]}=B:{DEVICES[0]}', '--out', str(out)]) == 0
     text = (out / 'compare.json').read_text(encoding='utf-8')

@@ -137,6 +137,64 @@ def test_import_picks_several_logs_zips_and_watch_files(tmp_path, app, monkeypat
     assert app.radio.view.lines[1].startswith('Added 0 readings')
 
 
+@pytest.mark.parametrize('existing', ['empty', 'logs', 'older', 'newer'])
+def test_cancel_during_import_encoding_saves_nothing(tmp_path, app, monkeypatch, existing):
+    from walkthrough import radio_history
+
+    if existing == 'logs':
+        openhouse_log(tmp_path, LINES[1].replace('2026-01-05', '2026-01-01'))
+    if existing in ('older', 'newer'):
+        day = '2026-01-01' if existing == 'older' else '2026-01-10'
+        radio_history.merge_history([radio_history.parse_line(LINES[1].replace('2026-01-05', day))])
+    history = radio_history.history_path()
+    before = history.read_bytes() if history.exists() else None
+    log = tmp_path / 'import.txt'
+    log.write_text(busy_rows())
+    encode = radio_history.encode_row
+
+    def cancel_in_last_batch(row):
+        if row['type'] == 'channels' and row['time'].day == 5:
+            app.cancel.set()
+        return encode(row)
+
+    monkeypatch.setattr(radio_history, 'encode_row', cancel_in_last_batch)
+    app.start_radio_update([log])
+    wait(app)
+    assert app.status == 'Cancelled'
+    assert (history.read_bytes() if history.exists() else None) == before
+
+
+@pytest.mark.parametrize('write', ['_replace_history', '_append_history'])
+@pytest.mark.parametrize('outcome', ['cancel', 'chart error'])
+def test_import_reports_saved_count_after_write(tmp_path, app, monkeypatch, write, outcome):
+    from walkthrough import radio_history
+
+    app.anonymize = True
+    if write == '_append_history':
+        radio_history.merge_history([radio_history.parse_line(LINES[1].replace('2026-01-05', '2026-01-01'))])
+    log = tmp_path / 'import.txt'
+    log.write_text(busy_rows())
+    save = getattr(radio_history, write)
+
+    def finish(*args, **kwargs):
+        if outcome == 'cancel':
+            app.cancel.set()
+        return save(*args, **kwargs)
+
+    def fail(**kwargs):
+        raise OSError()
+
+    monkeypatch.setattr(radio_history, write, finish)
+    if outcome == 'chart error':
+        monkeypatch.setattr(radio_history, 'view_events', fail)
+    app.start_radio_update([log])
+    wait(app)
+    assert len(radio_history.load_history()) == 50 + (write == '_append_history')
+    assert 'Saved 50 new readings' in app.status and not PRIVATE.search(app.status)
+    assert app.error == (outcome == 'chart error')
+    assert app.radio.view is None and app.radio.saved_note == app.status
+
+
 def test_bad_import_is_a_status_message(tmp_path, app, monkeypatch):
     from imgui_bundle import portable_file_dialogs
     from walkthrough import radio_history
@@ -329,6 +387,10 @@ def test_tab_without_history_or_channel_rows(tmp_path, app, monkeypatch):
 
 
 def test_desktop_launch_updates_the_history_on_its_own_thread(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import glfw
+
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
     from walkthrough import radio_history
     from walkthrough.app import main as desktop
@@ -350,7 +412,22 @@ def test_desktop_launch_updates_the_history_on_its_own_thread(tmp_path, monkeypa
 
     monkeypatch.setattr(radio_history, 'update_history', slow)
 
-    def window(app):
+    hint, swap = glfw.window_hint, glfw.swap_buffers
+    monkeypatch.setattr(glfw, 'window_hint', lambda key, value: hint(key, False if key == glfw.VISIBLE else value))
+    order = []
+    start = desktop.App.start_radio_update
+
+    def present(window):
+        swap(window)
+        order.append('frame')
+
+    def launch(app, **kwargs):
+        order.append('history')
+        start(app, **kwargs)
+
+    def loop(glfw, window, app, frame, active):
+        frame()
+        frame()
         # While the startup update runs, the worker is free: a recording or the demo can start at once.
         assert app.radio.loading is not None and not app.busy
         release.set()
@@ -360,10 +437,35 @@ def test_desktop_launch_updates_the_history_on_its_own_thread(tmp_path, monkeypa
             sleep(.01)
         seen.append(app.radio.view)
 
-    monkeypatch.setattr(desktop, '_run_window', window)
-    assert desktop.main([]) == 0
+    monkeypatch.setattr(glfw, 'swap_buffers', present)
+    monkeypatch.setattr(desktop.App, 'start_radio_update', launch)
+    monkeypatch.setattr(desktop.redraw, 'run', loop)
+    assert desktop._launch([], SimpleNamespace()) == 0
+    assert order == ['frame', 'history', 'frame']
     view, = seen
     assert sorted(view.clock) == [A, B, C] and threads == ['walkthrough-radio-startup']
+
+
+@pytest.mark.parametrize('repeat_log', [False, True])
+def test_unchanged_history_loaded_once(tmp_path, app, monkeypatch, repeat_log):
+    from walkthrough import radio_history
+
+    path = openhouse_log(tmp_path)
+    radio_history.update_history()
+    if not repeat_log:
+        path.write_text('')
+    reads = []
+    load = radio_history.load_history
+
+    def count(*args, **kwargs):
+        reads.append(1)
+        return load(*args, **kwargs)
+
+    monkeypatch.setattr(radio_history, 'load_history', count)
+    app.start_radio_update()
+    wait(app)
+    assert not app.error and len(app.radio.view.events) == 10
+    assert len(reads) == 1
 
 
 def test_a_drop_while_busy_waits_and_opens_next(tmp_path, app, monkeypatch):
@@ -394,6 +496,126 @@ def test_update_refuses_morning_after_evening_and_headings_follow_the_data(tmp_p
     app.start_radio_update()
     assert not app.busy and app.error and 'morning must come before the evening' in app.status
     assert (app.radio.view.morning, app.radio.view.evening) == (time(7), time(19))
+
+
+def _receiver_rows(old=A):
+    from test_radio_ambient import scan
+
+    for index, serial in enumerate((A, B, C)):
+        day = 0 if serial == old else 4
+        row = scan(day * 86400, dongle=serial)
+        yield row
+        home = 31 << (5 * index)
+        yield dict(type='channels', time=row['time'], dongle=serial, home=home, mask=home,
+                   loss={str(2404 + index * 25): 5})
+
+
+@pytest.mark.parametrize('anonymous', [False, True])
+@pytest.mark.parametrize('field, charts', [('receiver', 'clock'), ('scanner', 'ambient')])
+def test_period_keeps_selected_receiver(app, anonymous, field, charts):
+    from walkthrough import radio_history
+    from walkthrough.app import radio
+
+    app.anonymize = anonymous
+    radio_history.merge_history(list(_receiver_rows()))
+    app.start_radio_update()
+    wait(app)
+    state = app.radio
+    original = state.view.names.copy()
+    setattr(state, field, 1)
+    for days in (1, 90):
+        state.days = days
+        radio.rebuild(app)
+        wait(app)
+        assert not app.error
+        label = sorted(getattr(state.view, charts))[getattr(state, field)]
+        assert label == state.view.names[B] == original[B]
+        assert state.view.names[C] == original[C]
+        assert (A in state.view.names) == (days == 90)
+
+
+@pytest.mark.parametrize('anonymous', [False, True])
+def test_missing_receiver_returns_with_its_period(app, anonymous):
+    from walkthrough import radio_history
+    from walkthrough.app import radio
+
+    app.anonymize = anonymous
+    radio_history.merge_history(list(_receiver_rows(old=C)))
+    app.start_radio_update()
+    wait(app)
+    state = app.radio
+    state.receiver = state.scanner = 2
+    for days in (1, 90):
+        state.days = days
+        radio.rebuild(app)
+        wait(app)
+        assert not app.error
+    assert state.view.receivers[state.receiver] == state.view.names[C]
+    assert sorted(state.view.ambient)[state.scanner] == state.view.names[C]
+
+
+def test_anonymous_report_keeps_receiver_labels_after_period_change(app, monkeypatch):
+    from walkthrough import radio_history
+    from walkthrough.app import radio, share
+
+    app.anonymize = True
+    radio_history.merge_history(list(_receiver_rows()))
+    app.start_radio_update()
+    wait(app)
+    original = app.radio.view.names.copy()
+    app.radio.days = 1
+    radio.rebuild(app)
+    wait(app)
+    pages = []
+    monkeypatch.setattr(share, 'open_page', lambda page, scratch: pages.append(page))
+    radio.open_report(app)
+    wait(app)
+    report = json.loads(pages[0].with_suffix('.json').read_text(encoding='utf-8'))
+    for key in ('clock', 'ambient'):
+        assert {chart['dongle'] for chart in report[key]} == {original[B], original[C]}
+
+
+@pytest.mark.parametrize('anonymous', [False, True])
+@pytest.mark.parametrize('days, label', [(1, '1 day'), (2, '2 days')])
+def test_radio_report_uses_selected_period(app, monkeypatch, anonymous, days, label):
+    from walkthrough import radio_history
+    from walkthrough.app import radio, share
+
+    app.anonymize = anonymous
+    radio_history.merge_history(list(_receiver_rows()))
+    app.radio.days = days
+    app.start_radio_update()
+    wait(app)
+    assert app.radio.view.limited
+    opened = []
+    monkeypatch.setattr(share, 'open_page', lambda page, scratch: opened.append(page))
+    radio.open_report(app)
+    wait(app)
+    page, = opened
+    html = page.read_text(encoding='utf-8')
+    assert f'Showing the newest {label}.' in html and 'newest 90 days' not in html
+    if anonymous:
+        assert B not in html and C not in html
+
+
+@pytest.mark.parametrize('anonymous', [False, True])
+def test_rebin_drops_summary_after_history_changes(tmp_path, app, anonymous):
+    from walkthrough import radio_history
+    from walkthrough.app import radio
+
+    app.anonymize = anonymous
+    openhouse_log(tmp_path, busy_rows())
+    app.start_radio_update()
+    wait(app)
+    old = app.radio.view.lines[0]
+    assert '50 readings' in old
+    extra = radio_history.parse_line(LINES[1].replace('2026-01-05', '2026-01-15'))
+    radio_history.merge_history([extra])
+    app.radio.bins = 1
+    radio.rebuild(app)
+    wait(app)
+    assert app.radio.view.events[-1] == extra
+    assert old not in app.radio.view.lines
 
 
 def test_days_shown_matches_since(tmp_path, app):

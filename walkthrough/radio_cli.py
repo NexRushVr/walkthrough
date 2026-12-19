@@ -1,4 +1,4 @@
-"""walkthrough radio: report, suggest, import, watch and clear. The desktop app's Radio over time tab does the same."""
+"""Radio history commands. The desktop app has the same controls under Advanced > Radio history."""
 
 from datetime import datetime, time as clock_time
 import json
@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 from threading import Event
 
-from . import radio_ambient, radio_history, radio_page, replay
+from . import catalog, radio_ambient, radio_history, radio_page, replay
 
 
 def _date(value):
@@ -152,12 +152,13 @@ def _percent(value):
     return 'insufficient data' if value is None else f'{value:.2f}%'
 
 
-def suggestion_lines(split, names, morning, evening):
+def suggestion_lines(split, names, morning, evening, *, hide_times=False):
     lines = []
     shown = radio_page.split_names(split, names)
     if any(split['reasons'][period] is None for period in ('day', 'evening')):
         lines.append(radio_page.estimate_note(split))
-    lines.append(f'Day {morning:%H:%M}-{evening:%H:%M}, evening {evening:%H:%M}-{morning:%H:%M} (local)')
+    if not hide_times:
+        lines.append(f'Day {morning:%H:%M}-{evening:%H:%M}, evening {evening:%H:%M}-{morning:%H:%M} (local)')
     for period in ('day', 'evening'):
         lines.append(f'\n{period.capitalize()}')
         reason = split['reasons'][period]
@@ -198,7 +199,7 @@ def _suggest(args, events):
     except radio_history.NoSplit as reason:
         print(reason)  # an honest answer, not a failure
         return 0
-    for line in suggestion_lines(split, names, args.morning, args.evening):
+    for line in suggestion_lines(split, names, args.morning, args.evening, hide_times=anonymous(args)):
         print(line)
     supported = [period for period in ('day', 'evening') if split['reasons'][period] is None]
     if supported and anonymous(args):
@@ -231,6 +232,8 @@ def run(args):
         for line in history_lines(radio_history.update_history(sources=args.sources + args.scan), not private):
             print(line)
         return 0
+    if args.operation == 'report' and not private:
+        catalog.check_report_folder(replay._scratch_location(args.out), require_empty=True)
     events, limited, notes = _events(args)
     if limited:
         print(radio_page.LIMIT_NOTE)

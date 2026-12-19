@@ -116,6 +116,7 @@ def test_run_synthetic_end_to_end(run_cli, tmp_path):
     out = tmp_path / 'report'
     assert run(out) == 0
     assert {page.name for page in out.glob('*.html')} == {'index.html', *PAGES}
+    assert 'Did my change help?' in (out / 'index.html').read_text(encoding='utf-8')
     check_links(out)
     for name in ('index.html', *PAGES):
         assert {'html', 'title', 'body'} <= Page(out / name).tags
@@ -297,7 +298,8 @@ def test_preflight_stops_before_replay(run_cli, tmp_path, monkeypatch, capsys, p
     assert action in error
     if problem == 'old':
         assert '3.9.0' in error and '3.10.0' in error and replay.RELEASES in error
-        assert 'Every lhtool.exe found is older' in error and 'select it with --lhtool or Browse' in error
+        assert 'Every lhtool.exe found is older' in error
+        assert f'select it with --lhtool or use {replay.TOOL_PICKER}' in error
         assert run(out, '--anonymize', source=source, tool=tool) == 1
         anonymous = capsys.readouterr().err
         assert action in anonymous and 'abcdef0' not in anonymous and str(tmp_path) not in anonymous
@@ -331,7 +333,7 @@ def test_missing_tool_recovery(run_cli, tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(replay, 'run', lambda *a, **k: pytest.fail('replay started'))
     assert run(tmp_path / 'check', '--lhtool', str(tmp_path / 'absent.exe')) == 1
     error = capsys.readouterr().err
-    assert 'Browse' in error and replay.RELEASES in error
+    assert 'Advanced > Replay settings > Choose replay tool...' in error and replay.RELEASES in error
 
 
 def test_anonymous_console_and_progress(run_cli, tmp_path, capsys, monkeypatch):
@@ -352,6 +354,8 @@ def test_anonymous_console_and_progress(run_cli, tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(cli.os, 'startfile', opened.append, raising=False)
     assert cli.main([*args, '--anonymize', '--open-index']) == 0
     assert opened == [out / 'index.html']
+    html = opened[0].read_text(encoding='utf-8')
+    assert 'without --anonymize' in html and 'Did my change help?' not in html
     console = capsys.readouterr()
     assert 'index.html' in console.out
     assert 'beside recording' in console.err and 'Reports ready' in console.err
@@ -388,6 +392,14 @@ def test_anonymous_argument_errors_hide_unexpected_paths(run_cli, tmp_path, caps
     with pytest.raises(SystemExit) as stopped:
         run(tmp_path / 'report', '--anonymize', str(tmp_path / 'PrivateName'))
     assert stopped.value.code == 2 and 'PrivateName' not in capsys.readouterr().err
+
+
+def test_source_checkout_commands():
+    root = Path(__file__).resolve().parents[1]
+    for path in (root / 'README.md', *(root / 'docs').glob('*.md')):
+        text = path.read_text(encoding='utf-8')
+        assert not re.findall(r'(?:^|\x60)walkthrough (?:run|trim|video|radio|catalog|compare|mcp)\b',
+                              text, re.M), path.name
 
 
 def test_readme_room_check_claims_only_what_preflight_checks(run_cli, tmp_path):

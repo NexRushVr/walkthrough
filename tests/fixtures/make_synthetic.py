@@ -81,7 +81,7 @@ def receiver_room(path, bearing=113.):
     return save_cache(path, info, arrays)
 
 
-def replay_inputs(folder):
+def replay_inputs(folder, *, start=100., model=None):
     """A capture with endpoints, its saved room, a sidecar and an offline lhtool stand-in."""
     folder.mkdir()
     path = folder / 'synthetic-room.lhraw'
@@ -89,11 +89,14 @@ def replay_inputs(folder):
         capture.write(b'LHRAW001')
         for endpoint, serial in enumerate(DEVICES, 1):
             ident = serial.encode('ascii')
-            config = json.dumps({'device_class': 'hmd' if endpoint == 1 else 'controller'}).encode()
+            fields = {'device_class': 'hmd' if endpoint == 1 else 'controller'}
+            if model:
+                fields['model_number'] = model
+            config = json.dumps(fields).encode()
             # Wired buttons for the headset, stock receiver for the controller.
             capture.write(struct.pack('<BHHHBBI', 1, endpoint, 0x28DE, 0, 0, 3 if endpoint == 1 else 2, len(ident)))
             capture.write(ident + struct.pack('<bbI', -1, -1, len(config)) + config)
-        for host in (100., 130.):
+        for host in (start, start + 30.):
             for endpoint in (1, 2):
                 capture.write(struct.pack('<BdHBHB', 2, host, endpoint, 1, 1, 1))
     room = {'rooms': [{'id': 1, 'floorAligned': True, 'bases': [
@@ -101,9 +104,9 @@ def replay_inputs(folder):
     ]}]}
     (folder / 'roommap.json').write_text(json.dumps(room), encoding='utf-8')
     with gzip.open(path.with_suffix('.driver.jsonl.gz'), 'wt', encoding='utf-8') as sidecar:
-        event = {'t': 101., 'event': f'{DEVICES[1]}: connected to receiver TEST-RADIO-A'}
+        event = {'t': start + 1., 'event': f'{DEVICES[1]}: connected to receiver TEST-RADIO-A'}
         sidecar.write(json.dumps(event) + '\n')
-        event = {'t': 102., 'event': f'{DEVICES[1]}: connected on Doorman Dongle OHDG-DEADBEEF slot 2'}
+        event = {'t': start + 2., 'event': f'{DEVICES[1]}: connected on Doorman Dongle OHDG-DEADBEEF slot 2'}
         sidecar.write(json.dumps(event) + '\n')
     fake = folder / 'fake_lhtool.py'
     fake.write_text('''\
@@ -123,7 +126,7 @@ assert Path(os.environ['TEMP']).parent == Path.cwd()
 with Path(args[args.index('--trace') + 1]).open('x', encoding='utf-8') as trace:
     for i in range(300):
         for index, serial in enumerate(''' + repr(DEVICES) + '''):
-            host = 100.05 + i / 10
+            host = ''' + repr(start + .05) + ''' + i / 10
             row = {'serial': serial, 't': host, 'ft': host - .02, 'pt': host,
                    'position': [index*.3 + (i % 30)/100, 1.6 - index*.4, -1],
                    'orientation': [1, 0, 0, 0], 'valid': True, 'state': 'tracking'}

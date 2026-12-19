@@ -8,40 +8,14 @@ import sys
 import numpy as np
 
 from . import body_roles, extract, recording
+from .extract import CHANNELS, station_id as _key
 from .video_sync import COVERAGE, FPS
-
-
-# Match the labels used by openhouse for Lighthouse 2 and stock Lighthouse 1.
-CHANNELS = [str(n) for n in range(1, 17)] + ['A', 'b', 'c']
-CHANNEL_NAMES = {name.lower(): name for name in CHANNELS}
-
-
-def _key(value):
-    if isinstance(value, int):
-        return value
-    return int(value.upper().removeprefix('LHB-'), 16)
 
 
 def stations(room_map, events, *, station_ids=None):
     """Prefer the solve containing the stations heard during this replay."""
-    rooms = [room for room in room_map.get('rooms', []) if room.get('bases')]
-    if not rooms:
-        raise ValueError('No solved room in the recording. Include its matching room map.')
-    channels = {}
-    for line in events:
-        if b'"channel"' in line and b'"base"' in line:
-            event = json.loads(line)
-            if event.get('base') is not None and event.get('channel') is not None:
-                channel = CHANNEL_NAMES.get(str(event['channel']).strip().lower())
-                if channel:
-                    channels[_key(event['base'])] = channel
-    known = {_key(b['serial']) for b in room_map.get('bluetooth', [])}
-
-    def score(room):
-        keys = {_key(b['serial']) for b in room['bases']}
-        return len(keys & channels.keys()), len(keys & known), room.get('updated', 0), len(keys)
-
-    room = max(rooms, key=score)
+    lines = (line.decode('utf-8', 'replace') for line in events if b'"channel"' in line)
+    room, channels, known, _ = extract.select_room(room_map, lines)
     solved = {_key(b['serial']): b['pose'] for b in room['bases']}
     # A replay may identify only some channels. Without an active station
     # list, keep the entire solve so that unnamed stations remain visible.

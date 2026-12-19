@@ -39,7 +39,7 @@ def test_tracking_needs_timing_and_uses_the_last_known_position():
     roles = dict(losses=dict(placed=[dict(device='A', recording_s=2, last_known_s=.2, role='other')]))
     result = v.tracking(section, body, roles=roles)
     assert result.placement == 'Possibly your right elbow'
-    assert [item[1] for item in result.facts] == ['0:02.00', '0.11 seconds', '1.8 seconds earlier']
+    assert [item[1] for item in result.facts] == ['0:02.00', '110 milliseconds', '1.8 seconds earlier']
     assert result.spot == 'other'
     assert recording_time(420.628, 2) == '7:00.63'
     assert recording_time(59.999, 2) == '1:00.00'
@@ -57,6 +57,17 @@ def test_inconsistent_times_and_incomplete_reflections_are_unknown():
     section['losses'][0]['recording_s'] = 3
     assert v.tracking(section).rating == v.UNKNOWN
     assert v.reflections(dict(aligned=True, complete=False, hits=[{}], surfaces=[])).rating == v.UNKNOWN
+
+
+def test_overview_prioritizes_repeats_while_details_show_longest():
+    from walkthrough import catalog, findings
+
+    section = replay(('A', .75), ('B', .25), ('B', .25))
+    body = dict(devices={'A': {}, 'B': {}}, inputs={'recording': {'sha256': 'c' * 64}})
+    catalog.apply_roles(body, {'c' * 64: {'confirmed_roles': {'B': 'left foot'}}})
+    lead = v.overview(body, {'replay': section}, None, None)
+    assert lead.device == 'B' and lead.placement == 'Confirmed left foot'
+    assert findings.tracking('replay', section, True).device == 'A'
 
 
 def test_overview_facts_and_warning_survive_a_more_severe_event():
@@ -152,3 +163,26 @@ def test_empty_checks_and_priority(bad):
     assert v.first(cards) == 'Tracking'
     cards['Wireless'] = v.tracking(replay(('A', 1)))
     assert v.first(cards) == 'Wireless'
+
+
+def test_every_tracker_with_one_placement_is_named():
+    devices = {f'LHR-1122334{i}': dict(guess='right hand') for i in range(3)}
+    card = v.trackers(dict(devices=devices))
+    assert card.rating == v.CHECK and all(name in card.headline for name in devices)
+    assert 'all fit right hand' in card.headline and card.meaning.startswith('3 devices')
+
+
+def test_worst_station_leads_within_one_level():
+    from walkthrough.occlusion_map import ranked_stations
+
+    bases = {name: dict(channel=channel, devices=[dict(adjusted_expected=1000, adjusted_seen=seen),
+                                                  dict(adjusted_expected=1000, adjusted_seen=900)])
+             for name, channel, seen in (('A', 13, 195), ('B', 5, 210), ('C', 10, 0))}
+    assert [row[2] for row in ranked_stations(dict(bases=bases))] == [f'Base station {n}' for n in (10, 13, 5)]
+
+
+def test_seconds_hide_replay_precision():
+    from walkthrough import verdicts
+
+    texts = [verdicts.seconds(x) for x in (.248643, 4.000001, 1.004, 12.3456, .05)]
+    assert texts == ['249 milliseconds', '4 seconds', '1 second', '12.35 seconds', '50 milliseconds']

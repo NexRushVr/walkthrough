@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from secrets import token_hex
 import shutil
 import sys
 from tempfile import gettempdir
@@ -40,6 +41,8 @@ class RunResult:
 
 def error_message(error, anonymize, *, sharing=False):
     """Never interpolate OS errors, decoder text or tool output into anonymous messages."""
+    if anonymize and isinstance(error, replay.MissingLHTool):
+        return error.recovery
     if not (anonymize or sharing) or isinstance(error, replay.InputError):
         return str(error)
     if sharing:
@@ -79,6 +82,15 @@ def _publish(staged, out):
 def _empty_dir(path):
     """A real folder holding none of the report files, as the published version accepted."""
     return path.is_dir() and not path.is_symlink() and not any((path / name).exists() for name in OUTPUT_FILES)
+
+
+def _default_output(source, anonymous):
+    if not anonymous:
+        return Path(f'{replay._capture_stem(source.name) or source.stem}-walkthrough')
+    while True:
+        out = Path(f'walkthrough-{token_hex(8)}')
+        if not os.path.lexists(out):
+            return out
 
 
 def _check_output(out):
@@ -125,8 +137,12 @@ def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, stdo
         data['session_id'] = session
         if stem == 'body_roles' and inputs and data.get('inputs'):
             # The replay tool can rewrite its working copy of the room.
-            data['inputs']['source_room'] = {'sha256': extract.sha256(inputs.room)}
+            data['inputs']['source_room'] = {'sha256': inputs.room_hash or extract.sha256(inputs.room)}
             data['inputs']['current_room'] = bool(inputs.room_note)
+            if inputs.archive:
+                data['inputs']['archive'] = {'sha256': inputs.archive_hash or extract.sha256(inputs.archive)}
+            if inputs.clip:
+                data['inputs']['clip'] = inputs.clip
             data['inputs']['build'] = catalog.build_label(inputs.info)
         if stem == 'occlusion_map':
             _, geometry = load(cache, 'base_rot')
@@ -160,7 +176,8 @@ def progress_label(stage):
 def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
             lhtool=None, keep_scratch=False, reflections=None, scratch_dir=None, room=None,
             pre_roll=timeline.PRE, post_roll=timeline.POST, remembered_lhtool=False,
-            no_cache=False, cache_root=None, replay_priority='normal', placement_catalog=None) -> RunResult:
+            no_cache=False, cache_root=None, replay_priority='normal', placement_catalog=None,
+            expected_recording=None, expected_room=None) -> RunResult:
     """Build reports offline. Call on_progress(stage, fraction) from the caller's thread.
 
     A true result from cancel() stops replay or prevents publication at the next stage.
@@ -177,9 +194,13 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
     source = inputs
     out = replay._scratch_location(out)
     saved.check_output(out, cache_root)
+    if anonymize:
+        catalog.check_report_folder(out, require_empty=True)
     _check_output(out)
     stage('New output folder selected' if anonymize else f'New output folder {out}', .005)
     parent = replay._scratch_location(gettempdir() if scratch_dir is None else scratch_dir)
+    if anonymize and replay._path_key(parent).is_relative_to(replay._path_key(out)):
+        raise replay.InputError('Choose a scratch folder outside the anonymous report folder.')
     parent.mkdir(parents=True, exist_ok=True)
     with ExitStack() as cleanup:
         # Held for the whole run, as are the work folders made inside it, and removed without following links.
@@ -190,7 +211,8 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
         inventory.start_scratch(scratch)
         run = analysis.analyze(inputs, scratch, lhtool, stage, cancel, room, anonymize=anonymize,
                                remembered=remembered_lhtool, keep_scratch=keep_scratch,
-                               no_cache=no_cache, cache_root=cache_root, replay_priority=replay_priority)
+                               no_cache=no_cache, cache_root=cache_root, replay_priority=replay_priority,
+                               expected_recording=expected_recording, expected_room=expected_room)
         inputs, result, cache = run.inputs, run.result, run.cache
         if not anonymize:
             print(f'Wrote {cache}', flush=True)
@@ -203,9 +225,14 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
             shared_recording = 'Shared session'
             privacy.apply(staged, mapping, shared_recording=shared_recording)
             _write_index(staged / 'index.html', shared_recording, note=inputs.room_note)
+        # Saving or restoring an analysis already validates the replay. Check bypassed runs too.
+        if no_cache or keep_scratch:
+            replay.validate_result(result, cancel)
         run.save(cancel)
         stage('Writing reports', 0.98)
         run.verify(cancel)
+        if anonymize:
+            catalog.check_report_folder(out, require_empty=True)
         _publish(staged, out)
         if keep_scratch and not inventory.finish_scratch(scratch, inputs, result):
             print('Could not verify retained scratch. Keep all files.', file=sys.stderr)
@@ -246,7 +273,8 @@ def main(argv=None):
     demo.add_argument('--out', required=True, type=Path, metavar='DIR', help='report directory')
     run = commands.add_parser('run', help='build offline room and tracking reports')
     run.add_argument('source', type=Path, metavar='recording|bug-report.zip')
-    run.add_argument('--out', type=Path, metavar='DIR', help='report directory (default: SOURCE-walkthrough)')
+    run.add_argument('--out', type=Path, metavar='DIR',
+                     help='report directory (default: SOURCE-walkthrough, or walkthrough-RANDOM with --anonymize)')
     run.add_argument('--catalog', type=Path, help='apply confirmed placements from this private library')
     run.add_argument('--lhtool', type=Path, metavar='PATH', help='path to lhtool.exe from an openhouse release')
     replay.add_priority_argument(run)
@@ -256,13 +284,14 @@ def main(argv=None):
         command.add_argument('--open-index', action='store_true', help='open the finished report on Windows')
     run.add_argument('--pre-roll', type=float, default=timeline.PRE, metavar='S', help='clip lead-in seconds')
     run.add_argument('--post-roll', type=float, default=timeline.POST, metavar='S', help='clip tail seconds')
-    run.add_argument('--anonymize', action='store_true', help='replace device, base and receiver identifiers')
+    run.add_argument('--anonymize', action='store_true',
+                     help='replace device, base and receiver IDs and remove the recording name and wall-clock times')
     for command in (run, demo, mcp):
         command.add_argument('--no-cache', action='store_true', help='run without reading or saving private analyses')
     run.add_argument('--keep-scratch', action='store_true', help='keep replay files and the cache in the temp folder')
     run.add_argument('--reflections', type=Path, metavar='JSON', help='optional reflections layer for the 3D viewer')
     args = parser.parse_args(argv)
-    anonymous = args.command in ('catalog', 'compare', 'radio', 'run') and getattr(args, 'anonymize', False)
+    anonymous = getattr(args, 'anonymize', False)
 
     def progress(stage, fraction):
         print(progress_label(stage), file=sys.stderr, flush=True)
@@ -295,8 +324,7 @@ def main(argv=None):
 
             result = run_demo(args.out, progress, no_cache=args.no_cache)
         else:
-            source_name = replay._capture_stem(args.source.name) or args.source.stem
-            out = args.out or Path(f'{source_name}-walkthrough')
+            out = args.out or _default_output(args.source, anonymous)
             result = run_all(args.source, out, args.anonymize, progress, lhtool=args.lhtool, room=args.room,
                              keep_scratch=args.keep_scratch, reflections=args.reflections, scratch_dir=args.scratch_dir,
                              pre_roll=args.pre_roll, post_roll=args.post_roll, no_cache=args.no_cache,
@@ -315,9 +343,20 @@ def main(argv=None):
             return 1
         if not anonymous and not isinstance(error, (OSError, ValueError, RuntimeError)):
             raise
-        print(f'walkthrough: {error_message(error, anonymous)}', file=sys.stderr)
+        if anonymous and args.command == 'ab':
+            message = ('Could not read the pose CSV. Check the file and its format.' if args.mode == 'compare' else
+                       'Could not record the pose CSV. Check SteamVR, the recording options and the output folder.')
+        else:
+            message = error_message(error, anonymous)
+            if message == catalog.EMPTY_REPORT:
+                message += ' Select it with --out.'
+        print(f'walkthrough: {message}', file=sys.stderr)
         return 1
-    print('Open index.html in the output folder.' if anonymous else f'Open index: {result.index}')
+    if anonymous:
+        folder = 'the output folder' if args.out else out.name
+        print(f'Open index.html in {folder}.')
+    else:
+        print(f'Open index: {result.index}')
     if args.open_index:
         try:
             os.startfile(result.index)

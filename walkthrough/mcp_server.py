@@ -148,7 +148,7 @@ class Watch:
 def _physical(path):
     """Reject links before resolve(), including dangling links above a new destination."""
     if (not path.is_absolute() or '..' in path.parts or path.anchor.startswith(('\\\\', '//'))
-            or any(':' in part or part.endswith((' ', '.')) or Path(part).is_reserved()
+            or any(':' in part or part.endswith((' ', '.')) or (os.name == 'nt' and replay.reserved_name(part))
                    for part in path.parts[1:]) or replay._remote_drive(path)):
         raise replay.InputError(REFUSED)
     for item in (*reversed(path.parents), path):
@@ -350,6 +350,89 @@ def _roster(data, names):
             _roster(item, names)
 
 
+# Section reads accept edited files. Keep only fields written by the report builders, including inside
+# rows and lists. A star denotes a map whose keys the anonymizer has already replaced or restricted.
+def _fields(names='', **children):
+    return dict.fromkeys(names.split()) | children
+
+
+_HEADER = _fields('walkthrough_sha256 schema_version session_id run_id recording anonymized')
+_FLOOR = _fields('y_m evidence device low_plateau_s weak')
+_YAW = _fields('method controller_overlap_s agreement yaw_offset_deg axis usable')
+_BODY = _fields('guess confirmed_role confidence score_type thirds alternatives model hardware_class '
+                'interpretation demo_control',
+                paired_side_evidence=_fields('compared_with median_separation_m agreement_pct seconds'),
+                evidence=_fields('height_p10_m height_m height_p90_m below_head_m radius_head_m forward_m '
+                                 'right_m horizontal_swing_p80_m right_pct pose_s aligned_s accel_rms_g_from_1g '
+                                 'gyro_rms_dps step_hz step_score step_windows position_spread_p95_m'))
+_FIT = _fields('confidence reason bearing_deg opposite_deg fitted_best_to_worst_pp split_bearings_deg '
+               'split_difference_deg bootstrap_90_abs_deg informative_minutes covered_sectors usable_bins usable_windows')
+_WIRELESS = _fields(
+    'model receiver receiver_source recorded_endpoints motion_measured received missing missing_pct first_half_pct '
+    'second_half_pct mapped_missing long_gap_missing room_bearing_counts body_bearing_counts time_counts '
+    'minute_counts floor_cells cell_median_pct hotspot_threshold_pct reference_missing reference_received',
+    direction=_FIT, receiver_curve_checks={'*': _fields('correlation windows')},
+    later_receiver=_fields('dongle source others'),
+    radio_exchange=_fields('window_s median_cadence_s mean_loss_pct floor_cells', receiver_directions={'*': _FIT},
+                           windows=_fields('start_s end_s receiver_slot loss_pct rssi_dbm repeater_share_pct '
+                                           'pose_s floor_cells_visited')))
+_COVERAGE = ('pose_bins expected seen adjusted_expected adjusted_seen body_discount body_unseen_discount '
+             'radio_discount expected_without_head_pose ')
+_BASE = _fields('channel base_xyz_m active_s carved lit_voxels shadow_voxels rotation',
+                devices=_fields(_COVERAGE + 'device excess_seen_in_eligible_bins'),
+                cells=_fields(_COVERAGE + 'ijk centre_xyz_m seen_pct excess_seen classification time_blocks devices'),
+                blockers=_fields('xyz_m height_m blocked_xyz_range_m shadow_rays lit_rays median_target_seen_pct '
+                                 'devices confidence compatible_depth_range_m'))
+_PAIR = _fields('device base channel sweeps doubled_sweeps doubled_sweeps_pct sensors doubled_sensors '
+                'doubled_sensors_pct hits doubled_hits_pct lobes margins pair_lobes pairs gap_ms pair_verdict '
+                'verdict near_half', phase=_fields('all first second'))
+_EVENT = _fields('device t kind base attempt contradicting primary previous')
+_GROUP = _fields('device base reason count', runs=_fields('t frames rows correction_base correction unit limit'))
+_LOG = _fields(
+    'recording_offset_s light_window_clock', timeline=_EVENT,
+    rejections=_fields('raw parsed counts_match', bases={'*': None}, groups=_GROUP),
+    events_per_minute=_fields('minute events'), slow_runframe=_fields('t total_ms stock_display_ms'),
+    light_windows=_fields('device t seconds frames used unused_otherwise most_light_unused'),
+    losses=_fields('device start_s end_s duration_s disconnected_s reacquired_base full_windows frame_totals_note '
+                   'frames used recording_s recorded_sweeps', trigger=_EVENT, overlapping_windows=_fields('end_s note')))
+_CLIP = _fields('start_s end_s severity',
+                evidence=_fields('kind device start_s end_s recovered duration_s severity base frames channel '
+                                 'minute sweeps doubled distance_m missing expected'))
+_SECTIONS = {
+    'body_roles': _fields('head_device head_reason', floor=_FLOOR, head_yaw=_YAW, devices={'*': _BODY}),
+    'loss_map': _fields('cell_m bearing_step_deg time_bin_s duration_s motion_signal doorman_signal position_note',
+                        head_yaw=_YAW, devices={'*': _WIRELESS}, stations={'*': None},
+                        doorman_receivers={'*': _fields('trackers trackers_with_bearings', direction=_FIT)}),
+    'occlusion_map': _fields('voxel_m min_facing_sensors base_hfov_deg base_vfov_deg body_radius_m head_reason '
+                             'head_device minimum_expected shadow_max_pct lit_min_pct', floor=_FLOOR, bases={'*': _BASE}),
+    'light_planes': _fields(pairs=_PAIR),
+    'driver_log': _fields('origin_one_keyframe', current=_LOG, previous=_LOG, replay=_LOG),
+    'timeline': _fields('duration_s pre_roll_s post_roll_s unplaced_problems quiet_pct quiet active',
+                        clips=_CLIP, highlights=_CLIP, fastest=_fields('device start_s end_s score'),
+                        devices={'*': _fields('kind', share_pct=dict.fromkeys(activity.CLASSES),
+                                              bins=_fields('activity accel_g gyro_dps speed_mps angular_dps'))}),
+    'role_map': _fields('cell_m bin_s min_bases min_rate_s base_count coverage_measured',
+                        stations={'*': None}, devices={'*': None},
+                        roles={'*': _fields('known_bins body_roles_pose_s cells', devices={'*': None})},
+                        losses=_fields('total', placed=_fields('device role recording_s last_known_s cell'),
+                                       unplaced=_fields('device start_s reason'))),
+}
+
+
+def _project(value, fields):
+    if fields is not None and '*' in fields:
+        if not isinstance(value, dict):
+            return None
+        return {key: _project(row, fields['*']) for key, row in value.items()}
+    if isinstance(value, list):
+        return [_project(item, fields) for item in value]
+    if isinstance(value, dict):
+        if fields is None:
+            return None
+        return {key: _project(row, fields[key]) for key, row in value.items() if key in fields}
+    return value if fields is None else None
+
+
 @dataclass
 class Snapshot:
     private: list
@@ -361,7 +444,7 @@ class Snapshot:
         return self.optional['timeline']
 
 
-def _snapshot(directory, anonymous):
+def _snapshot(directory, anonymous, *, verdict=False):
     """Copy the data files, then apply the report_set rules and, if anonymous, the CLI's file-mode anonymizer."""
     with safe_tree.TemporaryFolder(prefix='walkthrough-mcp-') as work:
         staging = Path(work)
@@ -371,8 +454,8 @@ def _snapshot(directory, anonymous):
                 shutil.copyfile(source, staging / name)
             elif source.exists() or source.is_symlink():
                 raise report.OldReport()
-        # Session IDs, schema and the Timeline rule apply to the snapshot actually served.
-        private = inventory.report_set(staging)
+        # Check all present stamps for comparisons. Section reads still replace untrusted labels.
+        private = inventory.report_set(staging, stamps=verdict)
         _roster(private, _CALL.names)
         reports = private
         if anonymous:
@@ -382,8 +465,12 @@ def _snapshot(directory, anonymous):
             for path in sorted(staging.iterdir()):
                 if anonymize.SERIAL.search(path.read_text(encoding='utf-8', errors='replace')):
                     raise replay.InputError('A device or receiver identifier remains. Rebuild the report.')
-            reports = inventory.report_set(staging)
-        return Snapshot(private, reports, {stem: report.load_optional(staging, stem) for stem in report.OPTIONAL})
+            reports = inventory.report_set(staging, stamps=False)
+        optional = {stem: report.load_optional(staging, stem) for stem in report.OPTIONAL}
+        if anonymous:
+            reports = [_project(data, _HEADER | _SECTIONS[stem]) for stem, data in zip(REPORTS, reports)]
+            optional = {stem: _project(data, _HEADER | _SECTIONS[stem]) for stem, data in optional.items()}
+        return Snapshot(private, reports, optional)
 
 
 # The shared modules word some messages for the CLI. Name the MCP parameters and the server's own launch
@@ -928,7 +1015,7 @@ def _server(paths, anonymous, jobs, wire=None):
         """Compare report directories. Confirm each pair as A:device=B:device or a unique role. Never infer identity from alias order. Optional out saves compare.json and compare.html in a new folder."""
         folders = [paths.report_path(folder) for folder in (a, b)]
         target = paths.check(out, output=True) if out is not None else None
-        sides = [_snapshot(folder, anonymous) for folder in folders]
+        sides = [_snapshot(folder, anonymous, verdict=True) for folder in folders]
         pairs = mappings or []
         if anonymous and pairs:
             # Translate only explicitly confirmed aliases, exactly as get_section shows them. Keep private
