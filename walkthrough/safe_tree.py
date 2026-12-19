@@ -8,7 +8,7 @@ that handle. Nobody can rename or replace a held folder, so the walk never leave
 A link found anywhere, the root included, is removed as the link itself and never entered.
 """
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
 import secrets
@@ -513,6 +513,56 @@ else:
             outcome.left += 1
 
 
+def remove_files(path, identity, files):
+    """Remove a verified flat folder. Never walk or delete anything added to it.
+
+    The caller supplies a held folder's identity and the stat results for its files.
+    Recheck the exact set after obtaining delete access, including each file identity.
+    """
+    def check(name, current):
+        original = files[name]
+        if (not stat.S_ISREG(current.st_mode) or current.st_nlink != 1
+                or not os.path.samestat(original, current)
+                or current.st_mtime_ns != original.st_mtime_ns or current.st_size != original.st_size):
+            raise OSError(MOVED)
+
+    with ExitStack() as stack:
+        if os.name == 'nt':
+            root = _open_path(path, DELETE | LIST | READ_ATTRIBUTES | SYNCHRONIZE)
+            stack.callback(_close, root)
+            attributes, found = _info(root)
+            if found != identity or attributes & REPARSE or not attributes & DIRECTORY:
+                raise OSError(MOVED)
+            with ExitStack() as children:
+                handles = []
+                if {name for name, *_ in _entries(root)} != files.keys():
+                    raise OSError(MOVED)
+                for name in files:
+                    handle = _open_at(root, name, DELETE | READ_ATTRIBUTES | WRITE_ATTRIBUTES, SHARE_READ)
+                    children.callback(_close, handle)
+                    flags, _ = _info(handle)
+                    if flags & (REPARSE | DIRECTORY):
+                        raise OSError(MOVED)
+                    check(name, os.lstat(os.path.join(path, name)))
+                    handles.append((handle, flags))
+                for handle, flags in handles:
+                    _delete(handle, flags)
+            _delete(root, attributes)
+        else:
+            fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) != identity or set(os.listdir(fd)) != files.keys():
+                raise OSError(MOVED)
+            for name in files:
+                check(name, os.stat(name, dir_fd=fd, follow_symlinks=False))
+            for name in files:
+                os.unlink(name, dir_fd=fd)
+            if not os.path.samestat(info, os.lstat(path)):
+                raise OSError(MOVED)
+            os.rmdir(path)
+
+
 def remove_tree(path, identity=None):
     """Remove a folder and everything below it without following any link. Returns an Outcome.
 
@@ -716,6 +766,23 @@ def _finish(root, holds, delete, path, report):
     for message in outcome.messages(path):
         (report or _REPORTER[0])(message)
     return outcome
+
+
+@contextmanager
+def candidate(parent, prefix):
+    """Hold a scratch copy with its parent only on success. Release failed copies immediately."""
+    root = _new_root(prefix, None, parent)
+    try:
+        yield Path(root.path)
+    except BaseException:
+        _finish(root, [], True, None, None)
+        raise
+    else:
+        found = _held(parent)
+        if found is None:
+            root.close()
+        else:
+            _adopt(root, found[1])
 
 
 class TemporaryFolder:

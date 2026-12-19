@@ -210,6 +210,15 @@ def overview(app):
             app.open_report('light_planes.html')
     if imgui.button('Open bug reports folder'):
         app.open_folder(app.bug_reports if app.bug_reports.is_dir() else app.recordings)
+    if imgui.radio_button('Use saved analysis', app.use_saved):
+        app.use_saved = True
+    imgui.same_line()
+    if imgui.radio_button('Re-run from scratch', not app.use_saved):
+        app.use_saved = False
+    if imgui.button('Clear saved analyses'):
+        app.clear_analyses()
+    imgui.text_wrapped('Saved analyses include private tracking data, even for anonymous reports. '
+                       'Re-running skips both reading and saving.')
     if imgui.collapsing_header('Advanced'):
         if imgui.button('Choose scratch folder'):
             app.pick_scratch()

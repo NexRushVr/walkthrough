@@ -428,6 +428,29 @@ def test_protocol_demo_and_paging(tmp_path, monkeypatch):
     asyncio.run(exercise())
 
 
+def test_saved_analysis_survives_server_restart(tmp_path):
+    source, fake = replay_inputs(tmp_path / 'input')
+    root = tmp_path / 'reports'
+    args = ('--root', source.parent, '--lhtool', fake)
+
+    async def exercise():
+        async with client(root, *args) as (_, call):
+            first = await finish(call, await call('run_report', source=str(source)))
+            assert first['state'] == 'complete'
+        # A miss would enter the duration scan. It must still run when caching is disabled.
+        patch = "from walkthrough import replay; replay.measure=lambda *a: 1/0; "
+        async with client(root, *args, patch=patch) as (_, call):
+            again = await finish(call, await call('run_report', source=str(source)))
+            assert again['state'] == 'complete'
+            for name in cli.OUTPUT_FILES:
+                assert (root / first['report'] / name).read_bytes() == (root / again['report'] / name).read_bytes()
+        async with client(root, *args, '--no-cache', patch=patch) as (_, call):
+            fresh = await finish(call, await call('run_report', source=str(source)))
+            assert fresh['state'] == 'failed'
+
+    asyncio.run(exercise())
+
+
 def test_closed_copies_catalog_and_trim(tmp_path):
     source, fake = replay_inputs(tmp_path / 'input')
     before = snapshot(source.parent)
@@ -709,7 +732,9 @@ def test_outputs_stay_inside_when_folders_move_mid_job(tmp_path, pinned):
         return True
 
     async def exercise():
-        async with client(root, '--root', source.parent, '--lhtool', slow, patch='' if pinned else UNPINNED) as (_, call):
+        # Both jobs must reach the deliberately slow replay while we try to rename their folders.
+        async with client(root, '--root', source.parent, '--lhtool', slow, '--no-cache',
+                          patch='' if pinned else UNPINNED) as (_, call):
             task = asyncio.create_task(call('trim', error=not pinned, source=str(source), out='clips/raced.zip',
                                             start=0, end=1))
             await asyncio.sleep(1)

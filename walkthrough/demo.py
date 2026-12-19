@@ -8,7 +8,7 @@ from tempfile import gettempdir
 import numpy as np
 
 from . import anonymize, cli, light_planes, occlusion_map, replay
-from . import safe_tree
+from . import safe_tree, saved
 from .safe_tree import TemporaryFolder
 from .extract import ChannelLight, SOB_PERIOD_TICKS
 from .report import angle, quat_to_matrix, wrap, write_page
@@ -260,7 +260,10 @@ def fit_body_table(folder):
     write_page(page, html.replace('</style>', BODY_TABLE_CSS + '</style>', 1), session)
 
 
-def run(out, on_progress=None, cancel=None, *, scratch_dir=None):
+_INPUTS = saved.DEMO_FILES
+
+
+def run(out, on_progress=None, cancel=None, *, scratch_dir=None, no_cache=False, cache_root=None):
     """Generate the synthetic session without a recording or replay executable."""
     def stage(label, fraction):
         replay.check_cancel(cancel)
@@ -269,6 +272,7 @@ def run(out, on_progress=None, cancel=None, *, scratch_dir=None):
         replay.check_cancel(cancel)
 
     out = replay._scratch_location(out)
+    saved.check_output(out, cache_root)
     cli._check_output(out)
     parent = replay._scratch_location(gettempdir() if scratch_dir is None else scratch_dir)
     parent.mkdir(parents=True, exist_ok=True)
@@ -277,11 +281,20 @@ def run(out, on_progress=None, cancel=None, *, scratch_dir=None):
     with TemporaryFolder(prefix='walkthrough-demo-', dir=parent) as temporary:
         scratch = Path(temporary)
         pages = safe_tree.make_dir(scratch / 'pages')
-        cache, radio, reflections, stdout, log, route = _make_inputs(scratch)
+        root = cache_root or saved.location()
+        identity = saved.key('demo', LABEL, BIN_S, DURATION_S)
+        hit = None if no_cache else saved.restore(root, identity, _INPUTS, scratch, cancel)
+        if hit:
+            stage('Using saved analysis', .55)
+            cache, radio, reflections, stdout, log, route = (hit / name for name in _INPUTS)
+        else:
+            cache, radio, reflections, stdout, log, route = _make_inputs(scratch)
         mapping = cli._render_reports(cache, pages, radio, reflections, stage, stdout=stdout,
                                       current_log=log, demo_route=route)
         anonymize.apply(pages, mapping, shared_recording=LABEL)
         fit_body_table(pages)
+        if not no_cache and not hit:
+            saved.save(root, identity, scratch, _INPUTS, cancel)
         stage('Writing reports', .98)
         cli._publish(pages, out)
     if on_progress is not None:

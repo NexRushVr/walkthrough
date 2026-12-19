@@ -12,7 +12,7 @@ from tempfile import NamedTemporaryFile, gettempdir
 import zipfile
 import zlib
 
-from . import driver_log, extract, recording, replay, timeline, timeline_page
+from . import analysis, driver_log, extract, recording, replay, saved, timeline, timeline_page
 from .safe_tree import TemporaryFolder
 
 WARMUPS = (15., 30., 60., 120.)
@@ -208,7 +208,8 @@ class _Clip:
         return f'Clip {self.number} [{self.start:.6f}, {self.end:.6f}) s, {warmup}'
 
 
-def _stage(clip, inputs, digest, full, tool, scratch, cleanup, progress, fraction, cancel):
+def _stage(clip, inputs, digest, full, tool, scratch, cleanup, progress, fraction, cancel,
+           *, no_cache, cache_root, anonymize):
     clip.target.parent.mkdir(parents=True, exist_ok=True)
     for first in (_starts(clip.start) if full else [clip.start]):
         detail = clip.describe(first)
@@ -232,7 +233,8 @@ def _stage(clip, inputs, digest, full, tool, scratch, cleanup, progress, fractio
             status = 'unvalidated'
             if full:
                 selected = replay.intake(staged, scratch=folder, cancel=cancel)
-                cut = replay.run(selected, folder, lhtool=tool, cancel=cancel)
+                cut = replay.run(selected, folder, lhtool=tool, cancel=cancel, reuse_replay=not no_cache,
+                                 cache_root=cache_root, anonymize=anonymize)
                 try:
                     status = parity(full.trace, cut.trace, origin + clip.start, origin + clip.end, cancel)
                 except ValueError as error:
@@ -273,7 +275,8 @@ def _publish(outputs, cancel, cleanup):
 
 def trim(source, out, *, start=None, end=None, clip=None, active_only=False, pre_roll=None,
          post_roll=None, no_validate=False, room=None, lhtool=None, scratch_dir=None,
-         progress=lambda *_: None, cancel=None, expected_recording=None, clip_number=None, announce=print):
+         progress=lambda *_: None, cancel=None, expected_recording=None, clip_number=None, announce=print,
+         no_cache=False, cache_root=None, anonymize=False):
     """Stage every output privately and publish only after all checks succeed."""
     pre = (timeline.PRE if clip is not None else 0.) if pre_roll is None else pre_roll
     post = (timeline.POST if clip is not None else 0.) if post_roll is None else post_roll
@@ -287,6 +290,7 @@ def trim(source, out, *, start=None, end=None, clip=None, active_only=False, pre
         raise ValueError('Use --from and --to with finite seconds and 0 <= from < to.')
     original = replay.local_path(source.recording if isinstance(source, replay.Inputs) else source)
     out = replay._scratch_location(replay.local_path(out))
+    saved.check_output(out, cache_root)
     if not active_only and out.suffix.lower() != '.zip':
         raise ValueError('Choose a new .zip with --out.')
     if out.exists() and not (active_only and out.is_dir()):
@@ -294,22 +298,22 @@ def trim(source, out, *, start=None, end=None, clip=None, active_only=False, pre
     parent = replay._scratch_location(scratch_dir or gettempdir())
     parent.mkdir(parents=True, exist_ok=True)
     replay.check_cancel(cancel)
-    digest = extract.sha256(original)
+    digest = extract.sha256(original, cancel)
     with ExitStack() as cleanup:
         temporary = cleanup.enter_context(TemporaryFolder(prefix='trim-', dir=parent))
         scratch = Path(temporary)
         full = cache = None
         if not no_validate or clip is not None or active_only:
-            inputs, lhtool, seconds = replay.preflight(source, scratch, lhtool, progress, cancel, room)
-            if expected_recording and extract.sha256(inputs.recording) != expected_recording:
-                raise ValueError('The recording changed. Open it again to rebuild the Timeline.')
-            full = replay.run(inputs, scratch, lhtool=lhtool, cancel=cancel, duration=seconds)
-            if clip is not None or active_only:
-                cache = extract.build(inputs.recording, full)
+            run = analysis.analyze(source, scratch, lhtool, progress, cancel, room, anonymize=anonymize,
+                                   no_cache=no_cache, cache_root=cache_root, need_arrays=clip is not None or active_only,
+                                   expected_recording=expected_recording)
+            inputs, lhtool, full, cache = run.inputs, run.tool, run.result, run.cache
         else:
             inputs = source if isinstance(source, replay.Inputs) else replay.intake(
                 source, scratch=scratch, cancel=cancel, room_override=room)
         ranges = _ranges(cache, full, scratch, start, end, clip, active_only, pre, post, announce)
+        if full:
+            run.save(cancel)
         replay.check_cancel(cancel)
         if not ranges:
             announce('No non-quiet stretches.')
@@ -320,12 +324,15 @@ def trim(source, out, *, start=None, end=None, clip=None, active_only=False, pre
             if target.exists() or target.is_symlink():
                 raise FileExistsError('Output already exists. Choose a new destination.')
             selection = _Clip(clip or clip_number or i, a, b, target)
-            fraction = .4 + .5 * (i-1) / len(ranges)
+            fraction = .6 + .35 * (i-1) / len(ranges)
             outputs.append(_stage(selection, inputs, digest, None if no_validate else full, lhtool,
-                                  scratch, cleanup, progress, fraction, cancel))
+                                  scratch, cleanup, progress, fraction, cancel, no_cache=no_cache,
+                                  cache_root=cache_root, anonymize=anonymize))
         replay.check_cancel(cancel)
         if extract.sha256(original) != digest:
             raise ValueError('Source hash changed during the cut. No clips published.')
+        if full:
+            run.verify(cancel)
         _publish(outputs, cancel, cleanup)
     for _, target, result in outputs:
         announce(f'{result}\nPrivate recording: {target}')
@@ -347,3 +354,4 @@ def add_command(commands):
     cmd.add_argument('--lhtool', type=Path)
     cmd.add_argument('--scratch-dir', type=Path)
     cmd.add_argument('--no-validate', action='store_true', help='label cuts unvalidated and skip parity')
+    cmd.add_argument('--no-cache', action='store_true', help='run without reading or saving private analyses')

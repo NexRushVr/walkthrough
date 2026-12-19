@@ -5,17 +5,20 @@ import os
 from pathlib import Path
 from secrets import token_hex
 
-from walkthrough import replay, safe_tree
+from walkthrough import replay, safe_tree, saved
 
 
 def destination(parent, prefix):
-    return replay._scratch_location(parent) / (prefix + token_hex(8))
+    parent = replay._scratch_location(parent)
+    saved.check_output(parent)
+    return parent / (prefix + token_hex(8))
 
 
 @contextmanager
 def staged_output(target, cancel):
     """Leave the final name absent until the last write, close and cancellation check."""
     replay.check_cancel(cancel)
+    saved.check_output(target)
     if os.path.lexists(target):
         raise FileExistsError(target)
     target.parent.mkdir(parents=True, exist_ok=True)

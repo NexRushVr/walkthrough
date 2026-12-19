@@ -14,7 +14,7 @@ import time
 from uuid import uuid4
 import zipfile
 
-from . import anonymize, extract, inventory, recording, replay, report
+from . import anonymize, extract, inventory, recording, replay, report, saved
 from .safe_tree import TemporaryFolder
 
 
@@ -249,6 +249,7 @@ def check_contents(directory, *, descend, forbid_catalog=False):
 def check_location(folder, *, forbid_catalog=False):
     """Check only the actual write destination and its surroundings."""
     folder = physical_path(folder or default_folder())
+    saved.check_output(folder)
     for parent in folder.parents:
         check_contents(parent, descend=False, forbid_catalog=forbid_catalog)
     pending = [folder]

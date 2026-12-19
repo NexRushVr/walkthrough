@@ -11,7 +11,7 @@ import sys
 
 import numpy as np
 
-from . import anonymize, catalog, extract, inventory, replay, report
+from . import anonymize, catalog, extract, inventory, replay, report, saved
 from .safe_tree import TemporaryFolder, make_dir
 
 
@@ -291,7 +291,7 @@ def write(data, out, *, hold=nullcontext):
                 handle.write(text)
 
 
-def load_session(source, linked, tool, stack, anonymous):
+def load_session(source, linked, tool, stack, anonymous, no_cache):
     from . import cli
 
     source = replay.local_path(source)
@@ -309,7 +309,7 @@ def load_session(source, linked, tool, stack, anonymous):
             if anonymous:
                 output.enter_context(redirect_stdout(None))
                 output.enter_context(redirect_stderr(None))
-            cli.run_all(source, folder, lhtool=tool)
+            cli.run_all(source, folder, lhtool=tool, no_cache=anonymous or no_cache)
     data = inventory.report_set(folder)
     if linked:
         # The linked report supplies the solved map and measured channels. Only
@@ -324,8 +324,9 @@ def load_session(source, linked, tool, stack, anonymous):
 
 
 def run(args):
+    saved.check_output(catalog.physical_path(args.out))
     with ExitStack() as stack:
-        a, b = [load_session(path, linked, args.lhtool, stack, args.anonymize)
+        a, b = [load_session(path, linked, args.lhtool, stack, args.anonymize, args.no_cache)
                 for path, linked in ((args.a, args.report_a), (args.b, args.report_b))]
         data = analyze(a, b, args.map, args.confirm_role)
         for note in data['room_notes']:
@@ -347,4 +348,6 @@ def add_command(commands):
         parser.add_argument('--report-' + side, type=Path, help='reuse a matching private report for this zip')
     parser.add_argument('--lhtool', type=Path)
     parser.add_argument('--out', type=Path, default=Path('comparison'), help='new folder (default: comparison)')
-    parser.add_argument('--anonymize', action='store_true', help='hide local diagnostics. Output always uses aliases')
+    parser.add_argument('--no-cache', action='store_true', help='skip saved analyses for temporary reports')
+    parser.add_argument('--anonymize', action='store_true',
+                        help='hide local diagnostics and skip saved analyses. Output always uses aliases')

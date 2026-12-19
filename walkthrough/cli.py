@@ -14,7 +14,7 @@ from tempfile import gettempdir
 os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
 import numpy as np
 
-from . import anonymize as privacy
+from . import analysis, anonymize as privacy, saved
 from . import (ab, body_roles, catalog, compare, driver_log, extract, inventory, light_planes, loss_map,
                occlusion_map, radio_cli, replay, role_map, room3d, safe_tree, timeline, timeline_page, trim, video)
 from .arguments import argument_parser
@@ -152,7 +152,8 @@ def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, stdo
 
 def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
             lhtool=None, keep_scratch=False, reflections=None, scratch_dir=None, room=None,
-            pre_roll=timeline.PRE, post_roll=timeline.POST, remembered_lhtool=False) -> RunResult:
+            pre_roll=timeline.PRE, post_roll=timeline.POST, remembered_lhtool=False,
+            no_cache=False, cache_root=None) -> RunResult:
     """Build reports offline. Call on_progress(stage, fraction) from the caller's thread.
 
     A true result from cancel() stops replay or prevents publication at the next stage.
@@ -167,6 +168,7 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
     stage('Opening recording', 0.0)
     source = inputs
     out = replay._scratch_location(out)
+    saved.check_output(out, cache_root)
     _check_output(out)
     stage('New output folder selected' if anonymize else f'New output folder {out}', .005)
     parent = replay._scratch_location(gettempdir() if scratch_dir is None else scratch_dir)
@@ -178,15 +180,10 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
         if keep_scratch:
             print('Scratch retained. Keep these files private.' if anonymize else f'Scratch kept at {scratch}')
         inventory.start_scratch(scratch)
-        inputs, tool, duration = replay.preflight(inputs, scratch, lhtool, stage, cancel, room, anonymize=anonymize,
-                                                   remembered=remembered_lhtool)
-        # Decode the recording while lhtool replays it. Failures still surface in the serial order: a
-        # replay error first, then any decode error. Leaving this block stops and joins the decoder.
-        with extract.decoding(inputs.recording, cancel) as decoded:
-            result = replay.run(inputs, scratch, lhtool=tool, cancel=cancel, duration=duration, progress=stage,
-                                keep_scratch=keep_scratch, anonymize=anonymize)
-            stage('Extracting tracking data', 0.55)
-            cache = extract.build(inputs.recording, result, cancel, decoded)
+        run = analysis.analyze(inputs, scratch, lhtool, stage, cancel, room, anonymize=anonymize,
+                               remembered=remembered_lhtool, keep_scratch=keep_scratch,
+                               no_cache=no_cache, cache_root=cache_root)
+        inputs, result, cache = run.inputs, run.result, run.cache
         if not anonymize:
             print(f'Wrote {cache}', flush=True)
         staged = safe_tree.make_dir(scratch / 'pages')
@@ -197,7 +194,9 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
             shared_recording = 'Shared session'
             privacy.apply(staged, mapping, shared_recording=shared_recording)
             _write_index(staged / 'index.html', shared_recording, note=inputs.room_note)
+        run.save(cancel)
         stage('Writing reports', 0.98)
+        run.verify(cancel)
         _publish(staged, out)
         if keep_scratch and not inventory.finish_scratch(scratch, inputs, result):
             print('Could not verify retained scratch. Keep all files.', file=sys.stderr)
@@ -247,6 +246,8 @@ def main(argv=None):
     run.add_argument('--pre-roll', type=float, default=timeline.PRE, metavar='S', help='clip lead-in seconds')
     run.add_argument('--post-roll', type=float, default=timeline.POST, metavar='S', help='clip tail seconds')
     run.add_argument('--anonymize', action='store_true', help='replace device, base and receiver identifiers')
+    for command in (run, demo, mcp):
+        command.add_argument('--no-cache', action='store_true', help='run without reading or saving private analyses')
     run.add_argument('--keep-scratch', action='store_true', help='keep replay files and the cache in the temp folder')
     run.add_argument('--reflections', type=Path, metavar='JSON', help='optional reflections layer for the 3D viewer')
     args = parser.parse_args(argv)
@@ -281,13 +282,13 @@ def main(argv=None):
         if args.command == 'demo':
             from .demo import run as run_demo
 
-            result = run_demo(args.out, progress)
+            result = run_demo(args.out, progress, no_cache=args.no_cache)
         else:
             source_name = replay._capture_stem(args.source.name) or args.source.stem
             out = args.out or Path(f'{source_name}-walkthrough')
             result = run_all(args.source, out, args.anonymize, progress, lhtool=args.lhtool, room=args.room,
                              keep_scratch=args.keep_scratch, reflections=args.reflections, scratch_dir=args.scratch_dir,
-                             pre_roll=args.pre_roll, post_roll=args.post_roll)
+                             pre_roll=args.pre_roll, post_roll=args.post_roll, no_cache=args.no_cache)
     except KeyboardInterrupt:
         print('walkthrough: Cancelled.', file=sys.stderr)
         return 130

@@ -117,6 +117,26 @@ The history and the split settings contain receiver serials: keep them private. 
 - [Compare stock and openhouse](docs/ab-test.md) using matched live pose measurements.
 - [Prompts for AI tools](docs/ai-prompts.md) covers session search, diagnosis, sharing and specialist checks. Try P09 for a loss or P10 for a possible plane split.
 
+## Reopen a recording
+
+Choose **Use saved analysis** on Overview to reuse an offline replay. Walkthrough checks the
+recording and room map contents, the replay tool and options, the analysis version and the
+anonymization setting. It rebuilds the pages with your current logs, reflections and Timeline
+buffers. A missing or damaged entry triggers a fresh run.
+
+The private store in `%LOCALAPPDATA%\Walkthrough\Analyses` can contain device names, room maps,
+motion traces and replay events **even for anonymous reports**. Keep it private. Walkthrough
+removes the oldest entries first to stay within 4 GiB. **Clear saved analyses** removes saved
+entries and keeps your recordings and published reports. Choose output folders outside the
+store and its parents, even when reuse is off. Walkthrough skips saving if a report or
+export already contains the store location.
+
+Choose **Re-run from scratch** to skip reading and saving for this session, or pass
+`--no-cache` to `run`, `trim`, `video`, `demo`, `compare` or `mcp`. With `compare --anonymize`,
+Walkthrough always bypasses saved analyses and pairs devices privately in temporary reports.
+You can switch back on Overview at
+any time. `--keep-scratch` always runs a fresh replay so you get its working files and logs.
+
 ## Trim to the interesting part
 
 Open **Timeline** to find tracking losses, fast movement and long stretches you can skip. Adjust
@@ -131,6 +151,10 @@ walkthrough trim report.zip --active-only --out active-clips
 
 Each zip is a **private recording**. Walkthrough checks the whole selected range
 and adds earlier data for replay warm-up as needed, up to the recording start.
+Walkthrough can reuse the original session trace. It checks each physical cut against that
+reference, reusing a previous cut replay only for matching input and options. Video previews
+and exports from the same footage share one unsmoothed replay window across cuts. Changing
+the solver window or smoothing requires a separate replay.
 See [Timeline and trim](docs/timeline-and-trim.md) for the thresholds, buffer options,
 what to do if parity fails and how to make a separate anonymized report.
 

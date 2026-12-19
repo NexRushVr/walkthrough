@@ -87,19 +87,43 @@ def test_repeat_export_gives_new_folder_example_before_replay(tmp_path, name, mo
     pytest.importorskip('cv2')
     from walkthrough import cli, video
 
-    for file in ('take.mp4', 'report.zip', name):
+    out = tmp_path / 'output'
+    out.mkdir()
+    for file in ('take.mp4', 'report.zip'):
         (tmp_path/file).write_bytes(b'original')
+    (out / name).write_bytes(b'original')
     monkeypatch.setattr(video.replay, '_check_steamvr', lambda: None)
     monkeypatch.setattr(video, 'tools', lambda _: (None, None))
     monkeypatch.setattr(video, 'probe', lambda *a, **kw: (600, True))
     monkeypatch.setattr(video.replay, 'find_lhtool', lambda *a, **kw: None)
     monkeypatch.setattr(video.replay, 'intake', lambda *a, **kw: pytest.fail('unexpected replay'))
     assert cli.main(['video', str(tmp_path/'take.mp4'), '--recording', str(tmp_path/'report.zip'),
-                     '--style', 'overlay', '--guided', '--out', str(tmp_path),
+                     '--style', 'overlay', '--guided', '--out', str(out),
                      '--video-start', '2026-01-01 00:00:00']) == 1
     message = capsys.readouterr().err
     assert len(message.splitlines()) == 1 and 'already exists' in message and '--out "second-cut"' in message
-    assert (tmp_path/name).read_bytes() == b'original'
+    assert (out / name).read_bytes() == b'original'
+
+
+@pytest.mark.parametrize('below', [True, False])
+def test_video_refuses_private_output_before_probe(tmp_path, monkeypatch, below):
+    import sys
+    from walkthrough import replay, saved, video
+
+    for package in ('cv2', 'playwright', 'playwright.sync_api'):
+        monkeypatch.setitem(sys.modules, package, argparse.Namespace())
+    out = saved.location() / 'video' if below else saved.location().parent
+    args = args_for('--out', str(out), '--no-cache')
+    args.video = tmp_path / 'take.mp4'
+    args.recording = tmp_path / 'report.zip'
+    args.video.touch()
+    args.recording.touch()
+    monkeypatch.setattr(replay, '_check_steamvr', lambda: None)
+    monkeypatch.setattr(video, 'tools', lambda _: (None, None))
+    monkeypatch.setattr(video, 'probe', lambda *a, **kw: pytest.fail('probe can write a log'))
+    with pytest.raises(replay.InputError, match='private'):
+        video.run(args)
+    assert not out.exists()
 
 
 @pytest.mark.parametrize('args, message', [

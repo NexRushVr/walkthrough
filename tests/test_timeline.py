@@ -209,6 +209,45 @@ def test_roundtrip_clip_sha_and_aligned_log(raw, tmp_path, capsys):
     assert rows[1:] == [r for r in recording.read_records(path) if r[0] == 'report' and 507.05 <= r[1] < 550.05]
 
 
+def test_open_then_trim_reuses_only_full_replay(raw, tmp_path, monkeypatch):
+    from walkthrough import extract
+
+    path, tool = raw
+    calls = []
+    run = replay.run
+
+    def watched(inputs, *args, **kwargs):
+        calls.append(inputs.recording == path)
+        return run(inputs, *args, **kwargs)
+
+    monkeypatch.setattr(replay, 'run', watched)
+    first = tmp_path / 'fresh.zip'
+    trim.trim(path, first, clip=1, lhtool=tool, no_cache=True)
+    assert calls == [True, False]
+    calls.clear()
+    cli.run_all(path, tmp_path / 'report', lhtool=tool)
+    assert calls == [True]
+    monkeypatch.setattr(extract, 'decode', lambda *a: pytest.fail('repeated decode'))
+    target = tmp_path / 'cached.zip'
+    trim.trim(path, target, clip=1, lhtool=tool)
+    assert calls == [True, False]
+    assert target.read_bytes() == first.read_bytes()
+    trim.trim(path, tmp_path / 'manual.zip', start=12., end=17., lhtool=tool)
+    assert calls == [True, False, False]
+    monkeypatch.setattr(replay, '_run_session', lambda *a: pytest.fail('repeated identical validation replay'))
+    again = tmp_path / 'repeated.zip'
+    trim.trim(path, again, clip=1, lhtool=tool)
+    assert again.read_bytes() == first.read_bytes()
+
+
+def test_trace_only_trim_can_supply_later_report(raw, tmp_path, monkeypatch):
+    path, tool = raw
+    trim.trim(path, tmp_path / 'trim.zip', start=12., end=17., lhtool=tool)
+    monkeypatch.setattr(replay, '_run_session', lambda *a: pytest.fail('repeated reference replay'))
+    cli.run_all(path, tmp_path / 'report', lhtool=tool)
+    assert (tmp_path / 'report' / 'index.html').is_file()
+
+
 def test_zero_post_roll_keeps_point_in_real_cut(raw, tmp_path):
     path, tool = raw
     marker = dict(kind='rejection', device='Hand', start_s=29., end_s=29., severity=40)
@@ -237,6 +276,12 @@ def test_retry_preserves_visible_interval_and_only_extends_recording(raw, tmp_pa
     with zipfile.ZipFile(target) as z:
         assert b'at 10.000000 to 41.000000' in z.read('info.txt')
     assert list(tmp_path.glob('.walkthrough-*')) == []
+
+    # The shorter solve was valid even though its geometry failed parity.
+    monkeypatch.setattr(replay, '_run_session', lambda *a: pytest.fail('replayed a valid warm-up'))
+    repeat = tmp_path / 'again.zip'
+    trim.trim(path, repeat, start=40, end=41, lhtool=tool)
+    assert repeat.read_bytes() == target.read_bytes()
 
 
 def test_numbered_highlight_keeps_its_number(raw, tmp_path, capsys):
@@ -310,7 +355,7 @@ def test_atomic_output_failure_and_same_path_retry(tmp_path, raw, monkeypatch, c
     copy = replay._copy
     cancelled = False
 
-    def interrupt(reader, writer, cancel):
+    def interrupt(reader, writer, cancel, digest=None):
         nonlocal cancelled
         if isinstance(getattr(writer, 'name', None), str) and Path(writer.name).parent == folder:
             assert not out.exists() and Path(writer.name) != out
@@ -325,7 +370,7 @@ def test_atomic_output_failure_and_same_path_retry(tmp_path, raw, monkeypatch, c
                 copy(reader, writer, cancel)
                 cancelled = True
                 return
-        copy(reader, writer, cancel)
+        copy(reader, writer, cancel, digest)
 
     def disk_full(_):
         raise OSError(28, 'Disk full')
@@ -501,3 +546,58 @@ def test_active_only_warning_counts_in_words(tmp_path, monkeypatch, count, expec
                           announce=said.append)
     assert ranges == [(1, 2)] and said[0].startswith(f'WARNING: {expected} on the recording clock.')
     assert timeline_page.unplaced_warning(count).startswith(expected)
+
+
+@pytest.mark.parametrize('attempt', [1, 2])
+def test_do_not_save_malformed_replay(raw, tmp_path, monkeypatch, attempt):
+    from walkthrough import saved
+
+    path, tool = raw
+    run = replay._run_session
+    calls = []
+
+    def broken(command, directory, *args):
+        calls.append(directory)
+        code = run(command, directory, *args)
+        if len(calls) == attempt:
+            (directory / 'trace.jsonl').write_bytes(b'{"state":')
+        return code
+
+    monkeypatch.setattr(replay, '_run_session', broken)
+    with pytest.raises(ValueError):
+        trim.trim(path, tmp_path / 'bad.zip', start=12., end=17., lhtool=tool)
+    assert not (tmp_path / 'bad.zip').exists()
+    target = tmp_path / 'good.zip'
+    trim.trim(path, target, start=12., end=17., lhtool=tool)
+    assert target.is_file() and len(calls) == 3
+    assert len(list(saved.location().iterdir())) == 2
+
+
+@pytest.mark.parametrize('attempt', [1, 2])
+@pytest.mark.parametrize('artifact', ['trace.jsonl', 'roommap.json', 'stdout.jsonl'])
+def test_retry_malformed_restore_once(raw, tmp_path, monkeypatch, attempt, artifact):
+    from walkthrough import saved
+
+    path, tool = raw
+    first = tmp_path / 'original.zip'
+    trim.trim(path, first, start=12., end=17., lhtool=tool)
+    restore, run = saved.restore, replay._run_session
+    hits, calls = [], []
+
+    def broken(*args):
+        result = restore(*args)
+        if result:
+            hits.append(result)
+            if len(hits) == attempt:
+                (result / artifact).write_bytes(b'{"state":')
+        return result
+
+    def counted(*args):
+        calls.append(True)
+        return run(*args)
+
+    monkeypatch.setattr(saved, 'restore', broken)
+    monkeypatch.setattr(replay, '_run_session', counted)
+    second = tmp_path / 'again.zip'
+    trim.trim(path, second, start=12., end=17., lhtool=tool)
+    assert second.read_bytes() == first.read_bytes() and len(calls) == 1

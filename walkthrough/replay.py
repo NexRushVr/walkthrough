@@ -3,6 +3,7 @@
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass, replace
+from functools import partial
 import hashlib
 import json
 import math
@@ -14,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from typing import Callable
 import zipfile
 import zlib
 
@@ -26,6 +28,9 @@ GB = 10 ** 9
 SCRATCH_BYTES_PER_HOUR = 2.2 * GB
 BELOW_NORMAL = 0x00004000 if os.name == 'nt' else 0
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+SESSION_OPTIONS = ('--rate', '20', '--trace', 'trace.jsonl', '--room', 'roommap.json',
+                   '--steam-db', '-', '--preinit', '-')
+FULL_OPTIONS = ('--smoothing', '0.06')
 RELEASES = 'https://github.com/YusufOzmen01/openhouse/releases'
 REMEMBERED_ALTERNATIVE = 'Choose Search for lhtool automatically to use it.'
 SELECTED_ALTERNATIVE = 'Omit --lhtool, or choose Search for lhtool automatically in the app, to use it.'
@@ -111,6 +116,7 @@ class ReplayResult:
     trace: Path
     roommap: Path
     stdout: Path
+    verify_hit: Callable | None = None
 
 
 def open_text(path):
@@ -1026,6 +1032,13 @@ def _compare_versions(tool, recorded, *, anonymize=False, origin='selected'):
 
 def preflight(source, scratch, tool, stage, cancel=None, room_override=None, *, anonymize=False, remembered=False):
     """Check the selected copies once and pass the measured duration to the replay."""
+    inputs, tool = prepare(source, scratch, tool, stage, cancel, room_override, anonymize=anonymize,
+                           remembered=remembered)
+    return inputs, tool, measure(inputs, scratch, stage, cancel)
+
+
+def prepare(source, scratch, tool, stage, cancel=None, room_override=None, *, anonymize=False, remembered=False):
+    """Validate inputs and choose the tool even if a previous analysis is available."""
     _check_steamvr()
     stage('SteamVR is closed. Checking recording and room map', .01)
     paired = isinstance(source, Inputs)
@@ -1064,6 +1077,11 @@ def preflight(source, scratch, tool, stage, cancel=None, room_override=None, *, 
     stage(_compare_versions(tool, recorded, anonymize=anonymize, origin=origin), .04)
     if driver is not None:
         stage(driver_note(tool, driver, anonymize=anonymize, origin=origin), .04)
+    return inputs, tool
+
+
+def measure(inputs, scratch, stage, cancel):
+    """Only a fresh replay needs the duration scan and space for a new capture copy."""
     stage('Measuring recording duration', .05)
     try:
         duration = capture_duration(inputs.recording, cancel)
@@ -1075,7 +1093,7 @@ def preflight(source, scratch, tool, stage, cancel=None, room_override=None, *, 
     free = _require_space(scratch, needed)
     stage(f'Scratch {free / GB:.2f} GB free, ~{needed / GB:.3f} GB more needed '
           '(2.2 GB/hour plus replay copies)', .07)
-    return inputs, tool, duration
+    return duration
 
 
 def scratch_needed(inputs, duration):
@@ -1159,9 +1177,68 @@ def _failure_message(stderr, stdout, exit_code, keep_scratch, used=None):
     return message
 
 
+def validate_result(result, cancel, *, video=False):
+    """Parse the entire replay before reuse, independently of any clip's parity window."""
+    from . import driver_log, extract
+
+    try:
+        if video:
+            from . import video_tracking
+
+            with result.stdout.open('rb') as events:
+                video_tracking.stations(json.loads(result.roommap.read_bytes()), events)
+        else:
+            extract.room_data(result.roommap, result.stdout)
+        for _ in driver_log.replay_rows(result.stdout, 0.):
+            check_cancel(cancel)
+        samples = 0
+        with open_text(result.trace) as stream:
+            for index, line in enumerate(stream):
+                if index % 4096 == 0:
+                    check_cancel(cancel)
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    raise ValueError
+                if 'state' not in row:
+                    continue
+                if (not isinstance(row['serial'], str) or not isinstance(row['state'], str)
+                        or not math.isfinite(row['t']) or row['valid'] not in (True, False)):
+                    raise ValueError
+                if row['valid']:
+                    if len(row['position']) != 3 or not all(map(math.isfinite, row['position'])):
+                        raise ValueError
+                    if len(row['orientation']) != 4 or not all(map(math.isfinite, row['orientation'])):
+                        raise ValueError
+                    if not video and row['state'] == 'tracking':
+                        if not math.isfinite(row['ft']) or not math.isfinite(row['pt']):
+                            raise ValueError
+                samples += 1
+        if not samples:
+            raise ValueError
+    except (ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError, RecursionError) as error:
+        raise ValueError('Cannot read replay poses, events or room map. Check the recording and replay tool.') from error
+
+
+def restore_result(root, identity, names, scratch, cancel, *, video=False):
+    """A rejected snapshot falls through to the caller's single normal replay."""
+    from . import saved
+
+    folder = saved.restore(root, identity, names, scratch, cancel)
+    if folder:
+        result = ReplayResult(*(folder / name for name in saved.REPLAY_FILES))
+        try:
+            validate_result(result, cancel, video=video)
+        except (ValueError, OSError):
+            return None
+        return result
+    return None
+
+
 def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, progress=None, keep_scratch=False,
         video_window: tuple[float, float] | None = None, duration=None, room_digest=None,
-        anonymize=False) -> ReplayResult:
+        anonymize=False, reuse_replay=False, cache_root=None) -> ReplayResult:
     """Replay a capture and return its scratch outputs only after the guard passes."""
     _check_steamvr()
     check_cancel(cancel)
@@ -1169,7 +1246,7 @@ def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, pro
     location = _scratch_location(scratch)
     if duration is None:
         duration = capture_duration(inputs.recording, cancel)
-    options = ['--smoothing', '0.06']
+    options = FULL_OPTIONS
     if video_window is not None:
         start, end = video_window
         if not 0 <= start < end or start >= duration:
@@ -1217,11 +1294,26 @@ def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, pro
                 print(NEWER_ROOM_WARNING, file=sys.stderr, flush=True)
             elif inputs.room_note and video_window is not None:
                 print(inputs.room_note)
+    # Validation replays and video windows have no decoded arrays. Key the actual copies,
+    # including physical warm-up and the exact rounded video bounds passed to the solver.
+    identity = None
+    if reuse_replay and not keep_scratch:
+        from . import extract, saved
+
+        root = cache_root or saved.location()
+        executable = extract.sha256(tool, cancel)
+        identity = saved.replay_key(extract.sha256(capture, cancel), extract.sha256(result.roommap, cancel),
+                                    tool, executable, options, anonymize)
+        hit = restore_result(root, identity, saved.REPLAY_FILES, location, cancel, video=video_window is not None)
+        if hit:
+            verify = partial(saved.verify_replay, identity, inputs, tool, options, anonymize, cancel)
+            verify()
+            _check_steamvr()
+            check_cancel(cancel)
+            return replace(hit, verify_hit=verify)
     if progress:
         progress('Replaying recording', .08)
-    command = _tool_command(tool) + ['session', capture.name, '--rate', '20', '--trace', result.trace.name,
-                                    '--room', result.roommap.name, '--steam-db', '-', '--preinit', '-',
-                                    *options]
+    command = _tool_command(tool) + ['session', capture.name, *SESSION_OPTIONS, *options]
     env = _offline_env(directory)
     real_room = _real_room()
     copied_room = room if video_window is not None else None
@@ -1248,6 +1340,10 @@ def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, pro
             recovery = (f'Cannot open capture with {build.name(anonymize=True)}. If lhtool is older, '
                         f'use a version at least as new as the recording. {TOOL_HELP}')
         raise LHToolError(message, recovery=recovery)
+    if identity:
+        validate_result(result, cancel, video=video_window is not None)
+        if extract.sha256(tool, cancel) == executable:
+            saved.save(root, identity, directory, saved.REPLAY_FILES, cancel)
     return result
 
 

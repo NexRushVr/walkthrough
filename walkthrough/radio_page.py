@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 from statistics import fmean
 
-from . import radio_history, replay
+from . import anonymize, radio_history, replay, saved
 from .report import STYLE
 
 
@@ -491,6 +491,7 @@ def write(events: list[dict], out: Path, *, bin_minutes: int | None = None, anon
     if morning >= evening:
         raise ValueError('The morning must come before the evening.')
     out = replay._scratch_location(out)
+    saved.check_output(out)
     paths = out / 'radio_history.html', out / 'radio_history.json'
     if out.exists() and not out.is_dir():
         raise FileExistsError(f'Choose an output directory: {out}')

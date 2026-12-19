@@ -193,10 +193,12 @@ def test_swapped_room_never_keeps_its_own_path_ids(run_cli, tmp_path, monkeypatc
     # label map knows. Label-shaped names among them are original names, not labels.
     run, _, _ = run_cli
     other, target = tmp_path / 'other', tmp_path / 'target'
+    # Two real runs: without --no-cache the second would reuse the first run's saved analysis,
+    # and an identical run's page is legitimately the same page.
     with monkeypatch.context() as patch:
         rename(patch, device='Tracker 834921')
-        assert run(other, *(['--anonymize'] if swapped == 'anonymized' else [])) == 0
-    assert run(target) == 0
+        assert run(other, '--no-cache', *(['--anonymize'] if swapped == 'anonymized' else [])) == 0
+    assert run(target, '--no-cache') == 0
     if swapped == 'anonymized':
         # Fake a page that a stamped anonymized run left with an unknown label-shaped path ID.
         room = room_data(other)

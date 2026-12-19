@@ -29,7 +29,7 @@ from mcp.types import CallToolResult, TextContent
 from pydantic import ConfigDict, Field, ValidationError, create_model
 
 from . import ab, anonymize, catalog, cli, compare, demo, findings, inventory, replay, report, safe_tree
-from . import radio_history, radio_page
+from . import radio_history, radio_page, saved
 from . import timeline as activity, trim as cutting
 from .report import REPORTS
 
@@ -169,6 +169,9 @@ class Paths:
             raise replay.InputError('Choose existing input directories.')
         self.tool = _physical(args.lhtool.absolute()) if args.lhtool else None
         # Read before serving: the server then points LOCALAPPDATA at its own scratch.
+        self.cache_root = saved.location()
+        saved.check_output(self.out, self.cache_root)
+        self.no_cache = getattr(args, 'no_cache', False)
         self.radio_history = radio_history.history_path()
         self.radio_settings = radio_history.settings_path()  # openhouse's channel settings, read only
         protected = [replay._real_room(), replay._local_appdata() / 'openhouse', replay._local_appdata() / 'openvr']
@@ -568,11 +571,13 @@ class Jobs:
                     update(state='running', stage=_wording(label, 'run_report')[:512], progress=fraction)
 
                 if source == 'demo':
-                    demo.run(out, progress, watch, scratch_dir=scratch)
+                    demo.run(out, progress, watch, scratch_dir=scratch, no_cache=self.paths.no_cache,
+                             cache_root=self.paths.cache_root)
                 else:
                     path, selected = self.paths.capture(source, room)
                     cli.run_all(path, out, self.anonymous, progress, watch, room=selected,
-                                lhtool=self.paths.executable(), scratch_dir=scratch, pre_roll=pre, post_roll=post)
+                                lhtool=self.paths.executable(), scratch_dir=scratch, pre_roll=pre, post_roll=post,
+                                no_cache=self.paths.no_cache, cache_root=self.paths.cache_root)
             update(state='complete', report=out.name, index=f'{out.name}/index.html', progress=1.0)
         except replay.RunCancelled:
             if watch is not None and watch.moved:
@@ -891,7 +896,8 @@ def _server(paths, anonymous, jobs, wire=None):
                 result = cutting.trim(path, target, start=start, end=end, clip=clip, active_only=active_only,
                                       pre_roll=pre_roll, post_roll=post_roll, room=selected, no_validate=no_validate,
                                       scratch_dir=work, lhtool=tool_path, progress=watch.progress, cancel=watch,
-                                      announce=messages.append)
+                                      announce=messages.append, anonymize=anonymous, no_cache=paths.no_cache,
+                                      cache_root=paths.cache_root)
         clips = [_clip_result(message, start, end) for message in messages if message.startswith('Clip ')]
         # Other CLI lines, such as the active-only warning about untimed problems: fixed text and counts.
         other = [message for message in messages

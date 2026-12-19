@@ -164,6 +164,7 @@ class App:
         from .live import Overlay
 
         self.anonymize = anonymize
+        self.use_saved = True
         self.reports = reports
         self.scratch = scratch
         self.recordings = replay._local_appdata() / 'openhouse' / 'recordings'
@@ -373,6 +374,7 @@ class App:
             return
         self._keep_tool_current()  # a release extracted since the last look is named before the run
         lhtool, reflections = self.lhtool, self.reflections
+        no_cache = not self.use_saved
         remembered = lhtool is not None and self.lhtool_remembered
 
         def analyze(progress, cancel):
@@ -385,11 +387,26 @@ class App:
 
             def build(out):
                 return cli.run_all(recording, out, self.anonymize, progress, cancel, lhtool=lhtool,
-                                   reflections=reflections, scratch_dir=self.scratch, remembered_lhtool=remembered)
+                                   reflections=reflections, scratch_dir=self.scratch, remembered_lhtool=remembered,
+                                   no_cache=no_cache)
 
             return self._build_report('session-', cancel, build)
 
         self._start(analyze)
+
+    @safety.action('background')
+    def clear_analyses(self):
+        if self.busy:
+            return
+
+        def clear(progress, cancel):
+            from walkthrough import saved
+
+            if not saved.clear():
+                return 'error', 'Some saved analyses could not be cleared. Check access and close other analyses.'
+            return 'cleared', 'Saved analyses cleared. Reports and recordings were kept.'
+
+        self._start(clear, keep_result=True, area='background')
 
     @safety.action('demo')
     def start_demo(self):
@@ -400,7 +417,8 @@ class App:
             from walkthrough.demo import run
 
             return self._build_report('demo-', cancel,
-                                      lambda out: run(out, progress, cancel, scratch_dir=self.scratch))
+                                      lambda out: run(out, progress, cancel, scratch_dir=self.scratch,
+                                                      no_cache=not self.use_saved))
 
         self._start(analyze, area='demo')
 
@@ -423,7 +441,8 @@ class App:
                 with staged_output(target, cancel) as staged:
                     trim(result.source, staged, start=clip['start_s'], end=clip['end_s'],
                          lhtool=tool, progress=progress, cancel=cancel, scratch_dir=self.scratch,
-                         expected_recording=expected, clip_number=number, announce=messages.append)
+                         expected_recording=expected, clip_number=number, announce=messages.append,
+                         no_cache=not self.use_saved)
                 # The CLI announcement's second line names the private output.
                 return 'trimmed', messages[0].splitlines()[0]
 
@@ -694,7 +713,7 @@ class App:
                 self.load(*value)
                 if self.result and self.result.room_note:
                     self.status, self.error = self.result.room_note, False
-            elif event == 'trimmed':
+            elif event in ('trimmed', 'cleared'):
                 self.status, self.fraction, self.error = value, 1., False
             elif event.startswith('sessions_'):
                 from . import sessions

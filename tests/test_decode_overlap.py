@@ -58,7 +58,8 @@ def build(cli, extract, monkeypatch, source, out, scratch, tool, anonymize=False
         return cache
 
     monkeypatch.setattr(extract, 'build', keep)
-    result = cli.run_all(source, out, anonymize, lhtool=tool, scratch_dir=scratch)
+    # Each variant must run its own decoder, even when a previous variant used the same inputs.
+    result = cli.run_all(source, out, anonymize, lhtool=tool, scratch_dir=scratch, no_cache=True)
     monkeypatch.setattr(extract, 'build', real)
     files = {path.name: path.read_bytes() for path in sorted(result.out.iterdir())}
     return files, arrays

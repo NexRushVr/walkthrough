@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from . import replay, safe_tree, video_encode, video_sync, video_tracking
+from . import replay, safe_tree, saved, video_encode, video_sync, video_tracking
 from .video_sync import FPS
 
 
@@ -48,6 +48,7 @@ def add_command(commands):
     parser.add_argument('--no-end-card', action='store_true', help='omit the closing title')
     parser.add_argument('--keep-scratch', action='store_true',
                         help='keep private replay and panel files inside the output folder')
+    parser.add_argument('--no-cache', action='store_true', help='run without reading or saving private analyses')
 
 
 def tools(explicit):
@@ -199,6 +200,7 @@ class Sources:
     def __init__(self, **files):
         self.paths = {}
         self._signatures = {}
+        self.verify_hit = None
         self._digests = {}
         self.hashes = {}
         self.add(**files)
@@ -222,6 +224,8 @@ class Sources:
             self.hashes[key] = self._digests[identity]
 
     def verify(self):
+        if self.verify_hit:
+            self.verify_hit()
         for path, original in self._signatures.items():
             try:
                 current = _signature(path)
@@ -292,6 +296,7 @@ def _run(args):
     sources = Sources(video=args.video, recording=args.recording, audio=args.audio, logo=args.logo,
                       points=args.points, ffmpeg=ffmpeg, ffprobe=ffprobe)
     out = args.out = replay._scratch_location(args.out or replay.local_path(args.video.stem + '-walkthrough-video'))
+    saved.check_output(out)
     total, audio = probe(ffprobe, args.video, out=out)
     if args.audio:
         probe(ffprobe, args.audio, 'audio', out=out)
@@ -352,13 +357,15 @@ def _run(args):
             raise ValueError(video_sync.COVERAGE)
         if overlay:
             sources.hash_inputs()
-        print('Replaying the recording offline. This can take several minutes...', flush=True)
+        print('Preparing offline tracking. A new replay can take several minutes...', flush=True)
         try:
             result = replay.run(inputs, scratch, lhtool=lhtool, video_window=(left / FPS, right / FPS),
-                                duration=duration, room_digest=room_digest, keep_scratch=args.keep_scratch)
+                                duration=duration, room_digest=room_digest, keep_scratch=args.keep_scratch,
+                                reuse_replay=not args.no_cache)
         except replay.LHToolError as error:
             print(f'walkthrough: {error}', file=sys.stderr, flush=True)
             return 1
+        sources.verify_hit = result.verify_hit
         if room_digest is not None:
             sources.hashes['room'] = room_digest.hexdigest()
         try:
