@@ -127,6 +127,15 @@ def supports_cache(cal, state):
     current = fit(p, state.marks, state.layout)
     if dot(cal["Waist"]["right"], current["Waist"]["right"]) < .94:
         return False
+    # Similar leg lengths alone don't verify the strap axes. A swap can
+    # leave a valid floor with the foot or knee offset pointing backwards.
+    def offset(row, part):
+        # Hip centring follows the knees as weight shifts between feet.
+        if part == "Waist":
+            return project(row["offset"], unit(row["right"]))
+        return row["offset"]
+    if any(math.dist(offset(cal[k], k), offset(current[k], k)) > .04 for k in REQUIRED if k != "Head"):
+        return False
     return same_legs(cal, current, .05)
 
 

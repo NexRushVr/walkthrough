@@ -6,7 +6,7 @@ from statistics import mean
 import sys
 
 from .legs import (Stand, Bend, SIDES, UP, RIGHT, FEET, REQUIRED, FOOT_HEIGHT, STILL_SPEED,
-                   save, dot, mix, rotate, cross, add, unit, clamp, same_layout,
+                   save, dot, mix, rotate, cross, add, sub, unit, clamp, same_layout,
                    supports_cache, smoothed_speed)
 
 DELAYS = {"balanced": .026, "smooth": .050, "fast": 0.}
@@ -176,6 +176,8 @@ class Motion:
         self.history = {}
         self.returning = {}
         self.last_mark = {}
+        self.joint_offsets = {}
+        self.fade = None
         self.state = self.last_draw = self.origin = self.floor = None
         self.contacts = FootContacts()
         self.offset = None
@@ -206,13 +208,41 @@ class Motion:
             return False
         return state.t-self.layout_changed[0] >= .25
 
+    def relabel(self, state):
+        if self.state and state and self.state.names != state.names:
+            rename = {a: b for a, b in zip(self.state.names, state.names) if a != b}
+            if rename:
+                # Preserve the filtered sample, velocity and recovery of each
+                # physical marker. Never interpolate between two devices.
+                def relabel(data):
+                    return {rename.get(k, k): v for k, v in data.items()}
+                self.history = relabel(self.history)
+                self.returning = relabel(self.returning)
+                self.last_mark = relabel(self.last_mark)
+                if any(k in REQUIRED for k in (*rename, *rename.values())):
+                    # Only the displayed displacement follows each marker.
+                    # A fit must pass validation under the new names first.
+                    if "Waist" in rename:
+                        for side, _ in SIDES:
+                            self.joint_offsets.pop(side+" hip", None)
+                    self.joint_offsets = relabel(self.joint_offsets)
+                    self.fade = state.t, self.joint_offsets
+                    if self.cal:
+                        self.cached = self.reference
+                    self.reference = self.floor = None
+                    self.contacts = FootContacts()
+                    self.redo(keep=True)
+        self.state = state
+
     def push(self, state):
-        if not state or state.reset:
+        # The reset packet itself can fall out of the bounded input queue.
+        if not state or state.reset or (self.state and self.state.generation != state.generation):
             self.reset()
         if not state:
             return
+        self.relabel(state)
         if self.cached and supports_cache(self.cached, state):
-            self.cal = self.cached
+            self.cal = self.reference = self.stand.reference = self.cached
             self.cached = None
         if self.cal and self.changed_room(state):
             # Stop using a stale fit, but keep it available for revalidation
@@ -279,7 +309,6 @@ class Motion:
             if self.cal is self.reference:
                 self.cal = self.cal.copy()
             self.cal["floor"] = self.floor
-        self.state = state
 
     def draw(self, now):
         s = self.state
@@ -327,6 +356,19 @@ class Motion:
                 self.previous_cal = None
             if "Waist" in p:
                 self.legs(p, q, j, dt, cal, f, recovery)
+        if self.fade:
+            start, old = self.fade
+            f = clamp((t-start)/.36, 0, 1)
+            if f == 1:
+                self.fade = None
+            else:
+                for k in old.keys() | j.keys():
+                    anchor = p.get("Waist" if k.endswith(" hip") else k)
+                    if anchor:
+                        prior = add(anchor, old[k]) if k in old else anchor
+                        j[k] = mix(prior, j.get(k, anchor), f)
+        self.joint_offsets = {k: sub(v, p["Waist" if k.endswith(" hip") else k])
+                              for k, v in j.items() if v != p.get(k)}
         still = self.placement.still_since if not self.cal else None
         return Pose(s, p, q, j, floor, bool(self.cal), now-self.offset-self.origin, recovery,
                     placement_help=still is not None and s.t-still >= 10)

@@ -36,17 +36,20 @@ class Settings:
     turn: int = 0
     hide_unseen: bool = True
     motion: str = "balanced"
+    detect: bool = True
 
     def __post_init__(self):
         if (self.layout not in LAYOUTS or type(self.rotate) is not int or self.rotate not in ROTATIONS
                 or type(self.turn) is not int or not 0 <= self.turn < 360 or type(self.hide_unseen) is not bool
-                or self.motion not in MOTIONS):
+                or self.motion not in MOTIONS or type(self.detect) is not bool):
             raise ValueError()
 
-    def encode(self, *, legacy=False):
+    def encode(self, *, legacy=False, include_detect=True):
         values = asdict(self)
         if legacy:
             del values["motion"]
+        if legacy or not include_detect:
+            del values["detect"]
         return json.dumps(values).encode("ascii")
 
     @classmethod
@@ -54,8 +57,9 @@ class Settings:
         values = json.loads(data)
         if not isinstance(values, dict):
             raise ValueError()
-        # Only the beta 5 format may omit a field.
+        # Earlier apps sent four fields, then five with motion.
         values.setdefault("motion", cls.motion)
+        values.setdefault("detect", cls.detect)
         if values.keys() != cls.__dataclass_fields__.keys():
             raise ValueError()
         return cls(**values)
@@ -89,9 +93,12 @@ class Settings:
                     time.sleep(1/30)
         return fallback or cls()
 
-    def arguments(self):
+    def arguments(self, *, child=False):
         options = ["--layout", self.layout, "--rotate", str(self.rotate), "--turn", str(self.turn),
                    "--knees", self.motion]
         if not self.hide_unseen:
             options.append("--show-all-stations")
+        # The app waits for the child to advertise support over its pipe.
+        if not child and not self.detect:
+            options.append("--no-detect")
         return options

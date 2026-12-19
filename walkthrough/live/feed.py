@@ -4,7 +4,7 @@ import math
 import os
 import re
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import socket
 import time
@@ -14,6 +14,7 @@ from ..replay import _local_appdata
 HOST = "127.0.0.1"
 SLOTS = ("Head", "Waist", "Chest", "Left hand", "Right hand", "Left elbow",
          "Right elbow", "Left knee", "Right knee", "Left foot", "Right foot")
+HANDS = ("Left hand", "Right hand")
 NAMES = {name.lower(): name for name in SLOTS}
 NAMES.update({"hmd": "Head", "waist / hip": "Waist", "hip": "Waist"})
 for side in ("Left", "Right"):
@@ -105,6 +106,10 @@ class State:
     reset: bool
     layout: tuple = ()
     room_generation: int = 0
+    names: tuple = ()  # Stable discovery order, without hardware identifiers.
+    defaults: tuple = ()
+    revision: int = 0
+    generation: int = 0
 
 
 class Gate:
@@ -122,20 +127,118 @@ class Gate:
 
 
 class Scrub:
-    def __init__(self, mapping, *, show_all_stations=False):
+    def __init__(self, mapping, *, show_all_stations=False, detect=True):
         self.show_all_stations = show_all_stations
+        self._mode = detect, 0
         self.seen_here = set()
         self.last_ray = OrderedDict()
         self.room = (None, None)
         self.room_generation = 0
         self.mapping = mapping
         self.last = self.space = None
+        self.clock = None  # Last driver timestamp, even across TCP reconnects.
+        self.generation = 0
         self.clear()
 
-    def clear(self):
+    @property
+    def detect(self):
+        return self._mode[0]
+
+    @detect.setter
+    def detect(self, value):
+        # The display thread publishes a single immutable snapshot. Only
+        # the listener owns the detector, its evidence and the alert gates.
+        if value != self.detect:
+            self._mode = value, self._mode[1]+1
+
+    def for_display(self, state):
+        """Undo obsolete detection on already drawn, queued or in-flight packets."""
+        if not state or not state.defaults or state.revision == self._mode[1]:
+            return state
+        rename = dict(zip(state.names, state.defaults))
+        return replace(state, names=state.defaults, defaults=(),
+                       marks={rename[k]: m for k, m in state.marks.items()},
+                       lost=[rename[k] for k in state.lost], weak=[rename[k] for k in state.weak],
+                       low=[rename[k] for k in state.low])
+
+    def reset_detection(self, revision):
+        from .worn import Worn
+
+        self.revision = revision
+        self.worn = Worn(self.mapping)
+
+    def clear(self, keep=False):
+        self.generation += 1
+        if keep and self.revision == self._mode[1]:
+            self.worn.clear_samples()
+        else:
+            self.reset_detection(self._mode[1])
+        self.heads = []
+        self.original, self.found = {}, {}
         self.ids, self.gates, self.good = {}, {}, {}
         self.message, self.until = "", 0
         self.ordinal = 0
+
+    def identify(self, t, devices):
+        """Keep the original allocation for fallback, even across a live toggle."""
+        from .worn import controller_hands, tracked
+
+        detect, revision = self._mode
+        if revision != self.revision:
+            self.reset_detection(revision)
+        selection = controller_hands(devices, self.original)
+        found = self.worn.update(t, devices, None, selection) if detect else {}
+        controllers, _ = selection
+        current = {}
+        for d in devices:
+            if d.get("role") == "base" or not d.get("enabled", True):
+                continue
+            key = d["serial"].upper()
+            controller = d.get("role") == "controller"
+            if key not in self.original:
+                if len(self.original) >= 64:
+                    continue
+                name = (controllers.get(key) if controller else body_name(d.get("role"))) or self.mapping.get(key)
+                if name == "Head" and not controller:
+                    self.heads.append(key)
+                if name not in SLOTS or name in self.original.values():
+                    self.ordinal += 1
+                    name = "Tracker "+str(self.ordinal)
+                self.original[key] = name
+            current[key] = d
+        claims = {key: hand for key, hand in controllers.items() if key in current}
+        if len(self.heads) > 1:
+            usable = [k for k in self.heads if tracked(current.get(k, {}))]
+            if usable and not any(self.original[k] == "Head" for k in usable):
+                claims[usable[0]] = "Head"
+        # Apply late hand assignments together so a swap is atomic. An
+        # explicit controller hand displaces even an earlier tracker role.
+        changed = any(self.original[k] != name for k, name in claims.items())
+        if changed:
+            self.original.update(claims)
+            for key, name in self.original.items():
+                if key not in claims and name in claims.values():
+                    self.ordinal += 1
+                    self.original[key] = "Tracker "+str(self.ordinal)
+        if found and any(self.original.get(k) in HANDS for k in found):
+            found = {k: v for k, v in found.items() if self.original.get(k) not in HANDS}
+        if changed or self.found != found or len(self.original) != len(self.ids):
+            ordinal = self.ordinal
+            ids = {}
+            for key, default in self.original.items():
+                name = found.get(key, default)
+                if key not in found and name in found.values():
+                    ordinal += 1
+                    name = "Tracker "+str(ordinal)
+                ids[key] = name
+            # Move the latches and held poses with their devices, including
+            # both sides of a swap. Keep driver warnings and station history.
+            rename = {old: ids[k] for k, old in self.ids.items()}
+            self.good = {rename[k]: value for k, value in self.good.items()}
+            self.gates = {(rename[k[0]], k[1]) if isinstance(k, tuple) else k: value
+                          for k, value in self.gates.items()}
+            self.ids, self.found = ids, found
+        return {self.ids[k]: d for k, d in current.items()}
 
     def log(self, packet, now):
         # Suppress the driver's connection backlog, even if the messages are recent.
@@ -200,7 +303,6 @@ class Scrub:
         if not number(t, 1e11):
             raise ValueError()
         room = packet.get("room") or {}
-        # A gap, timestamp restart or TCP reconnect resets motion gates only.
         space = tuple(room.get(k, old) for k, old in zip(("id", "epoch"), self.room))
         if space != self.room:
             self.seen_here.clear()
@@ -210,24 +312,11 @@ class Scrub:
         space += (room.get("resets"),)
         reset = self.last is None or not 0 < t-self.last < .45 or self.space != space
         if reset:
-            self.clear()
-        current = {}
-        for d in packet["devices"][:64]:
-            if d.get("role") == "base" or not d.get("enabled", True):
-                continue
-            key = d["serial"].upper()
-            if key not in self.ids:
-                if len(self.ids) >= 64:
-                    continue
-                name = body_name(d.get("role"))
-                if d.get("role") == "controller":
-                    name = body_name(d.get("hand"))
-                name = name or self.mapping.get(key)
-                if name not in SLOTS or name in self.ids.values():
-                    self.ordinal += 1
-                    name = "Tracker "+str(self.ordinal)
-                self.ids[key] = name
-            current[self.ids[key]] = d
+            # A brief interruption can change the coordinate frame without
+            # changing which trackers are strapped to which body parts.
+            keep = self.clock is not None and 0 < t-self.clock <= 3 and self.space[0] == space[0]
+            self.clear(keep)
+        current = self.identify(t, packet["devices"][:64])
         marks, lost, weak, low, levels = {}, [], [], [], []
         rays = {}
         for name in self.ids.values():
@@ -275,8 +364,11 @@ class Scrub:
         minimum = min(levels, default=None)
         battery = self.gates.setdefault("minimum", Gate(minimum)).update(t, minimum, .35)
         self.last, self.space = t, space
+        self.clock = t
         return State(t, now, marks, bases, in_view, len(bases), len(self.ids), lost, weak, low,
-                     battery, self.message if now < self.until else "", reset, layout, self.room_generation)
+                     battery, self.message if now < self.until else "", reset, layout, self.room_generation,
+                     tuple(self.ids.values()), tuple(self.original.values()) if self.found else (),
+                     self.revision, self.generation)
 
 
 def listen(port, scrub, publish, stop):

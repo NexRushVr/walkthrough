@@ -174,7 +174,13 @@ def test_broken_recalibration_pipe_allows_restart(overlay):
     # between the last poll and the recalibration click.
     child.terminate()
     child.wait(timeout=5)
+    # In a virtual environment the child is a launcher. Its Python process
+    # can outlive it briefly and still accept a click before the pipe breaks.
+    until = time.monotonic()+5
     app.recalibrate()
+    while not app.notice and time.monotonic() < until:
+        time.sleep(.01)
+        app.recalibrate()
     assert "calibration" in app.notice
     wait(app, "Stopped")
     assert app.child is None and not reader.is_alive()
@@ -439,7 +445,8 @@ def test_fake_telemetry_drop_reconnect_and_stop(overlay, monkeypatch):
                 row["devices"][0]["coverage"] = [dict(base="LHB-ABCDEF01", frames=int(lit))]
                 conn.sendall(json.dumps(row).encode()+b"\n")
                 wait(app, "LIVE")
-                assert app.status == dict(state="LIVE", trackers=9, stations=1, calibrated=False, motion="balanced",
+                assert app.status == dict(state="LIVE", trackers=9, stations=1, calibrated=False,
+                                          motion="balanced", detect=True,
                                           missing=["Waist", "Left knee", "Left foot", "Right knee", "Right foot"])
                 browser = http.client.HTTPConnection(HOST, port, timeout=3)
                 browser.request("GET", "/frames")
@@ -476,7 +483,7 @@ def test_starting_keeps_latest_controls_until_child_ready(overlay, legacy):
     app.events.put(ready)
     app.events.put(ready)
     app.poll()
-    app.child.stdin.write.assert_called_once_with(latest.encode(legacy=legacy) + b"\n")
+    app.child.stdin.write.assert_called_once_with(latest.encode(legacy=legacy, include_detect=False) + b"\n")
     assert app.options == Settings.load() == latest
 
 
@@ -574,3 +581,103 @@ def test_motion_combo_applies_and_remembers_choice(overlay, tmp_path, monkeypatc
         render()
         assert selected == ["Balanced", "Smooth"]
         assert app.overlay.options.motion == Settings.load().motion == "smooth"
+
+
+def test_settings_upgrade_and_cli(tmp_path, monkeypatch):
+    from walkthrough.live import server
+    from test_live_overlay import options
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    old = dict(layout="vertical", rotate=90, turn=30, hide_unseen=False)
+    for row in (old, dict(old, motion="smooth")):
+        decoded = Settings.decode(json.dumps(row))
+        assert decoded.detect and decoded.turn == 30 and decoded.motion == row.get("motion", "balanced")
+    for bad in [0, "yes", None]:
+        with pytest.raises(ValueError):
+            Settings.decode(json.dumps(dict(old, detect=bad)))
+    assert not server.launch_options(options("--no-detect")).detect
+    chosen = Settings(detect=False)
+    chosen.save()
+    assert Settings.load() == server.launch_options(options()) == chosen
+    assert server.launch_options(options("--app-child", *chosen.arguments())) == chosen
+    assert "--no-detect" not in chosen.arguments(child=True)
+
+
+def test_detection_switch_keeps_the_running_overlay(overlay, monkeypatch):
+    from test_live_worn import packet
+
+    app, _ = overlay
+    app.configure(Settings(detect=False))
+    with socket.socket() as driver:
+        driver.bind((HOST, 0))
+        driver.listen()
+        driver.settimeout(5)
+        monkeypatch.setenv("LH_TELEMETRY_PORT", str(driver.getsockname()[1]))
+        app.start()
+        child = app.child
+        wait(app, "Waiting for openhouse", detect=False)
+        conn, _ = driver.accept()
+        with conn:
+            def send(i):
+                conn.sendall(json.dumps(dict(packet(i/10), type="state")).encode()+b"\n")
+
+            send(0)
+            wait(app, "LIVE", detect=False)
+            missing = app.status["missing"]
+            assert "Head" in missing
+            app.configure(Settings())
+            wait(app, "LIVE", detect=True)
+            for i in range(1, 41):
+                send(i)
+            wait(app, "LIVE", missing=[])
+            app.configure(Settings(detect=False))
+            wait(app, "LIVE", detect=False)
+            send(41)
+            wait(app, "LIVE", missing=missing)
+            assert app.child is child and not Settings.load().detect
+
+
+def test_detection_checkbox_applies_and_saves(overlay, tmp_path, monkeypatch):
+    with live_window(tmp_path) as (app, render):
+        from imgui_bundle import imgui
+
+        checkbox = imgui.checkbox
+        values = []
+        hints = []
+        text_disabled = imgui.text_disabled
+
+        def hint(text):
+            hints.append(text)
+            text_disabled(text)
+
+        def choose(text, value):
+            result = checkbox(text, value)
+            if text == "Find body parts from how trackers are worn":
+                values.append(value)
+                return True, False
+            return result
+
+        monkeypatch.setattr(imgui, "checkbox", choose)
+        monkeypatch.setattr(imgui, "text_disabled", hint)
+        render()
+        render()
+        assert values == [True, False]
+        assert not app.overlay.options.detect and not Settings.load().detect
+        assert any("Face forward" in line and len(line) < 60 for line in hints)
+
+
+@pytest.mark.parametrize("page", ["README.md", "docs/live-overlay.md"])
+def test_tracker_instructions_explain_how_to_retry(page):
+    guide = (Path(__file__).resolve().parents[1] / page).read_text(encoding="utf-8").lower()
+    assert "off and back on" in guide and "lift each foot" in guide
+
+
+def test_saved_off_precedes_first_child_frame_and_owner_poll(overlay):
+    app, _ = overlay
+    app.configure(Settings(detect=False))
+    assert Settings.load() == app.options
+    app.start()
+    assert app.events.get(timeout=10)["state"] == "Starting"
+    first = app.events.get(timeout=10)
+    assert first["state"] == "Waiting for openhouse"
+    assert not first["detect"]

@@ -24,6 +24,7 @@ def add_command(commands):
     parser.add_argument("--turn", type=int, choices=range(360), metavar="DEG",
                         help="turn the room inside the panel (0 to 359 degrees)")
     parser.add_argument("--show-all-stations", action="store_true", help="include stations unseen this session")
+    parser.add_argument("--no-detect", action="store_true", help="use only SteamVR roles for body parts")
     parser.add_argument("--demo", action="store_true", help="loop a synthetic walk without a driver")
     parser.add_argument("--knees", choices=DELAYS, help="override the saved motion delay")
     parser.add_argument("--app-child", action="store_true", help=argparse.SUPPRESS)
@@ -73,6 +74,7 @@ def watch_parent(stop, redo, forget, updates):
     # Use raw reads so a daemon waiting on stdin never holds a buffered lock
     # during interpreter shutdown. Pipe writes can be split or combined.
     pending = b""
+    detect, resets = True, 0
     try:
         while chunk := os.read(sys.stdin.fileno(), 512):
             *lines, pending = (pending + chunk).split(b"\n")
@@ -83,9 +85,15 @@ def watch_parent(stop, redo, forget, updates):
                     forget.set()
                 else:
                     try:
-                        updates.append(Settings.decode(line))
+                        options = Settings.decode(line)
                     except (ValueError, TypeError, RecursionError):
                         continue
+                    # Only the last slider value matters. Remember every
+                    # switch off, even when the next line switches back on.
+                    if detect and not options.detect:
+                        resets += 1
+                    detect = options.detect
+                    updates.append((options, resets))
             if len(pending) > 512:
                 break
     except (OSError, AttributeError, ValueError):
@@ -103,17 +111,21 @@ def worker(target, *args):
 def launch_options(args):
     # A child takes its entire initial state from its owner. Only standalone
     # commands inherit saved defaults, with explicit CLI flags taking priority.
-    defaults = Settings() if args.app_child else Settings.load()
+    defaults = (Settings(detect=os.environ.get("WALKTHROUGH_LIVE_DETECT") != "0")
+                if args.app_child else Settings.load())
     return Settings(args.layout or defaults.layout,
                     defaults.rotate if args.rotate is None else args.rotate,
                     defaults.turn if args.turn is None else args.turn,
                     defaults.hide_unseen and not args.show_all_stations,
-                    args.knees or defaults.motion)
+                    args.knees or defaults.motion,
+                    defaults.detect and not args.no_detect)
 
 
 def stream(args, page, telemetry_port, stop, status, forget, updates):
     options = launch_options(args)
-    scrub = Scrub({} if args.demo else roles(), show_all_stations=not options.hide_unseen)
+    resets = 0
+    scrub = Scrub({} if args.demo else roles(), show_all_stations=not options.hide_unseen,
+                  detect=options.detect and not args.demo)
     motion = Motion(options.motion, None if args.demo else legs.load(), persist=not args.demo)
     pending = deque(maxlen=32)
     if args.demo:
@@ -127,16 +139,21 @@ def stream(args, page, telemetry_port, stop, status, forget, updates):
     geometry = panel(options.layout, options.rotate)
     due = time.perf_counter()
     while not stop.is_set():
-        if updates:
-            updated = updates.popleft()
-            if updated != options:
+        while updates:
+            updated, count = updates.popleft()
+            if updated != options or count != resets:
                 if (updated.layout, updated.turn) != (options.layout, options.turn):
                     scene = Scene(updated.layout, args.demo, updated.turn)
                 geometry = panel(updated.layout, updated.rotate)
                 scrub.show_all_stations = not updated.hide_unseen
+                if count != resets:
+                    scrub.detect = False
+                    resets = count
+                scrub.detect = updated.detect and not args.demo
+                motion.relabel(scrub.for_display(motion.state))
                 motion.target_delay = DELAYS[updated.motion]
                 options = updated
-        details = {"motion": options.motion} if args.app_child else {}
+        details = {"motion": options.motion, "detect": options.detect} if args.app_child else {}
         if forget.is_set() and not args.demo:
             forget.clear()
             try:
@@ -160,7 +177,7 @@ def stream(args, page, telemetry_port, stop, status, forget, updates):
                 tick = current
                 motion.push(scrub.state(demo.packet(tick, now), now))
         while pending:
-            motion.push(pending.popleft())
+            motion.push(scrub.for_display(pending.popleft()))
         pose = motion.draw(now)
         status.update(pose, args.demo, **details)
         if page.clients:

@@ -26,6 +26,12 @@ Open the [Walkthrough desktop app](../README.md#desktop-app-optional) and choose
 
 **Before you record without it**, hide Room tracking or switch scenes. Stopping Walkthrough alone can leave OFFLINE on screen.
 
+## Check your tracker names
+
+**Find body parts from how trackers are worn** starts on. The overlay uses SteamVR roles until it recognizes a part. It can keep the last name through a brief interruption.
+
+Face forward, uncross your feet and hold a controller out to each side. Move your head slightly. If a name looks wrong, turn the option off and back on to retry. Lift each foot to check. Walkthrough saves your choice. Leaving it off relies on correct SteamVR roles.
+
 ## Match your camera
 
 - **Layout** places the panel at the bottom right for Corner or across the bottom for Vertical. If you change layouts, update the Browser source dimensions in OBS too.
@@ -61,7 +67,7 @@ python -m walkthrough live --layout corner --rotate 90 --turn 45 --knees fast
 python -m walkthrough live --layout vertical --show-all-stations
 ```
 
-Use `--turn` for a room angle from 0 to 359 degrees. The choices for `--knees` are `balanced` (default), `fast` and `smooth`. To refit the floor while the overlay runs, open a second window and run `python -m walkthrough live calibrate`.
+Use `--no-detect` to keep SteamVR roles for one run. Use `--turn` for a room angle from 0 to 359 degrees. The choices for `--knees` are `balanced` (default), `fast` and `smooth`. To refit the floor while the overlay runs, open a second window and run `python -m walkthrough live calibrate`.
 
 ## Privacy
 

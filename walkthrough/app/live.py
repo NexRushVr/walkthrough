@@ -1,5 +1,6 @@
 """Control a local overlay independently of the current report."""
 import json
+import os
 from queue import Empty
 import subprocess
 import sys
@@ -41,11 +42,14 @@ class Overlay:
     def start(self, demo=False):
         if self.child or not self.url:
             return
-        command = [sys.executable, "-m", "walkthrough", "live", "--app-child", *self.options.arguments()]
+        command = [sys.executable, "-m", "walkthrough", "live", "--app-child", *self.options.arguments(child=True)]
         if demo:
             command.append("--demo")
+        # Older children ignore this launch choice and still accept the
+        # existing command line. Later controls use the negotiated pipe.
+        env = dict(os.environ, WALKTHROUGH_LIVE_DETECT="1" if self.options.detect else "0")
         try:
-            self.child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            self.child = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                           stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError as error:
             self.show_error(safety.failure("overlay", error))
@@ -149,7 +153,8 @@ class Overlay:
                 return
             starting = self.status["state"] == "Starting"
             self.status = row
-            if starting and row["state"] != "Starting" and self.options != self.launch_options:
+            if starting and row["state"] != "Starting" and (
+                    self.options != self.launch_options or row.get("detect", self.options.detect) != self.options.detect):
                 self._apply(self.options)
                 if self.stopper is not None:
                     return
@@ -234,7 +239,7 @@ class Overlay:
         if legacy and options.motion != self.launch_options.motion:
             self.request_stop(restart=True)
             return self.stopper is not None
-        if self.send(options.encode(legacy=legacy)):
+        if self.send(options.encode(legacy=legacy, include_detect="detect" in self.status)):
             return True
         self.notice = "Could not update the overlay. Check that it is running."
         return False
@@ -325,13 +330,21 @@ def _controls(overlay):
     _, motion = imgui.combo("##motion", MOTIONS.index(options.motion), [m.title() for m in MOTIONS])
     imgui.text_disabled("Fast lags least but can jitter. Balanced is the default. Smooth is steadiest, about 50 ms behind.")
     imgui.pop_text_wrap_pos()
-    toggle = "Hide base stations not seen this session"
-    if imgui.calc_text_size(toggle).x + imgui.get_frame_height() + imgui.get_style().item_inner_spacing.x > available:
-        toggle = "Hide base stations\nnot seen this session"
-    _, hide = imgui.checkbox(toggle, options.hide_unseen)
+
+    def checkbox(first, second, value):
+        text = first + " " + second
+        if imgui.calc_text_size(text).x + imgui.get_frame_height() + imgui.get_style().item_inner_spacing.x > available:
+            text = first + "\n" + second
+        return imgui.checkbox(text, value)[1]
+
+    hide = checkbox("Hide base stations", "not seen this session", options.hide_unseen)
+    detect = checkbox("Find body parts from", "how trackers are worn", options.detect)
+    imgui.push_text_wrap_pos(0)
+    imgui.text_disabled("Face forward with your feet and hands apart.")
+    imgui.pop_text_wrap_pos()
     imgui.end_group()
     overlay.configure(Settings(LAYOUTS[layout], ROTATIONS[rotation], step*15 if changed else options.turn,
-                               hide, MOTIONS[motion]))
+                               hide, MOTIONS[motion], detect))
     if wide:
         imgui.same_line(38*size)
         _placement(overlay.options)

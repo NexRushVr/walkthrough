@@ -93,6 +93,8 @@ Show your trackers and base stations over your stream or recording. In the [desk
 
 After updating, click the Browser source's Refresh button once in OBS.
 
+**Find body parts from how trackers are worn** starts on. Face forward with your feet apart and a controller out to each side. Move your head slightly. If the names look wrong, turn the option off and back on. Lift each foot to check. Leaving it off relies on correct SteamVR roles. Use `walkthrough live --no-detect` for one run.
+
 Use **Motion** to adjust the delay while the overlay runs. **Balanced** (the default) adds 26 ms. **Fast** adds no delay but can look jittery. **Smooth** gives the steadiest picture and runs about 50 ms behind. Walkthrough remembers your choice. For one command, override it with `walkthrough live --knees fast`, `--knees balanced` or `--knees smooth`.
 
 ## Radio over time (beta)
@@ -317,6 +319,7 @@ Check the status line in the desktop app. On a paused tab, choose **Retry** or *
 
 ## Changes since beta 5
 
+- The live overlay can recognize where you wear your trackers after you swap them.
 - Choose the motion delay in **Live overlay** and use less CPU and local traffic when the OBS picture stays still.
 
 ## Beta 5 (0.2.0b5)

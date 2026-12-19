@@ -245,7 +245,7 @@ def test_parent_commands_handle_partial_and_combined_lines(monkeypatch):
     monkeypatch.setattr(server.os, "read", lambda fd, size: next(chunks))
     server.watch_parent(stop, redo, forget, updates)
     assert redo.is_set() and forget.is_set() and stop.is_set()
-    assert list(updates) == [chosen]
+    assert list(updates) == [(chosen, 0)]
 
 
 def test_calibration_is_bounded_and_anonymous(tmp_path, monkeypatch):
@@ -439,7 +439,7 @@ def test_beta5_defaults_and_parent_updates(tmp_path, monkeypatch):
     monkeypatch.setattr(server.sys, "stdin", type("Input", (), {"fileno": lambda self: 0})())
     monkeypatch.setattr(server.os, "read", lambda fd, size: next(chunks))
     server.watch_parent(stop, redo, forget, updates)
-    assert stop.is_set() and redo.is_set() and list(updates) == [expected]
+    assert stop.is_set() and redo.is_set() and list(updates) == [(expected, 0)]
 
 
 def test_motion_defaults_and_cli_override(tmp_path, monkeypatch):
@@ -474,9 +474,9 @@ def test_stream_ramps_motion_without_reversing_or_jumping(monkeypatch):
         pose = draw(self, now)
         samples.append((pose.points["Left hand"][0], self.delay))
         if len(samples) == 30:
-            updates.append(Settings(motion="smooth"))
+            updates.append((Settings(motion="smooth"), 0))
         if len(samples) == 33:
-            updates.append(Settings(motion="fast"))
+            updates.append((Settings(motion="fast"), 0))
         if len(samples) == 40:
             stop.set()
         return pose

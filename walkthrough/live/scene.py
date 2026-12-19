@@ -44,6 +44,9 @@ class Scene:
         self.center = self.previous = None
         self.turn = turn
         self.paths = {}
+        self.names = ()
+        self.generation = None
+        self.reframe = self.ground = None
         self.last_inputs = None
         angle = math.radians(turn)
         self.c, self.s = math.cos(angle), math.sin(angle)
@@ -54,18 +57,28 @@ class Scene:
         state = pose.state
         # Motion creates fresh poses. Ignore packet clocks, but preserve draw
         # order (including equal-depth markers) and the paths BEFORE this draw.
-        return (tuple(pose.points.items()), tuple(pose.rotations.items()), tuple(pose.joints.items()), pose.floor,
+        return (tuple(pose.points.items()), tuple(pose.rotations.items()), tuple(pose.joints.items()), self.ground,
                 tuple(pose.recovery.items()), pose.calibrated, pose.placement_help, pose.missing,
                 tuple((k, m.rays) for k, m in state.marks.items()), tuple(state.bases),
                 state.in_view, state.total, state.count, tuple(state.lost), tuple(state.weak),
                 tuple(state.low), state.battery, state.warning, self.center, self.bounds, self.paths)
 
     def draw(self, pose):
-        if not pose or self.previous is None or pose.elapsed < self.previous:
+        if (not pose or self.previous is None or pose.elapsed < self.previous
+                or pose.state.generation != self.generation):
             self.center, self.bounds, self.paths = None, None, {}
+            self.names, self.reframe = (), None
             if pose:
+                self.generation = pose.state.generation
                 # Even an identical first pose must seed the new trails.
                 self.last_inputs = None
+        if pose and self.names != pose.state.names:
+            rename = dict(zip(self.names, pose.state.names))
+            if any(k != v for k, v in rename.items()):
+                self.paths = {rename[k]: path for k, path in self.paths.items() if k in rename}
+                if self.center is not None:
+                    self.reframe = pose.elapsed, rename, self.ground
+            self.names = pose.state.names
         if pose and pose.points:
             self.aim(pose)
         self.previous = pose.elapsed if pose else None
@@ -98,10 +111,29 @@ class Scene:
         c, s = self.c, self.s
         points = pose.points
         torso = points.get("Waist") or points.get("Chest") or next(iter(points.values()))
+        self.ground = pose.floor
+        pad = self.padding = {"Head": .105}
+        if self.reframe:
+            # The camera follows the torso and leaves extra room for the
+            # head. Ease both targets and the grid across a change of roles.
+            start, rename, floor = self.reframe
+            f = clamp((pose.elapsed-start)/.8, 0, 1)
+            if f == 1:
+                self.reframe = None
+            else:
+                f = f*f*(3-2*f)
+                prior = (points.get(rename.get("Waist")) or points.get(rename.get("Chest"))
+                         or next(iter(points.values())))
+                torso = mix(prior, torso, f)
+                self.ground = floor + (pose.floor-floor)*f
+                if rename.get("Head") != "Head":
+                    if "Head" in rename:
+                        pad[rename["Head"]] = .105-.06*f
+                    pad["Head"] = .045+.06*f
         side = [c*x-s*z for x, y, z in points.values()]
         bias = .70*((min(side)+max(side))*.5-(c*torso[0]-s*torso[2]))
-        low = min(p[1]-(.105 if k == "Head" else .045) for k, p in points.items())
-        high = max(p[1]+(.105 if k == "Head" else .045) for k, p in points.items())
+        low = min(p[1]-pad.get(k, .045) for k, p in points.items())
+        high = max(p[1]+pad.get(k, .045) for k, p in points.items())
         span = high-low
         goal = torso[0]+c*bias, (low+high)*.5+.04*span, torso[2]-s*bias
         dt = clamp(pose.elapsed-(self.previous or 0), .001, .2)
@@ -132,7 +164,7 @@ class Scene:
         # to keep the current markers out of the fixed status bars.
         markers = {k: relative(p) for k, p in pose.points.items()}
         for k, (x, y, z) in markers.items():
-            pad = .105 if k == "Head" else .045
+            pad = self.padding.get(k, .045)
             distance = max(distance, z+focal*max((abs(x)+pad)/(W/2-108),
                                                  (abs(y)+pad)/(h/2-72)))
 
@@ -146,7 +178,7 @@ class Scene:
 
         self.project = project
         self.xy = {name: screen(*xyz) for name, xyz in markers.items()}
-        self.grid_camera = distance, focal, up, back, pose.floor-y0
+        self.grid_camera = distance, focal, up, back, self.ground-y0
 
     def grid(self):
         distance, focal, up, back, y = self.grid_camera
