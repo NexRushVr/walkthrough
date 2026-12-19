@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 from threading import Event
 
-from . import radio_history, radio_page, replay
+from . import radio_ambient, radio_history, radio_page, replay
 
 
 def _date(value):
@@ -30,7 +30,7 @@ def add_command(commands):
     suggest = actions.add_parser('suggest', help='compare day and evening channel splits')
     for command in (report, suggest):
         command.add_argument('sources', type=Path, nargs='*', metavar='SOURCES',
-                             help='logs, watch files or bug-report zips (default: update and read the history)')
+                             help='logs, watch or scan files or bug-report zips (default: update and read the history)')
         command.add_argument('--since', type=_date, metavar='YYYY-MM-DD',
                              help=f'begin here instead of using the newest {radio_history.VIEW_DAYS} days')
         command.add_argument('--morning', type=_clock, default=clock_time(6), metavar='HH:MM')
@@ -43,7 +43,9 @@ def add_command(commands):
     suggest.add_argument('--exclude', type=int, action='append', default=[], metavar='MHZ')
     suggest.add_argument('--dongle', action='append', metavar='SERIAL')
     imported = actions.add_parser('import', help='add saved logs, watch files or bug-report zips to the history')
-    imported.add_argument('sources', type=Path, nargs='+', metavar='FILE')
+    imported.add_argument('sources', type=Path, nargs='*', metavar='FILE')
+    imported.add_argument('--scan', type=Path, action='extend', nargs='+', default=[], metavar='FILE.jsonl',
+                          help='add all-channel scans to the same private history')
     imported.add_argument('--anonymize', action='store_true', help='print counts only')
     watch = actions.add_parser('watch', help='save new readings from openhouse\'s log until stopped (Ctrl+C)')
     duration = watch.add_mutually_exclusive_group()
@@ -54,7 +56,14 @@ def add_command(commands):
     watch.add_argument('--log', type=Path, metavar='PATH')
     watch.add_argument('--label', default='room', metavar='TEXT')
     watch.add_argument('--anonymize', action='store_true', help='print counts only')
-    clear = actions.add_parser('clear', help='remove the radio history file')
+    check = actions.add_parser('check', help='check a known source against imported scans',
+                               description=' '.join(radio_ambient.GUIDE))
+    check.add_argument('--dongle', required=True, metavar='SERIAL')
+    check.add_argument('--date', required=True, metavar='YYYY-MM-DD')
+    check.add_argument('--times', required=True, nargs=6, metavar='HH:MM:SS',
+                       help='start off, on, off, on, off, end')
+    check.add_argument('--channels', required=True, nargs='+', metavar='MHZ')
+    clear = actions.add_parser('clear', help='remove the radio history file and scan checks')
     clear.add_argument('--yes', action='store_true', help='confirm: the history cannot be restored')
 
 
@@ -78,11 +87,7 @@ def history_lines(update, anonymous):
         span = 'before the newest logs' if anonymous else f'between {start:%Y-%m-%d %H:%M} and {end:%Y-%m-%d %H:%M}'
         lines.append(f'No readings {span}. Either SteamVR was off, or a session was not captured '
                      '(openhouse keeps only its last two logs).')
-    if update.skipped:
-        lines.append(f'Skipped {update.skipped:,} readings stamped more than a day after this computer\'s clock.')
-    if update.partial:
-        lines.append(f'{update.partial} very large log{"s were" if update.partial != 1 else " was"} '
-                     'read from the newest part only.')
+    lines.extend(_read_notes(update))
     if update.dropped:
         lines.append(f'Removed the {update.dropped:,} oldest saved readings to keep the history within its size and '
                      'age limits.')
@@ -92,11 +97,26 @@ def history_lines(update, anonymous):
     return lines
 
 
+def _read_notes(update):
+    lines = []
+    if update.skipped:
+        lines.append(f'Skipped {update.skipped:,} readings stamped more than a day after this computer\'s clock.')
+    if update.malformed:
+        lines.append(f'Skipped {update.malformed:,} malformed JSONL rows.')
+    if update.partial:
+        lines.append(f'{update.partial} very large log{"s were" if update.partial != 1 else " was"} '
+                     'read from the newest part only.')
+    return lines
+
+
 def _events(args):
     """Explicit sources bypass the history. Otherwise update the history and read its newest days."""
     if args.sources:
-        events = radio_history.read_sources(args.sources, since=args.since)
-        return events, False, []
+        events, read = radio_history._collect(args.sources, since=args.since)
+        notes = _read_notes(read)
+        for note in notes:
+            print(note)
+        return events, False, notes
     update = radio_history.update_history()
     lines = history_lines(update, anonymous(args))
     for line in lines:
@@ -166,7 +186,7 @@ def _suggest(args, events):
         raise FileNotFoundError(f'Cannot find settings file: {args.settings}')
     policy = radio_history.read_policy(args.settings or radio_history.default_settings())
     names = radio_page.names_for(events, anonymous(args))
-    dongles = args.dongle or radio_history.recent_dongles(events)
+    dongles = [radio_history.receiver_key(key) for key in args.dongle or ()] or radio_history.recent_dongles(events)
     if not dongles:
         print(radio_page.NO_ROWS + '. ' + radio_page.NO_ROWS_HELP)
         return 0
@@ -195,13 +215,20 @@ def run(args):
     private = not anonymous(args)
     if args.operation == 'watch':
         return _watch(args)
+    if args.operation == 'check':
+        print(radio_ambient.run_check(args.dongle.upper(), args.date, ' '.join(args.times), ' '.join(args.channels)))
+        return 0
     if args.operation == 'clear':
         if not args.yes:
             raise replay.InputError('Add --yes to remove the radio history. It cannot be restored.')
         print('Removed the radio history.' if radio_history.clear_history() else 'There is no radio history.')
         return 0
     if args.operation == 'import':
-        for line in history_lines(radio_history.update_history(sources=args.sources), not private):
+        if not (args.sources or args.scan):
+            raise replay.InputError('Choose a log, bug report, watch file or scan to import.')
+        if any(path.suffix.lower() != '.jsonl' for path in args.scan):
+            raise replay.InputError('--scan takes JSONL files.')
+        for line in history_lines(radio_history.update_history(sources=args.sources + args.scan), not private):
             print(line)
         return 0
     events, limited, notes = _events(args)
@@ -209,7 +236,7 @@ def run(args):
         print(radio_page.LIMIT_NOTE)
     if args.operation == 'suggest':
         return _suggest(args, events)
-    if not any(event['type'] == 'channels' for event in events):
+    if not any(event['type'] in ('channels', 'scan', 'miss') for event in events):
         print(radio_page.NO_ROWS + '.')
     split, split_error = radio_page.suggestion(events, morning=args.morning, evening=args.evening)
     page = radio_page.write(events, args.out, bin_minutes=args.bin_minutes, anonymous=not private, limited=limited,

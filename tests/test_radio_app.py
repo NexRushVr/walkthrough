@@ -572,3 +572,134 @@ def test_app_split_says_in_words_when_a_receiver_gets_worse(tmp_path, app, monke
     text = _render(app, monkeypatch)
     assert f'{view.names[A]} gets worse: its estimated loss goes from 1.00% to 2.50%' in text
     assert 'best three channels of each home' in text
+
+
+@pytest.mark.parametrize('anonymous', [False, True])
+def test_drop_scan_draws_cached_layer_and_check(tmp_path, app, monkeypatch, anonymous):
+    from imgui_bundle import imgui
+    from walkthrough.app import radio
+    from test_radio_ambient import A as receiver, DATE, TIMES, experiment, write_scan
+
+    app.anonymize = anonymous
+    app.tab = 'Home'
+    app.drop([str(write_scan(tmp_path / 'one.jsonl', experiment()))])
+    wait(app)
+    assert app.tab == 'Radio over time' and not app.error and app.radio.ambient
+    name = 'Receiver A' if anonymous else receiver
+    chart = app.radio.view.ambient[name]
+    assert chart.image is chart.image and chart.image.height == 16 and chart.image.width in (2, 5)
+    assert 'dB from usual' in chart.tooltip(2, 0)
+    assert chart.data['status'] == 'unvalidated'
+    app.radio.check_date, app.radio.check_times, app.radio.check_channels = DATE, TIMES, '2414'
+    radio.check_scan(app, name)
+    wait(app)
+    assert chart.data['status'] == ('unvalidated' if anonymous else 'validated')
+    monkeypatch.setattr(imgui, 'collapsing_header', lambda *args: True)
+    text = _render(app, monkeypatch)
+    assert not app.draw_failures and 'Ambient noise, all channels' in text and name in text
+    if anonymous:
+        assert not PRIVATE.search(text) and DATE not in text and 'Run scan check' not in text
+    else:
+        assert 'Run scan check' in text and 'Changes in the two on phases' in text
+
+
+def test_anonymous_chart_keeps_both_full_receiver_spellings(app):
+    from walkthrough import radio_history
+    from walkthrough.app import radio
+
+    serial = 'ABCDEF01' * 2
+    first = radio_history.parse_line(LINES[1].replace(A, 'OHDG-' + serial))
+    second = radio_history.parse_line(LINES[1].replace(A, serial.lower()).replace('19:59:45', '19:59:55'))
+    view = radio.RadioView.build([first, second], [], anonymous=True)
+    assert view.summary['receivers']['Receiver A']['day_readings'] == 2
+    assert view.clock['Receiver A'].data['measured'][0] == [2, 0]
+    assert view.timeline['Receiver A'].data['measured'][0] == [2, 0]
+    assert list(view.split['current']) == [serial]
+    assert radio_history.canonical_events(view.events) is view.events
+    duplicate = radio_history.parse_line(LINES[1].replace(A, serial))
+    repeated = radio.RadioView.build([first, duplicate, second], [], anonymous=True)
+    assert repeated.summary == view.summary
+    assert repeated.clock['Receiver A'].data == view.clock['Receiver A'].data
+    changed = dict(duplicate, mask=0)
+    conflict = radio.RadioView.build([first, changed, changed], [], anonymous=True)
+    assert len(conflict.events) == 2
+    assert conflict.split is None and 'disagree' in conflict.split_error
+
+
+@pytest.mark.parametrize('scale', [1, 1.5])
+def test_missed_hour_survives_1800_column_render(app, monkeypatch, scale):
+    glfw = pytest.importorskip('glfw')
+    from imgui_bundle import implot
+    from OpenGL import GL
+    from walkthrough.app import main, panels, radio
+    from test_radio_ambient import scan
+
+    gap = 900
+    events = [scan(hour * 3600) for hour in range(1800)]
+    events[gap] = dict(type='miss', time=events[gap]['time'], dongle=events[gap]['dongle'])
+    app.radio.view = radio.RadioView.build(events, [])
+    chart, = app.radio.view.ambient.values()
+    assert chart.image.width == 1800 and chart.data['bin_minutes'] == 60
+    assert chart.data['misses'][gap] == 1 and chart.data['measured'][gap] == 0
+
+    # Read the actual framebuffer after texture sampling, before the offscreen window swaps buffers.
+    monkeypatch.setattr(panels, 'TABS', {app.tab: radio.draw})
+    end_plot, swap = implot.end_plot, glfw.swap_buffers
+    bounds, strips = [], []
+
+    def remember_plot():
+        pos, size = implot.get_plot_pos(), implot.get_plot_size()
+        bounds.append((pos.x + (gap + .5) * size.x / 1800, pos.y + size.y / 2))
+        end_plot()
+
+    def sample(window):
+        x, y = bounds[-1]
+        height = glfw.get_framebuffer_size(window)[1]
+        strips.append(GL.glReadPixels(int(x) - 4, height - int(y), 9, 1, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE))
+        swap(window)
+
+    monkeypatch.setattr(implot, 'end_plot', remember_plot)
+    monkeypatch.setattr(glfw, 'swap_buffers', sample)
+    main._run_window(app, smoke=True, capture_scale=scale, capture_size=(1200 / scale, 960))
+    assert not app.draw_failures
+    pixels = [strips[-1][i:i + 4] for i in range(0, 36, 4)]
+    assert pixels[0] == pixels[-1] == radio._RGBA[radio._AMBIENT + 3].tobytes()
+    assert radio._RGBA[radio._MISSING].tobytes() in pixels[3:6]
+
+
+def test_reduced_chart_caches_pixels_and_keeps_gap_tooltips():
+    from walkthrough.app import radio
+    from test_radio_ambient import scan
+
+    events = [scan(i * 60) for i in range(9)]
+    events[4] = dict(type='miss', time=events[4]['time'], dongle=events[4]['dongle'])
+    chart, = radio.RadioView.build(events, []).ambient.values()
+    for width in (1, 2, 3, 7, 8, 9):
+        display = chart.for_width(width)
+        assert display.image is chart.for_width(width).image
+        assert display.image.width == width
+        assert (display.colors == radio._MISSING).sum() == 16
+        assert display.tooltip(0, width // 2) == chart.tooltip(0, 4)
+    assert chart.for_width(100) is chart
+
+
+def test_picker_scan_with_logs_and_startup_drop(tmp_path, app, monkeypatch):
+    from imgui_bundle import portable_file_dialogs
+    from walkthrough.app import radio
+    from test_radio_ambient import experiment, write_scan
+
+    first = write_scan(tmp_path / 'one.jsonl', experiment())
+    second = write_scan(tmp_path / 'two.jsonl', experiment('OHDG-12345678'))
+    radio.update_in_background(app)
+    app.drop([str(first)])
+    assert app.queued
+    app.radio.loading.join(10)
+    app.poll()
+    wait(app)
+    assert not app.queued and len(app.radio.view.ambient) == 1
+    monkeypatch.setattr(portable_file_dialogs, 'open_file', lambda *args: Dialog([second, openhouse_log(
+        tmp_path, TELEMETRY.replace('2026-01-05', '2024-04-03').replace('2026-01-06', '2024-04-04'))]))
+    radio.pick_import(app)
+    app.poll()
+    wait(app)
+    assert len(app.radio.view.ambient) == 2 and app.radio.view.clock

@@ -60,11 +60,13 @@ def _launch(argv, hooks):
     lower_priority()
     if args.smoke:
         from .demo import make_result
+        from .radio import demo_view
 
         with safe_tree.TemporaryFolder(prefix='walkthrough-smoke-', anonymize=args.anonymize) as temporary:
             root = Path(temporary)
             app = hooks.app = App(root, root, anonymize=args.anonymize)
             app.load(make_result(root))
+            app.radio.view = demo_view(args.anonymize)
             _run_window(app, args.screenshots, smoke=True, capture_scale=args.smoke_scale)
     else:
         reports = replay._local_appdata() / 'Walkthrough' / 'Reports'
@@ -316,12 +318,24 @@ class App:
         elif self.busy or self.room_check:
             self.queued = paths
         else:
+            self._open_drop(paths)
+
+    def _open_drop(self, paths):
+        suffixes = {Path(path).suffix.lower() for path in paths}
+        if '.jsonl' in suffixes and suffixes <= {'.jsonl', '.txt', '.zip'}:
+            self.navigate('Radio over time')
+            if self.radio.loading is not None:
+                self.queued = paths
+                self.status = 'Waiting for radio history before importing the dropped files.'
+            else:
+                self.start_radio_update([Path(path) for path in paths])
+        else:
             self.start_recording(paths)
 
     def _start_queued(self):
         paths, self.queued = self.queued, None
         self.room_check = None
-        self.start_recording(paths)
+        self._open_drop(paths)
 
     @property
     def busy(self):
@@ -806,6 +820,8 @@ class App:
                 from . import radio
 
                 safety.guard(self, 'radio', radio.handle, self, event, value)
+                if event == 'radio_background' and self.queued is not None and not self.busy and not self.room_check:
+                    self._start_queued()
                 continue
             if event == 'progress':
                 if not self.cancel.is_set():

@@ -35,6 +35,60 @@ def test_actual_channel_rows_preserve_zero_off_and_end_mask():
     assert '2479' not in event['loss']
 
 
+def test_full_receiver_spellings_share_chart_summary_and_split(tmp_path):
+    from walkthrough import radio_page
+
+    serial = D.removeprefix('OHDG-') * 2
+    driver = 'OHDG-' + serial
+    first = dict(radio_history.parse_line(LINES[1]), dongle=driver)
+    second = dict(first, dongle=serial.lower(), time=first['time'] + timedelta(seconds=5))
+    events = [first, second]
+    names = radio_page.aliases(events)
+    charts = radio_page.clock_maps(events, names, anonymous=True)
+    assert len(charts) == 1 and charts[0]['measured'][0] == [2, 0]
+    assert radio_history.recent_dongles(events) == [serial]
+    summary, = radio_history.summary(events)['receivers'].values()
+    assert summary['day_readings'] == 2
+    duplicate = dict(first, dongle=serial)
+    assert radio_history.summary([*events, duplicate])['channel_readings'] == 2
+    split = radio_history.suggest_split([*events, duplicate], {}, dongles=[driver, serial])
+    assert list(split['current']) == [serial] and split['day'][serial]['windows'] == 2
+    with pytest.raises(radio_history.NoSplit, match='disagree'):
+        radio_history.suggest_split([first, dict(duplicate, mask=0)], {})
+
+    # The full ID shares its suffix with a short ID. Neither short ID is an alias.
+    rows = [*events, duplicate, dict(first, dongle=D), dict(first, dongle=A)]
+    assert radio_history.merge_history(rows).added == 4
+    saved = radio_history.load_history()
+    assert {row['dongle'] for row in saved} == {serial, D, A}
+    assert len(radio_page.clock_maps(saved, radio_page.aliases(saved), anonymous=True)) == 3
+
+    # An older watch or saved history can contain both spellings, including at the append boundary.
+    path = tmp_path / 'old.jsonl'
+    with path.open('w') as output:
+        radio_history.write_header(output, '', first['time'], second['time'], 'history')
+        for row in (first, duplicate, second):
+            radio_history.write_row(output, row)
+    expected = [duplicate, dict(second, dongle=serial)]
+    assert radio_history.read_sources([path]) == radio_history.load_history(path) == expected
+    assert radio_history.merge_history([dict(second, dongle=driver)], history=path).added == 0
+
+
+def test_split_matches_full_receiver_setting_without_adding_an_alias():
+    serial = D.removeprefix('OHDG-') * 2
+    driver = 'OHDG-' + serial
+    event = dict(radio_history.parse_line(LINES[1]), dongle=serial.lower())
+    channels = list(radio_history.FREQUENCIES[:5])
+    policy = {'dongles': {driver: {'mode': 'whitelist', 'channels': channels}}}
+    split = radio_history.suggest_split([event], policy, dongles=[serial])
+    assert split['current'] == {serial: tuple(channels)} and not split['excluded']
+    block = radio_history.settings_block(policy, split, 'day')
+    assert list(block['doormanChannels']['dongles']) == [driver]
+    policy['dongles'][serial] = {'mode': 'whitelist', 'channels': channels[1:]}
+    with pytest.raises(radio_history.NoSplit, match='disagree'):
+        radio_history.suggest_split([event], policy)
+
+
 def test_link_sync_and_repeater_payloads():
     rows = [radio_history.parse_line(line) for line in LINES]
     assert rows[0]['slots']['3'] == {
@@ -264,7 +318,7 @@ def test_damaged_event_does_not_hide_valid_duplicate(tmp_path):
     history = tmp_path / 'history.jsonl'
     good = radio_history.parse_line(LINES[1])
     good['loss']['2404'] = 7.5
-    scan = dict(good, type='scan')
+    extra = dict(good, type='extension')
     with watch.open('w') as output:
         radio_history.write_row(output, {'type': 'session', 'schema': 1})
         radio_history.write_row(output, {k: v for k, v in good.items() if k != 'loss'})
@@ -275,10 +329,10 @@ def test_damaged_event_does_not_hide_valid_duplicate(tmp_path):
                         {'loss': {'2404': 'off'}}, {'dongle': None}, {'type': 1}, {'time': 'bad'}):
             radio_history.write_row(output, dict(good, **changes))
         radio_history.write_row(output, good)
-        radio_history.write_row(output, scan)
-    assert radio_history.read_session(watch).events == [good, scan]
+        radio_history.write_row(output, extra)
+    assert radio_history.read_session(watch).events == [good, extra]
     assert radio_history.update_history(history=history, sources=[watch]).added == 2
-    assert radio_history.read_sources([history]) == [good, scan]
+    assert radio_history.read_sources([history]) == [good, extra]
 
 
 def test_driver_rejects_invalid_loss_before_deduplication(tmp_path):
@@ -327,7 +381,7 @@ def test_radio_reader_checks_link_sync_and_repeater_fields(tmp_path):
         for key, value in fields.items():
             bad.append({k: v for k, v in row.items() if k != key})
             bad.append({**row, key: value})
-    good = [link, direct, sync, repeaters, dict(repeaters, state=None), dict(link, type='scan')]
+    good = [link, direct, sync, repeaters, dict(repeaters, state=None), dict(link, type='extension')]
     watch = tmp_path / 'watch.jsonl'
     with watch.open('w') as output:
         radio_history.write_row(output, {'type': 'session', 'schema': 1})

@@ -16,7 +16,7 @@ from threading import Event, Thread
 from imgui_bundle import imgui, implot
 import numpy as np
 
-from walkthrough import radio_cli, radio_history, radio_page, replay
+from walkthrough import radio_ambient, radio_cli, radio_history, radio_page, replay
 
 from . import safety, theme, tips
 from .textures import Image
@@ -36,7 +36,9 @@ _PALETTE = np.array([
     (.105, .12, .15, 1), (.31, .34, .37, 1),
     *((*hls_to_rgb(hue / 360, radio_page.LIGHTNESS / 100, radio_page.SATURATION / 100), alpha)
       for alpha in (1, radio_page.FAINT_OPACITY / 100) for hue in range(_HUES)),
+    *((*(v / 255 for v in bytes.fromhex(color[1:])), 1) for color in radio_ambient.COLORS),
 ], dtype=np.float32)
+_AMBIENT = len(_PALETTE) - len(radio_ambient.COLORS)
 _RGBA = np.rint(_PALETTE * 255).astype(np.uint8)
 
 
@@ -50,9 +52,18 @@ class RadioChart:
     colors: np.ndarray
     description: str
     note: str
+    source_columns: np.ndarray | None = None
+    _reduced: 'RadioChart | None' = field(default=None, init=False, repr=False)
 
     @classmethod
     def build(cls, data, trimmed=False):
+        if 'delta_db' in data:
+            colors = np.array([[_MISSING if v is None else _AMBIENT + radio_ambient.shade(v) for v in row]
+                               for row in data['delta_db']], dtype=np.float64)
+            note = 'Showing the newest columns only.' if data['trimmed'] else ''
+            size = f"{data['bin_minutes']} min per column (local time)." if 'bin_minutes' in data else (
+                'Each day has one daytime and one evening column.')
+            return cls(data, colors, f'{size} {radio_ambient.EXPLANATION}', note)
         clock = 'days' in data
         colors = np.empty(np.shape(data['loss']), dtype=np.float64)
         for row, values in enumerate(data['loss']):
@@ -82,6 +93,25 @@ class RadioChart:
         rows, width = self.colors.shape
         return Image(width, rows, _RGBA[self.colors.astype(np.intp)].tobytes())
 
+    def for_width(self, pixels):
+        """Keep any gap in each pixel's time range, with its original column for hover."""
+        width = self.colors.shape[1]
+        pixels = max(1, int(pixels))
+        if pixels >= width:
+            return self
+        if self._reduced is None or self._reduced.colors.shape[1] != pixels:
+            # Partition the source columns once per resize. With nearest texture sampling alone,
+            # a single missing hour between two measured ones can be skipped entirely.
+            # Assign every source centre to its pixel, including centres exactly on a left edge.
+            edges = (np.arange(pixels + 1) * width + (pixels - 1) // 2) // pixels
+            middle = (edges[:-1] + edges[1:]) // 2
+            missing = np.where(self.colors == _MISSING, np.arange(width), width)
+            first_gap = np.minimum.reduceat(missing, edges[:-1], axis=1)
+            columns = np.where(first_gap < width, first_gap, middle)
+            colors = np.take_along_axis(self.colors, columns, axis=1)
+            self._reduced = RadioChart(self.data, colors, self.description, self.note, columns)
+        return self._reduced
+
     @cached_property
     def frequencies(self):
         return [str(freq) for freq in reversed(self.data['frequencies'])]
@@ -89,21 +119,34 @@ class RadioChart:
     @cached_property
     def ticks(self):
         columns = self.data['columns']
-        dated = 'bin_minutes' in self.data
-        width = len(columns)
         if self.data.get('periods'):
             # Day and evening are adjacent bins. Label the pair once, keeping both full names for hover.
-            step = 2
-            labels = [when.rsplit(' ', 1)[0] for when in columns[::step]]
-        else:
-            step = max(1, (width + 2) // 4) if dated else max(1, width // 12)
-            labels = [when[5:] if dated else (when[:2] if len(when) == 5 else when) for when in columns[::step]]
-        if len(labels) == 1:
-            labels.append('')  # ImPlot requires two ticks. Place the spare outside the plot.
-        return step, labels
+            return 2, [when.rsplit(' ', 1)[0] for when in columns[::2]]
+        if 'bin_minutes' in self.data:
+            return 1, [when[5:] for when in columns]
+        return 1, [when[:2] if len(when) == 5 else when for when in columns]
+
+    def fitted_ticks(self, available):
+        """Fit evenly spaced bin centres using the current font and the space left after the Y axis."""
+        unit, labels = self.ticks
+        gap = imgui.get_style().item_spacing.x
+        for count in range(min(12, len(labels)), 1, -1):
+            stride = (len(labels) - 1) // (count - 1)
+            chosen = labels[:stride * count:stride]
+            widest = max(imgui.calc_text_size(label).x for label in chosen)
+            padding = max(gap, widest / 2)
+            if (available - 2 * padding) * stride / len(labels) >= widest + gap:
+                return padding, unit * stride, chosen
+        # ImPlot requires two ticks. Place the spare outside the plot.
+        return imgui.calc_text_size(labels[0]).x / 2, unit * len(labels), [labels[0], '']
 
     def tooltip(self, row, col):
         data = self.data
+        if self.source_columns is not None:
+            col = self.source_columns[row, col]
+        if 'delta_db' in data:
+            label = radio_ambient.reading(data, row, col)
+            return f"{data['frequencies'][row]} MHz, {data['columns'][col]}: {label}"
         value = data['loss'][row][col]
         count = data['measured'][row][col]
         off = data['off'][row][col]
@@ -131,7 +174,7 @@ class Options:
 @dataclass
 class RadioView:
     """Everything the tab shows, built off the UI thread from one read of the history."""
-    events: list
+    events: tuple
     lines: list
     limited: bool
     names: dict
@@ -142,6 +185,11 @@ class RadioView:
     split_error: str | None
     settings: dict  # period -> settings JSON with exact serials; empty in anonymous mode
     options: Options = field(default_factory=Options)  # what the charts and the split were built with
+    ambient: dict = field(default_factory=dict)
+
+    @cached_property
+    def channel_receivers(self):
+        return {row['dongle'] for row in self.events if row['type'] == 'channels'}
 
     @cached_property
     def receivers(self):
@@ -166,8 +214,9 @@ class RadioView:
         return self.options.evening
 
     @classmethod
-    def build(cls, events, lines, *, limited=False, anonymous=False, options=Options(), cancel=None):
+    def build(cls, events, lines, *, limited=False, anonymous=False, options=Options(), cancel=None, validated=()):
         morning, evening = options.morning, options.evening
+        events = radio_history.canonical_events(events)
         names = radio_page.names_for(events, anonymous)
         clock = {data['dongle']: RadioChart.build(data) for data in
                  radio_page.clock_maps(events, names, anonymous=anonymous, morning=morning, evening=evening)}
@@ -186,7 +235,7 @@ class RadioView:
         summary['interpretations'] = radio_page.interpretations(events, names, morning, evening)
         summary['timeline_interpretations'] = radio_page.interpretations(visible, names, morning, evening)
         split, split_error, settings = None, None, {}
-        receivers = [serial for serial in options.receivers or () if serial in names]
+        receivers = {radio_history.receiver_key(serial) for serial in options.receivers or ()} & names.keys()
         dongles = receivers or radio_history.recent_dongles(events)
         if dongles:
             try:
@@ -201,7 +250,11 @@ class RadioView:
             except (OSError, ValueError) as error:
                 safety.record('radio settings', error)
                 split, split_error = None, 'Could not read the channel settings. Check the selected file.'
-        return cls(events, lines, limited, names, clock, timeline, summary, split, split_error, settings, options)
+        scans = radio_ambient.maps(events, names, anonymous=anonymous, minutes=options.bin_minutes,
+                                   morning=morning, evening=evening, validated=validated)
+        ambient = {data['dongle']: RadioChart.build(data) for data in scans}
+        return cls(events, lines, limited, names, clock, timeline, summary, split, split_error, settings, options,
+                   ambient)
 
 
 @dataclass
@@ -210,6 +263,12 @@ class RadioState:
     error: str | None = None  # the last update or report failure, also shown in the status line
     receiver: int = 0
     timeline: bool = False
+    ambient: bool = False
+    scanner: int = 0
+    check_date: str = ''
+    check_times: str = ''
+    check_channels: str = ''
+    check_result: tuple | None = None
     bins: int = 0  # index into BIN_LABELS
     morning: int = 6
     evening: int = 20
@@ -270,7 +329,7 @@ def _view_task(app, options, imports, update_logs):
             if not update_logs and not imports and app.radio.view is not None:
                 lines = app.radio.view.lines
             return 'radio', RadioView.build(events, lines, limited=limited, anonymous=anonymous, options=options,
-                                            cancel=cancel)
+                                            cancel=cancel, validated=radio_history.validated_receivers())
         except replay.RunCancelled:
             raise  # the worker reports Cancelled
         except Exception as error:
@@ -331,7 +390,7 @@ def pick_import(app):
 
     folder = app.bug_reports if app.bug_reports.is_dir() else Path.home()
     app.dialog = portable_file_dialogs.open_file(
-        'Import openhouse logs, bug reports or watch files', str(folder),
+        'Import openhouse logs, bug reports, watch files or all-channel scans', str(folder),
         ['Logs, bug reports and watch files', '*.txt *.zip *.jsonl'], portable_file_dialogs.opt.multiselect)
     app.dialog_action = lambda paths: update(app, imports=paths)
     app.dialog_action.multiple = True
@@ -493,14 +552,27 @@ def handle(app, event, value):
         names = sorted(value.clock)
         shown = sorted(state.view.clock) if state.view else []
         previous = shown[state.receiver] if state.receiver < len(shown) else None
+        scanners = sorted(value.ambient)
+        old = sorted(state.view.ambient) if state.view else []
+        scanner = old[state.scanner] if state.scanner < len(old) else None
+        state.scanner = scanners.index(scanner) if scanner in scanners else 0
+        state.ambient = bool(scanners) and (not value.clock or state.ambient or not old)
         state.view, state.error = value, None
         state.receiver = names.index(previous) if previous in names else 0
-        app.status, app.error = ('Radio history ready' if value.clock else 'No channel readings found'), False
+        app.status, app.error = ('Radio history ready' if names or scanners else 'No channel readings found'), False
+    elif event == 'radio_checked':
+        serial, result, status = value
+        state.check_result = (serial, result)
+        if status and state.view and serial in state.view.ambient:
+            state.view.ambient[serial].data['status'] = status
+        app.status, app.error = ('Scan check finished' if status else result), not status
     elif event == 'radio_failed':
         state.error = value
         app.show_error(value)
     elif event == 'radio_cleared':
         state.view, state.error, state.receiver = None, None, 0
+        state.check_result = None
+        state.check_date = state.check_times = state.check_channels = ''
         app.status, app.error = value, False
     elif event == 'radio_report':
         from .share import open_page
@@ -537,25 +609,16 @@ def _plot_cells(chart, low, high):
 def _heatmap(chart, textures):
     data = chart.data
     rows, width = chart.colors.shape
-    dated = 'bin_minutes' in data
     font = imgui.get_font_size()
     tips.text(chart.description)
-    tips.hint('MHz, radio channel, failed radio exchange')
-    step, labels = chart.ticks
-    first = .5
-    if data.get('periods'):
-        first = 1.
-        # On a narrow panel skip labels, never readings or tooltip positions.
-        slots = max(1, int((imgui.get_content_region_avail().x / font - 5) / 4))
-        stride = max(1, (width // 2 + slots - 1) // slots)
-        if stride > 1:
-            step *= stride
-            labels = labels[::stride]
-            if len(labels) == 1:
-                labels.append('')
+    ambient = 'delta_db' in data
+    tips.hint('MHz, channel baseline, dB' if ambient else 'MHz, radio channel, failed radio exchange')
+    first = 1. if data.get('periods') else .5
+    y_axis = max(imgui.calc_text_size(label).x for label in chart.frequencies)
+    y_axis += font + 2 * implot.get_style().label_padding.x
+    padding, step, labels = chart.fitted_ticks(imgui.get_content_region_avail().x - y_axis)
     flags = implot.Flags_.canvas_only | implot.Flags_.no_menus | implot.Flags_.no_box_select
-    # Keep the last date label inside the panel even when its bin is very narrow.
-    implot.push_style_var(implot.StyleVar_.plot_padding, (font * (3.2 if dated else 1), font * .75))
+    implot.push_style_var(implot.StyleVar_.plot_padding, (padding, font * .75))
     try:
         if implot.begin_plot('##channel-loss', (-1, font * 23), flags):
             try:
@@ -566,15 +629,17 @@ def _heatmap(chart, textures):
                 implot.setup_axis_ticks(implot.ImAxis_.x1, first, first + (len(labels) - 1) * step,
                                         len(labels), labels, False)
                 low, high = implot.Point(0, 0), implot.Point(width, rows)
-                texture = textures.get(chart.image) if textures else None
+                display = chart.for_width(implot.get_plot_size().x * imgui.get_io().display_framebuffer_scale.x)
+                texture = textures.get(display.image) if textures else None
                 if texture:
                     implot.plot_image('##loss', texture, low, high)
                 else:
-                    _plot_cells(chart, low, high)
+                    _plot_cells(display, low, high)
                 if implot.is_plot_hovered():
                     pos = implot.get_plot_mouse_pos()
                     if 0 <= pos.x < width and 0 <= pos.y < rows:
-                        imgui.set_tooltip(chart.tooltip(rows - 1 - int(pos.y), int(pos.x)))
+                        col = int(pos.x * display.colors.shape[1] / width)
+                        imgui.set_tooltip(display.tooltip(rows - 1 - int(pos.y), col))
             finally:
                 implot.end_plot()
     finally:
@@ -583,6 +648,8 @@ def _heatmap(chart, textures):
     high = radio_page.MAX_LOSS
     legend = ((_shade(0), '0% failed radio exchanges'), (_shade(high / 2), f'{high // 2}%'),
               (_shade(high), f'{high}% or more'), (_OFF, 'Channel switched off'))
+    if ambient:
+        legend = [(_AMBIENT + i, label) for i, label in radio_ambient.LEGEND]
     for i, (index, text) in enumerate(legend):
         if i:
             theme.continue_row(text, extra=font + imgui.get_style().item_spacing.x)
@@ -593,7 +660,8 @@ def _heatmap(chart, textures):
     imgui.color_button('##missing', tuple(_PALETTE[_MISSING]), imgui.ColorEditFlags_.no_tooltip, (font, font))
     imgui.same_line()
     faint = radio_page.FAINT_NOTE + ' ' if 'days' in data else ''
-    tips.text(f'{radio_page.EMPTY_NOTE} {faint}Hover for details.')
+    empty = radio_ambient.GAPS if ambient else radio_page.EMPTY_NOTE
+    tips.text(f'{empty} {faint}Hover for details.')
     if chart.note:
         tips.text(chart.note)
 
@@ -693,6 +761,8 @@ def _split_options(app, view):
         return False
     tips.text('Receivers in the split (none ticked: the receivers seen in the last week):')
     for serial, name in sorted(view.names.items(), key=lambda item: item[1]):
+        if serial not in view.channel_receivers:
+            continue
         ticked = state.receivers is not None and serial in state.receivers
         moved, ticked = imgui.checkbox(f'{name}##receiver', ticked)
         if moved:
@@ -762,8 +832,8 @@ def _collection(app, view):
     imgui.begin_disabled(app.busy or app.dialog is not None or state.loading is not None)
     if tips.button('Update from openhouse logs'):
         update(app)
-    theme.continue_row('Import logs or bug reports', button=True)
-    if tips.button('Import logs or bug reports'):
+    theme.continue_row('Import logs, scans or bug reports', button=True)
+    if tips.button('Import logs, scans or bug reports'):
         pick_import(app)
     theme.continue_row('Open wireless details', button=True)
     if tips.button('Open wireless details') and view is not None:
@@ -786,6 +856,75 @@ def _collection(app, view):
         tips.text(state.watch_note)
 
 
+@safety.action('radio')
+def check_scan(app, serial):
+    state = app.radio
+    if app.anonymize or app.busy or state.loading is not None:
+        return
+    inputs = state.check_date, state.check_times, state.check_channels
+
+    def task(progress, cancel):
+        progress('Checking scan readings', .5)
+        try:
+            message = radio_ambient.run_check(serial, *inputs, cancel=cancel)
+            status = 'validated' if serial in radio_history.validated_receivers() else 'unvalidated'
+        except radio_ambient.CheckError as error:
+            message, status = str(error), None
+        return 'radio_checked', (serial, message, status)
+
+    app._start(task, keep_result=True, area='radio')
+
+
+def _scan_guide(app, name=None):
+    if not tips.header(radio_ambient.CHECK_TITLE):
+        return
+    for i, step in enumerate(radio_ambient.GUIDE, 1):
+        tips.text(f'{i}. {step}')
+    if app.anonymize or not name:
+        return
+    state = app.radio
+    imgui.begin_disabled(app.busy or state.loading is not None)
+    for attr, label, hint in (
+            ('check_date', 'Start date', 'YYYY-MM-DD'),
+            ('check_times', 'Local times', 'Start, on, off, on, off, end (HH:MM:SS)'),
+            ('check_channels', 'Expected MHz', 'Space-separated channel centres')):
+        imgui.set_next_item_width(min(imgui.get_content_region_avail().x * .7, imgui.get_font_size() * 32))
+        moved, value = imgui.input_text_with_hint(label, hint, getattr(state, attr))
+        if moved:
+            setattr(state, attr, value)
+            state.check_result = None
+    if tips.button('Run scan check'):
+        check_scan(app, name)
+    imgui.end_disabled()
+    if state.check_result and state.check_result[0] == name:
+        tips.text(state.check_result[1])
+
+
+def _ambient(app, view):
+    state = app.radio
+    scanners = sorted(view.ambient)
+    state.scanner = min(state.scanner, len(scanners) - 1)
+    available = imgui.get_content_region_avail().x
+    width = min(available, imgui.get_font_size() * 14)
+    label = 'Scanning receiver'
+    if width + imgui.get_style().item_inner_spacing.x + imgui.calc_text_size(label).x > available:
+        tips.text(label)
+        label = '##' + label
+    imgui.set_next_item_width(width)
+    _, state.scanner = tips.combo(label, state.scanner, scanners)
+    name = scanners[state.scanner]
+    chart = view.ambient[name]
+    data = chart.data
+    count, missed = sum(data['measured']), sum(data['misses'])
+    tips.colored(theme.GOOD if data['status'] == 'validated' else theme.WARN,
+                 f"{data['status']}   /   {count:,} {'scan' if count == 1 else 'scans'}   /   "
+                 f"{missed:,} missed {'reply' if missed == 1 else 'replies'}")
+    tips.text(data['summary'])
+    tips.text(data['overlap'])
+    _heatmap(chart, app.textures)
+    _scan_guide(app, name)
+
+
 def draw(app):
     state = app.radio
     view = state.view
@@ -793,9 +932,9 @@ def draw(app):
         tips.colored(theme.GOOD, 'Watching for new receiver readings while Walkthrough is open.')
         if tips.button('Stop watching'):
             toggle_watch(app)
-    if not view or not view.clock:
+    if not view or not (view.clock or view.ambient):
         tips.text("There isn't enough wireless history to compare yet.")
-        tips.text('Import receiver logs or watch while playing to compare different times of day.')
+        tips.text('Drop an all-channel scan JSONL here, import receiver logs or watch while playing.')
     if state.error:
         imgui.push_style_color(imgui.Col_.text, theme.BAD)
         tips.text(state.error)
@@ -810,9 +949,20 @@ def draw(app):
             tips.text(f'Showing the newest {radio_page.days_label(view.options.days)}.')
         if not view.events:
             tips.text(NO_HISTORY)
-        elif not view.clock:
+        elif not view.clock and not view.ambient:
             tips.text(radio_page.NO_ROWS + '. ' + radio_page.NO_ROWS_HELP)
-    if view and view.clock:
+    if view and view.ambient:
+        if view.clock:
+            if imgui.radio_button('Channel loss', not state.ambient):
+                state.ambient = False
+            theme.continue_row(radio_ambient.TITLE, extra=imgui.get_frame_height())
+            if imgui.radio_button(radio_ambient.TITLE, state.ambient):
+                state.ambient = True
+        else:
+            tips.separator(radio_ambient.TITLE)
+        if state.ambient or not view.clock:
+            _ambient(app, view)
+    if view and view.clock and not (state.ambient and view.ambient):
         names = view.receivers
         state.receiver = min(state.receiver, len(names) - 1)
         imgui.set_next_item_width(imgui.get_font_size() * 12)
@@ -833,11 +983,15 @@ def draw(app):
             _heatmap(chart, app.textures)
         else:
             tips.text('No channel readings in this period.')
+    if not view or not view.ambient:
+        _scan_guide(app)
     _collection(app, view)
     imgui.begin_disabled(app.busy or state.loading is not None)
     changed = _options(app)
     imgui.end_disabled()
-    if view and view.events:
+    if view and view.events and (view.clock or not view.ambient or any(
+            row['sync_windows'] or row['link_windows'] or row['repeater_events']
+            for row in view.summary['receivers'].values())):
         if state.timeline:
             tips.text('Receiver history and suggestions use all days in the selected period.')
         _health(view)
@@ -849,3 +1003,20 @@ def draw(app):
     tips.text(KEEP_OPENING)
     if changed:
         rebuild(app)
+
+
+def demo_view(anonymous):
+    """Offline smoke frames exercise the scan texture and a gap without reading the user's history."""
+    from datetime import datetime, timedelta
+
+    events = []
+    for minute in range(80):
+        if 48 <= minute < 54:
+            continue
+        levels = {}
+        for i, freq in enumerate(radio_history.FREQUENCIES):
+            lift = 9 if 3 <= i <= 6 and 16 <= minute < 31 else 0
+            levels[str(freq)] = -106.75 + lift + ((minute + i * 3) % 7 - 3) / 2
+        events.append(dict(type='scan', time=datetime(2024, 3, 4, 9) + timedelta(minutes=minute),
+                           dongle='OHDG-00000000', rssi_dbm=levels))
+    return RadioView.build(events, ['Example scan with a gap in coverage.'], anonymous=anonymous)

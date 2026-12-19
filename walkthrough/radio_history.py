@@ -29,11 +29,15 @@ import time
 import zipfile
 import zlib
 
-from . import replay
+from . import replay, safe_tree
 
 
 FREQUENCIES = tuple(range(2404, 2480, 5))
 FREQUENCY_KEYS = frozenset(map(str, FREQUENCIES))
+SCAN_ID = re.compile(r"(?:[0-9a-f]{16}|OHDG-[0-9a-f]{8}(?:[0-9a-f]{8})?)", re.I)
+SCAN_TIMESTAMP = re.compile(
+    r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:[0-5]\d)?", re.ASCII
+)
 VIEW_DAYS = 90
 HOME_SIZE = 5
 FLOOR = 3
@@ -79,7 +83,7 @@ LINKED_LOCK = ('The radio history lock file is a link or not a plain file. Move 
                'Walkthrough then makes a new one.')
 BUSY = 'Walkthrough is already updating the radio history in another window. Try again in a moment.'
 IN_USE = 'Another program keeps the radio history open. Close it and try again.'
-BAD_WATCH = 'A .jsonl file is not a radio watch file or Walkthrough history. Choose a file written by radio watch.'
+BAD_WATCH = 'Choose a radio watch file, all-channel scan or Walkthrough history in JSONL format.'
 BAD_ZIP = 'Could not read a bug-report zip. Export the bug report again, or import its logs/openhouse.txt.'
 SETTINGS = 'The channel settings file'
 NOT_CLEARED = 'The radio history is not a plain file. Walkthrough did not remove it. Move it away yourself.'
@@ -111,6 +115,35 @@ def local_datetime(value):
     return result
 
 
+def scan_time(value):
+    """Use the driver's local clock, including for scans that explicitly supply a UTC offset."""
+    # fromisoformat alone accepts a bare date as midnight and arbitrary date/time separators.
+    if not isinstance(value, str) or not SCAN_TIMESTAMP.fullmatch(value):
+        raise ValueError("A scan needs an explicit date and time.")
+    if value.endswith('Z'):
+        value = value[:-1] + '+00:00'
+    when = datetime.fromisoformat(value)
+    if when.tzinfo is not None:
+        try:
+            when = when.astimezone().replace(tzinfo=None)
+        except (OSError, OverflowError) as error:
+            raise ValueError from error
+    return when.replace(microsecond=when.microsecond // 1000 * 1000)
+
+
+@lru_cache(maxsize=256)
+def receiver_key(serial):
+    """Use the same bare uppercase ID for all full spellings. Never infer a match from a short ID."""
+    key = serial.upper()
+    suffix = key.removeprefix("OHDG-")
+    return suffix if len(suffix) == 16 and SCAN_ID.fullmatch(suffix) else serial
+
+
+def _canonical_event(event):
+    serial = receiver_key(event["dongle"])
+    return event if serial == event["dongle"] else dict(event, dongle=serial)
+
+
 @lru_cache(maxsize=256)
 def mask_channels(mask):
     return tuple(freq for bit, freq in enumerate(FREQUENCIES) if mask & (1 << bit))
@@ -122,7 +155,7 @@ def parse_line(line: str) -> dict | None:
         return None
     timestamp, dongle, message = match.groups()
     try:
-        event = {"time": local_datetime(timestamp), "dongle": dongle}
+        event = {"time": local_datetime(timestamp), "dongle": receiver_key(dongle)}
     except ValueError:
         return None
     if match := CHANNEL_ROW.fullmatch(message.rstrip()):
@@ -163,6 +196,8 @@ class Session:
     since: datetime | None
     until: datetime | None
     events: list[dict]
+    scan: bool = False
+    malformed: int = 0
 
 
 def encode_row(row):
@@ -202,6 +237,15 @@ def _valid_slot(slot):
 def _valid_event(event):
     if not isinstance(event.get("type"), str) or not isinstance(event.get("dongle"), str):
         return False
+    if event["type"] in ("scan", "miss"):
+        if not SCAN_ID.fullmatch(event["dongle"]):
+            return False
+        if event["type"] == "miss":
+            return True
+        samples = event.get("rssi_dbm")
+        # The scan format negates a byte. The all-ones byte denotes a missing sample.
+        return (isinstance(samples, dict) and samples.keys() == FREQUENCY_KEYS
+                and all(type(v) in (int, float) and -254 <= v <= 0 for v in samples.values()))
     if event["type"] == "link":
         slots = event.get("slots")
         return isinstance(slots, dict) and bool(slots) and all(
@@ -228,7 +272,7 @@ def _finite_float(token):
     return value
 
 
-def _bounded_lines(stream, limit, cancel=None):
+def _bounded_lines(stream, limit, cancel=None, *, count_bad=None):
     """Complete lines, at most limit bytes in all. A line longer than LINE_LIMIT is skipped. A last line without
     a newline is ignored: openhouse may still be writing it, and half a row can already look like a valid one."""
     read = count = 0
@@ -243,6 +287,8 @@ def _bounded_lines(stream, limit, cancel=None):
             replay.check_cancel(cancel)
         if line.endswith(b"\n"):
             if skipping:
+                if count_bad is not None:
+                    count_bad.malformed += 1
                 skipping = False
             else:
                 yield line
@@ -258,12 +304,13 @@ def _read_header(lines):
         header = json.loads(line)
         if not isinstance(header, dict) or header.get("type") != "session" or header.get("schema") != SCHEMA:
             raise ValueError
-        since = local_datetime(header["since"]) if header.get("since") is not None else None
-        until = local_datetime(header["until"]) if header.get("until") is not None else None
+        parse = scan_time if header.get("source") == "scan" else local_datetime
+        since = parse(header["since"]) if header.get("since") is not None else None
+        until = parse(header["until"]) if header.get("until") is not None else None
         label = header.get("label", "")
     except (TypeError, ValueError, RecursionError) as exc:
         raise replay.InputError(BAD_WATCH) from exc
-    return Session(label if isinstance(label, str) else "", since, until, [])
+    return Session(label if isinstance(label, str) else "", since, until, [], header.get("source") == "scan")
 
 
 def _decode_rows(lines):
@@ -285,18 +332,34 @@ def _session_events(lines, session):
     batch = []
 
     def decoded():
-        for event in _decode_rows(batch):
+        rows = _decode_rows(batch)
+        session.malformed += len(batch) - len(rows)
+        for event in rows:
             try:
                 if not isinstance(event, dict):
+                    raise ValueError
+                kind = event["type"]
+                if kind == "end":
+                    session.until = (scan_time if session.scan else local_datetime)(event["time"])
                     continue
-                if event["type"] == "end":
-                    session.until = local_datetime(event["time"])
-                    continue
-                if event["type"] == "session" or not _valid_event(event):
-                    continue
-                event["time"] = local_datetime(event["time"])
+                if session.scan and kind not in ("scan", "miss"):
+                    raise ValueError
+                if kind == "session" or not _valid_event(event):
+                    raise ValueError
+                when = (scan_time if kind in ("scan", "miss") else local_datetime)(event["time"])
+                if when.year <= 2 or when.year == datetime.max.year:
+                    raise ValueError  # leave room for age cutoffs and bin edges
+                if kind in ("scan", "miss"):
+                    # Keep only the measurement. Never import labels, notes or a validation claim.
+                    samples = event.get("rssi_dbm")
+                    event = dict(type=kind, dongle=event["dongle"].upper())
+                    if kind == "scan":
+                        event["rssi_dbm"] = samples
+                event["dongle"] = receiver_key(event["dongle"])
+                event["time"] = when
                 hash(_event_key(event))
             except (ValueError, KeyError, TypeError):
+                session.malformed += 1
                 continue
             yield event
 
@@ -312,8 +375,7 @@ def _session_events(lines, session):
 def read_session(path, cancel=None):
     """A watch file or history: the header, then every valid row. Damaged rows are skipped."""
     with path.open("rb") as source:
-        lines = _bounded_lines(source, SOURCE_LIMIT, cancel)
-        session = _read_header(lines)
+        session, lines, _ = _jsonl_lines(source, cancel)
         session.events.extend(_session_events(lines, session))
     return session
 
@@ -353,6 +415,19 @@ def _log_events(lines, cancel=None):
         event = parse_line(line.decode("utf-8-sig", errors="replace"))
         if event:
             yield event
+
+
+def _jsonl_lines(source, cancel):
+    # Read the header separately so a large scan can still use its newest complete rows.
+    size = os.fstat(source.fileno()).st_size
+    session = _read_header(_bounded_lines(source, min(size, LINE_LIMIT), cancel))
+    partial = size > SOURCE_LIMIT
+    if partial and size - SOURCE_LIMIT > source.tell():
+        source.seek(size - SOURCE_LIMIT - 1)
+        if source.read(1) != b"\n":
+            while (piece := source.readline(LINE_LIMIT)) and not piece.endswith(b"\n"):
+                pass
+    return session, _bounded_lines(source, size - source.tell(), cancel, count_bad=session), partial
 
 
 def _file_lines(source, cancel):
@@ -583,12 +658,35 @@ def _event_key(event):
     return key
 
 
+class _CanonicalEvents(tuple):
+    """A batch whose identities and duplicate keys have already been resolved for all views."""
+
+
+def canonical_events(events):
+    """Collapse identical copies. Keep differing samples at one instant visible to charts and split checks."""
+    if isinstance(events, _CanonicalEvents):
+        return events
+    first, conflicts, rows = {}, defaultdict(list), []
+    for event in events:
+        event = _canonical_event(event)
+        key = _event_key(event)
+        if key not in first:
+            first[key] = event
+        elif first[key] == event or event in conflicts[key]:
+            continue
+        else:
+            conflicts[key].append(event)
+        rows.append(event)
+    return _CanonicalEvents(rows)
+
+
 @dataclass
 class _Read:
     """What reading the sources found, besides the readings."""
     oldest: str | None = None  # file name of the source holding the oldest reading
     skipped: int = 0  # readings stamped in the future
     partial: int = 0  # sources read in part only (very large)
+    malformed: int = 0
 
 
 def _zip_events(path, read, cancel):
@@ -628,13 +726,15 @@ def _source_events(path, read, *, missing_ok=False, cancel=None):
             yield from _zip_events(path, read, cancel)
             return
         with open_tailed_file(path) as source:
-            lines, partial = _file_lines(source, cancel)
-            read.partial += partial
             if suffix == ".jsonl":
-                session = _read_header(lines)
+                session, lines, partial = _jsonl_lines(source, cancel)
+                read.partial += partial
                 for event in _session_events(lines, session):
                     yield path.name.lower(), event
+                read.malformed += session.malformed
                 return
+            lines, partial = _file_lines(source, cancel)
+            read.partial += partial
             for event in _log_events(lines):
                 yield path.name.lower(), event
     except FileNotFoundError:
@@ -682,6 +782,8 @@ class HistoryUpdate:
     dropped: int = 0  # saved readings removed, oldest first, to keep the history within its size and age limits
     too_old: int = 0  # new readings not added: older than everything the size and age limits keep
 
+    malformed: int = 0
+
     @property
     def limited(self):
         return self.first is not None and self.last - self.first > timedelta(days=VIEW_DAYS)
@@ -707,7 +809,7 @@ def _plain_folders(folder, create):
             if not replay._physical_entry(part, stat.S_ISDIR):
                 raise HistoryError(LINKED_FOLDER)
         elif create:
-            part.mkdir()
+            part.mkdir(mode=0o700)
             if not replay._physical_entry(part, stat.S_ISDIR):
                 raise HistoryError(LINKED_FOLDER)
         else:
@@ -806,13 +908,59 @@ def _bounded(events):
     return rows, len(events) - len(rows)
 
 
-def _replace_history(history, events, rows):
+def validated_receivers(history=None):
+    """Trust checks only in this computer's own history. Never import them from a source file."""
+    path = history if history is not None else history_path()
+    if not _plain_folders(path.parent, create=False) or not (info := _plain_file(path)) or not info.st_size:
+        return set()
+    with open_tailed_file(path) as source:
+        opened = os.fstat(source.fileno())
+        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+            raise HistoryError(LINKED)
+        try:
+            header = json.loads(source.readline(LINE_LIMIT))
+            if isinstance(header, dict) and header.get("source") == "history" and header.get("schema") == SCHEMA:
+                ids = header.get("validated", [])
+                if isinstance(ids, list):
+                    return {receiver_key(key) for key in ids if isinstance(key, str) and SCAN_ID.fullmatch(key)}
+        except (ValueError, RecursionError):
+            pass
+    return set()
+
+
+def _private_output(path):
+    # Protect the file itself, including in a radio directory made by an older version.
+    if os.name == "nt":
+        import msvcrt
+        with safe_tree.held(path.parent) as folder:
+            handle = safe_tree._open_at(folder.handle, path.name, 0x40000000, 0, safe_tree._CREATE)
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
+        except OSError:
+            safe_tree._close(handle)
+            raise
+    else:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    return os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+
+
+def _replace_history(history, events, rows, *, validated=None):
     """Write the history (events, already encoded as rows) beside itself, then replace it in one step."""
     folder = history.parent
     staged = folder / f"history.{os.getpid()}.{secrets.token_hex(4)}.new"
     try:
-        with staged.open("x", encoding="utf-8", newline="\n") as output:
-            write_header(output, "History", events[0]["time"], events[-1]["time"], "history")
+        if validated is None:
+            validated = validated_receivers(history)
+        with _private_output(staged) as output:
+            first, last = events[0]["time"], events[-1]["time"]
+            if validated:
+                header = encode_row(dict(type="session", schema=SCHEMA, label="History", source="history",
+                                         since=first, until=last, validated=sorted(validated)))
+                if len(header) > min(1024, LINE_LIMIT):
+                    raise HistoryError("The history header has no room for another receiver check.")
+                output.write(header)
+            else:
+                write_header(output, "History", first, last, "history")
             output.writelines(rows)
             output.flush()
             os.fsync(output.fileno())
@@ -881,12 +1029,12 @@ def _saved_state(history):
                 row = json.loads(line)
                 if not (isinstance(row, dict) and _valid_event(row)):
                     return None
-                row["time"] = local_datetime(row["time"])
+                row["time"] = (scan_time if row["type"] in ("scan", "miss") else local_datetime)(row["time"])
                 if last is not None and row["time"] != last:
                     complete = True
                     break
                 last = row["time"]
-                last_keys.add(_event_key(row))
+                last_keys.add(_event_key(_canonical_event(row)))
             if last is None or not (complete or offset == 0):
                 return None
         except (ValueError, KeyError, TypeError, RecursionError):
@@ -924,14 +1072,19 @@ def merge_history(events: list[dict], *, history: Path | None = None, cancel=Non
     latest = _now() + FUTURE_SLACK
     fresh = {}
     for event in events:
+        if event.get("type") in ("scan", "miss") and not _valid_event(event):
+            read.malformed += 1
+            continue
         if event["time"] > latest:
             read.skipped += 1
         else:
+            event = _canonical_event(event)
             fresh.setdefault(_event_key(event), event)
     if not fresh and not os.path.lexists(history):
         if os.path.lexists(history.parent):
             _plain_folders(history.parent, create=False)
-        return HistoryUpdate(0, None, None, None, skipped=read.skipped, partial=read.partial)
+        return HistoryUpdate(0, None, None, None, skipped=read.skipped, partial=read.partial,
+                             malformed=read.malformed)
     _plain_folders(history.parent, create=True)
     with _history_lock(history.parent, cancel):
         _clean_stale(history.parent)
@@ -943,20 +1096,22 @@ def merge_history(events: list[dict], *, history: Path | None = None, cancel=Non
             return None
 
         # Only newer readings, within the limits: append them instead of rewriting the file.
-        saved = _saved_state(history) if fresh else None
+        # Importing a scan into an older file also upgrades its permissions on replacement.
+        scanning = any(row["type"] in ("scan", "miss") for row in fresh.values())
+        saved = _saved_state(history) if fresh and not scanning else None
         if saved is not None and start >= saved.last:
             new = sorted((event for key, event in fresh.items() if key not in saved.last_keys),
                          key=lambda event: event["time"])
             rows = [encode_row(event) for event in new]
             if not new:
                 return HistoryUpdate(0, saved.first, saved.last, gap_after(saved.last), saved.count, read.skipped,
-                                     read.partial)
+                                     read.partial, malformed=read.malformed)
             if (saved.info.st_size + sum(map(len, rows)) <= HISTORY_LIMIT - 1024
                     and new[-1]["time"] - timedelta(days=KEEP_DAYS) <= saved.first):
                 replay.check_cancel(cancel)
                 _append_history(history, rows, saved)
                 return HistoryUpdate(len(new), saved.first, new[-1]["time"], gap_after(saved.last),
-                                     saved.count + len(new), read.skipped, read.partial)
+                                     saved.count + len(new), read.skipped, read.partial, malformed=read.malformed)
         known = load_history(history, cancel=cancel)
         keys = {_event_key(event) for event in known}
         new = {key: event for key, event in fresh.items() if key not in keys}
@@ -973,7 +1128,7 @@ def merge_history(events: list[dict], *, history: Path | None = None, cancel=Non
                 kept, dropped = merged[removed:], removed - too_old
         return HistoryUpdate(len(new) - too_old, kept[0]["time"] if kept else None,
                              kept[-1]["time"] if kept else None, gap, len(kept), read.skipped, read.partial,
-                             dropped, too_old)
+                             dropped, too_old, read.malformed)
 
 
 def update_history(history: Path | None = None, sources: Sequence[Path] | None = None, *,
@@ -1047,7 +1202,7 @@ def bucket_start(when, seconds):
 
 def _channel_groups(events):
     groups = defaultdict(list)
-    for event in events:
+    for event in canonical_events(events):
         if event["type"] == "channels":
             groups[event["dongle"]].append(event)
     return groups
@@ -1280,6 +1435,7 @@ def unique_channel_events(events):
     unique = {}
     for event in events:
         if event["type"] == "channels":
+            event = _canonical_event(event)
             key = event["time"], event["dongle"]
             if key in unique and unique[key] != event:
                 raise NoSplit("Two readings for one receiver at the same time disagree, so there is no suggestion.")
@@ -1292,7 +1448,7 @@ def recent_dongles(events: list[dict], days: int = 7) -> list[str]:
     latest = {}
     for event in events:
         if event["type"] == "channels":
-            dongle = event["dongle"]
+            dongle = receiver_key(event["dongle"])
             latest[dongle] = max(event["time"], latest.get(dongle, event["time"]))
     if not latest:
         return []
@@ -1332,13 +1488,18 @@ def suggest_split(events, policy: dict, *, morning: clock_time = clock_time(6),
     if not events:
         raise NoSplit("No channel-loss readings yet, so there is no suggestion.")
 
-    rules = policy.get("dongles", {})
+    rules = {}
+    for spelling, rule in policy.get("dongles", {}).items():
+        key = receiver_key(spelling)
+        if key in rules and rules[key] != rule:
+            raise NoSplit("Two settings for the same receiver disagree, so there is no suggestion.")
+        rules[key] = rule
     configured = {dongle: tuple(sorted(set(rule.get("channels", ())) & set(FREQUENCIES)))
                   for dongle, rule in rules.items() if rule.get("mode") == "whitelist"}
     latest = {}
     for event in sorted(events, key=lambda row: row["time"]):
         latest[event["dongle"]] = mask_channels(event["home"])
-    dongles = tuple(sorted(set(dongles or ()) or latest.keys() | configured.keys()))
+    dongles = tuple(sorted({receiver_key(d) for d in dongles or ()} or latest.keys() | configured.keys()))
     current = {dongle: configured.get(dongle) or latest.get(dongle, ()) for dongle in dongles}
     reserved = {freq for dongle, home in configured.items() if dongle not in dongles for freq in home}
     excluded = set(policy.get("blacklist", ())) | set(exclude) | reserved
@@ -1405,7 +1566,10 @@ def settings_block(policy: dict, split: dict, period: str) -> dict:
     updated.setdefault("tuning", {})["minChannels"] = FLOOR
     rules = updated.setdefault("dongles", {})
     for dongle, result in split[period].items():
-        rules[dongle] = {"mode": "whitelist", "channels": list(result["proposed"])}
+        # Keep existing settings keys intact, including the driver's prefix.
+        spellings = [key for key in rules if receiver_key(key) == dongle]
+        for key in spellings or [dongle]:
+            rules[key] = {"mode": "whitelist", "channels": list(result["proposed"])}
     return {"doormanChannels": updated}
 
 
@@ -1423,7 +1587,9 @@ def relative_days(events, morning=clock_time(6)):
 def summary(events, *, morning=clock_time(6), evening=clock_time(20)) -> dict:
     """Sync health and day/evening coverage per receiver. Counts only: no dates, times or identifiers but the
     receiver keys, which the caller replaces in anonymous output."""
+    events = canonical_events(events)
     receivers = defaultdict(lambda: dict(day_readings=0, evening_readings=0, days=set(), evenings=set(),
+                                         scans=0, missed_scans=0,
                                          link_windows=0, sync_windows=0, leading_windows=0, following_windows=0,
                                          sync_losses=0, cycle_restarts=0, repeater_events=0))
     numbers = relative_days(events, morning) if events else {}
@@ -1437,6 +1603,10 @@ def summary(events, *, morning=clock_time(6), evening=clock_time(20)) -> dict:
             else:
                 row["day_readings"] += 1
                 row["days"].add(day)
+        elif event["type"] == "scan":
+            row["scans"] += 1
+        elif event["type"] == "miss":
+            row["missed_scans"] += 1
         elif event["type"] == "link":
             row["link_windows"] += 1
         elif event["type"] == "sync":

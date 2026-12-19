@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 from statistics import fmean
 
-from . import anonymize, radio_history, replay, saved
+from . import anonymize, radio_ambient, radio_history, replay, saved
 from .report import STYLE
 
 
@@ -73,18 +73,17 @@ LEGEND = f"""<p class="legend"><span class="key low"></span> Green means 0% fail
 
 def aliases(events) -> dict[str, str]:
     """Receiver A, B, ... sorted by serial, as in the other anonymized pages."""
-    serials = sorted({event['dongle'] for event in events})
-    if not serials:
-        return {}
-    from . import anonymize
-
-    return {serial: f'Receiver {anonymize._letters(index)}' for index, serial in enumerate(serials, 1)}
+    ids = {e['dongle']: radio_history.receiver_key(e['dongle']) for e in events}
+    serials = sorted(set(ids.values()))
+    labels = {serial: f'Receiver {anonymize._letters(index)}' for index, serial in enumerate(serials, 1)}
+    labels.update({key: labels[serial] for key, serial in ids.items() if key != serial})
+    return labels
 
 
 def names_for(events, anonymous):
     if anonymous:
         return aliases(events)
-    return {serial: serial for serial in sorted({event['dongle'] for event in events})}
+    return {serial: serial for serial in sorted({radio_history.receiver_key(e['dongle']) for e in events})}
 
 
 def _cells(rows, column_of, width):
@@ -195,6 +194,26 @@ def _size_label(data):
     return 'day and evening per column'
 
 
+def scan_guide(anonymous):
+    steps = ''.join(f'<li>{escape(step)}</li>' for step in radio_ambient.GUIDE)
+    command = ('' if anonymous else
+               '<p>Or use the local command after importing the scan. Replace each field with your notes.</p>'
+               '<code>walkthrough radio check --dongle SERIAL --date YYYY-MM-DD '
+               '--times START ON OFF ON OFF END --channels MHZ [MHZ ...]</code>'
+               '<p>Use HH:MM:SS for each time. Generate the report again to see the saved result.</p>')
+    return (f'<details><summary>{radio_ambient.CHECK_TITLE}</summary><ol>{steps}</ol>{command}</details>')
+
+
+def _scan_legend(data):
+    keys = ' '.join(f'<span class="key" style="background:{radio_ambient.COLORS[i]}"></span> {label}'
+                    for i, label in radio_ambient.LEGEND)
+    trim = ' Showing the newest columns only.' if data['trimmed'] else ''
+    return (f'<p><strong>{data["status"]}</strong> &middot; {sum(data["measured"]):,} scans, '
+            f'{sum(data["misses"]):,} missed replies.{trim}</p>'
+            f'<p>{escape(data["summary"])}</p><p>{escape(data["overlap"])}</p>'
+            f'<p class="legend">{keys} &middot; {radio_ambient.GAPS} Hover for details.</p>')
+
+
 def heatmap(data, *, trimmed=False):
     clock = 'days' in data
     columns = data['columns']
@@ -203,7 +222,8 @@ def heatmap(data, *, trimmed=False):
     # Keep dates legible as columns narrow, including the last group of bins.
     ticks = min(width, 9) if dated else width
     min_width = 48 + max(ticks * (40 if not dated else 40), width * 7, 640 if width > ticks else 0)
-    legend = LEGEND.format(faint=FAINT_NOTE + ' ' if clock else '')
+    ambient = 'delta_db' in data
+    legend = _scan_legend(data) if ambient else LEGEND.format(faint=FAINT_NOTE + ' ' if clock else '')
     cells = [f"<section><h3>{escape(data['dongle'])} &middot; {_size_label(data)}</h3>", legend,
              f'<div class="scroll"><table class="heat" style="min-width:{min_width}px">',
              '<thead><tr><th scope="col">MHz</th>']
@@ -221,6 +241,18 @@ def heatmap(data, *, trimmed=False):
     for row, freq in enumerate(data['frequencies']):
         cells.append(f'<tr><th scope="row">{freq}</th>')
         for i, when in enumerate(columns):
+            if ambient:
+                value = data['delta_db'][row][i]
+                style = 'class="missing"'
+                text = ''
+                if value is not None:
+                    color = radio_ambient.COLORS[radio_ambient.shade(value)]
+                    style = f'style="background:{color}"'
+                    if not dated or width <= ticks:
+                        text = f'{value:+.1f}'
+                reading = radio_ambient.reading(data, row, i)
+                cells.append(f'<td {style} title="{escape(when)} &middot; {freq} MHz &middot; {reading}">{text}</td>')
+                continue
             value = data['loss'][row][i]
             count = data['measured'][row][i]
             off = data['off'][row][i]
@@ -464,6 +496,7 @@ def check_anonymous(text, serials):
 
 def _report(events, bin_minutes, anonymous, timeline_days, limited, notes, morning, evening, split=None,
             split_error=None):
+    events = radio_history.canonical_events(events)
     names = names_for(events, anonymous)
     span = span_text(events, anonymous)
     clocks = clock_maps(events, names, anonymous=anonymous, morning=morning, evening=evening)
@@ -473,16 +506,21 @@ def _report(events, bin_minutes, anonymous, timeline_days, limited, notes, morni
     else:
         timeline = timeline_events(events, timeline_days)
         timelines, trimmed = timeline_maps(timeline, names, bin_minutes)
+    checked = radio_history.validated_receivers() if any(e['type'] == 'scan' for e in events) else ()
+    ambient = radio_ambient.maps(events, names, anonymous=anonymous, minutes=bin_minutes,
+                                 morning=morning, evening=evening, validated=checked)
     links, sync = summary_rows(events, names)
     coverage = coverage_rows(events, names, morning, evening)
     details = split_details(split, names) if split is not None else None
     data = dict(span=span, anonymized=anonymous, clock=clocks, timeline=timelines, links=links, sync=sync,
-                coverage=coverage, notes=list(notes), split=details, split_error=split_error)
+                coverage=coverage, notes=list(notes), split=details, split_error=split_error, ambient=ambient)
     body = [f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Radio history</title><style>{STYLE}{HEAT_STYLE}</style></head>
-<body><main><h1>Radio history</h1><p class="sub">{escape(span)}</p>
-<p>The percentages show failed radio exchanges on each channel. Radio interference is one possible explanation. These logs cannot identify the cause.</p>"""]
+<body><main><h1>Radio history</h1><p class="sub">{escape(span)}</p>"""]
+    if clocks:
+        body.append('<p>The percentages show failed radio exchanges on each channel. Radio interference is one '
+                    'possible explanation. These logs cannot identify the cause.</p>')
     body.extend(f'<p>{escape(note)}</p>' for note in notes)
     if limited:
         body.append(f'<p>{LIMIT_NOTE}</p>')
@@ -507,20 +545,27 @@ def _report(events, bin_minutes, anonymous, timeline_days, limited, notes, morni
         if not timelines:
             body.append('<p>No channel readings in this period.</p>')
         body.extend(heatmap(grid, trimmed=grid['dongle'] in trimmed) for grid in timelines)
-    else:
+    elif not ambient:
         body.append(f'<p>{NO_ROWS}.</p><p>{NO_ROWS_HELP}</p>')
+    if ambient:
+        body.append(f'<h2>{radio_ambient.TITLE}</h2><p>{radio_ambient.EXPLANATION}</p>')
+    body.append(scan_guide(anonymous))
+    body.extend(map(heatmap, ambient))
     if details is not None or split_error:
         body.append('<details><summary>Advanced · Suggested radio channels</summary>'
                     + split_section(details, split_error, morning, evening) + '</details>')
-    body.extend(['<section><h2>Receiver history and timing problems</h2>',
-                 table(('Receiver', 'Day reporting windows', 'Days', 'Evening reporting windows', 'Evenings', 'Sync windows',
-                        'Timing interruptions', 'Timing interruptions per monitored hour', 'Cycle restarts'), coverage),
-                 '</section><section><h2>Tracker links</h2>',
-                 table(('Receiver', 'Slot', 'Windows', 'Mean failed radio exchanges', 'Peak failed radio exchanges', 'Signal at receiver / tracker (dBm)',
-                        'Mean repeater share (windows)'), links),
-                 '</section><section><h2>Sync and repeaters</h2>',
-                 table(('Receiver', 'Sync windows', 'Timing interruptions', 'Cycle restarts', 'Repeater events',
-                        'Repeater masks'), sync), '</section></main></body></html>'])
+    if not ambient or clocks or links or sync:
+        body.extend([
+            '<section><h2>Receiver history and timing problems</h2>',
+            table(('Receiver', 'Day reporting windows', 'Days', 'Evening reporting windows', 'Evenings', 'Sync windows',
+                   'Timing interruptions', 'Timing interruptions per monitored hour', 'Cycle restarts'), coverage),
+            '</section><section><h2>Tracker links</h2>',
+            table(('Receiver', 'Slot', 'Windows', 'Mean failed radio exchanges', 'Peak failed radio exchanges',
+                   'Signal at receiver / tracker (dBm)', 'Mean repeater share (windows)'), links),
+            '</section><section><h2>Sync and repeaters</h2>',
+            table(('Receiver', 'Sync windows', 'Timing interruptions', 'Cycle restarts', 'Repeater events',
+                   'Repeater masks'), sync), '</section>'])
+    body.append('</main></body></html>')
     from .glossary import annotate
 
     contents = annotate('\n'.join(body)), json.dumps(data, allow_nan=False)
