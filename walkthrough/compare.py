@@ -11,17 +11,25 @@ import sys
 
 import numpy as np
 
-from . import anonymize, catalog, extract, inventory, replay, report, saved
-from .body_roles import ROLES
+from . import anonymize, catalog, extract, inventory, loss_map, replay, report, saved, verdicts
+from .body_roles import ROLES, placement
 from .safe_tree import TemporaryFolder, make_dir
 
 
 MIN_POSE_S = 60
+MAX_LENGTH_RATIO = 1.1
 
 
 def role(row):
-    name = row.get('confirmed_role') or row.get('guess')
-    return name if name in ROLES else 'unknown'
+    return placement(row.get('confirmed_role') or row.get('guess'))
+
+
+def matching_placements(a, b):
+    """The whole setup must match, including trackers outside the selected pair."""
+    first, second = ({device: role(row) for device, row in side[0]['devices'].items()} for side in (a, b))
+    positions = set(first.values())
+    return (first == second and len(positions) == len(first)
+            and positions.isdisjoint({'unknown', 'foot', 'hand', 'knee', 'elbow'}))
 
 
 def pairs(left, right, mappings, roles):
@@ -54,7 +62,7 @@ def mapped_bases(data):
 
 def stations(data):
     names = set(mapped_bases(data))
-    section = data[4]['replay'] or {}
+    section = data[4].get('replay') or {}
     names.update(section.get('rejections', {}).get('bases', {}))
     names.update(p['base'] for p in data[3]['pairs'] if p.get('base'))
     return names
@@ -64,10 +72,14 @@ def physical_id(name):
     return re.fullmatch(r'LHB-[0-9a-fA-F]{8}', name) and name != 'LHB-00000000'
 
 
-def base_pairs(a, b, identified):
+def private_maps(a, b):
+    return not any(side[i].get('anonymized') for side in (a, b) for i in (0, 2))
+
+
+def base_pairs(a, b):
     left, right = stations(a), stations(b)
     # A shared channel or anonymous display name never identifies physical hardware.
-    common = {s for s in left & right if identified and physical_id(s)}
+    common = set(filter(physical_id, left & right)) if private_maps(a, b) else set()
     return ([(s, s) for s in sorted(common)] + [(s, None) for s in sorted(left - common)]
             + [(None, s) for s in sorted(right - common)])
 
@@ -93,8 +105,8 @@ def rounded_pose(row):
 def room_signature(a, b):
     """Compare parsed stations only. Return evidence categories, never station identifiers."""
     first, second = mapped_bases(a), mapped_bases(b)
-    identified = all(bases and not side[0].get('anonymized') and not side[2].get('anonymized')
-                     and all(map(physical_id, bases)) for side, bases in ((a, first), (b, second)))
+    private = private_maps(a, b)
+    identified = private and all(bases and all(map(physical_id, bases)) for bases in (first, second))
     unknown = []
     differences = []
 
@@ -102,6 +114,8 @@ def room_signature(a, b):
         if not bases:
             unknown.append(f'{label} has no usable map stations.')
             return {}
+        if private and not all(map(physical_id, bases)):
+            unknown.append(f'{label} has unidentified base stations.')
         measured = [row.get('channel') for row in bases.values()]
         counts = Counter(c for c in measured if type(c) is int and 1 <= c <= 16)
         rows = {}
@@ -120,8 +134,19 @@ def room_signature(a, b):
     if left and right:
         if len(left) != len(right):
             differences.append('base count')
-        if identified and left.keys() != right.keys():
-            differences.append('IDs')
+        common = set()
+        if private:
+            known_a, known_b = (set(filter(physical_id, rows)) for rows in (left, right))
+            common = known_a & known_b
+            # An unreadable ID alone does not prove a replacement. Keep any known
+            # swaps at the same measured position, even with a third unknown base.
+            def assignments_by_id(rows, ids):
+                return {rows[k]: k for k in ids if None not in rows[k]}
+
+            a_ids, b_ids = assignments_by_id(left, known_a), assignments_by_id(right, known_b)
+            if (len(known_a | known_b) > min(len(left), len(right))
+                    or any(a_ids[p] != b_ids[p] for p in a_ids.keys() & b_ids.keys())):
+                differences.append('IDs')
 
         def changed(index):
             # A missing measurement cannot cancel a difference on another base.
@@ -129,9 +154,8 @@ def room_signature(a, b):
             y = Counter(row[index] for row in right.values())
             if None not in x and None not in y and x != y:
                 return True
-            return identified and any(left[k][index] != right[k][index]
-                                      and None not in (left[k][index], right[k][index])
-                                      for k in left.keys() & right.keys())
+            return any(left[k][index] != right[k][index] and None not in (left[k][index], right[k][index])
+                       for k in common)
 
         # Without IDs, a swap across unchanged poses is still a channel change.
         # Exclude a pose if any station there lacks a measured channel.
@@ -152,38 +176,102 @@ def room_signature(a, b):
     return dict(status=status, differences=differences, unknown=unknown, uses_ids=identified)
 
 
+def pose_seconds(data, name):
+    value = (data[0]['devices'][name].get('evidence') or {}).get('pose_s')
+    return value if verdicts._valid(value) else None
+
+
 def metrics(data, name):
-    body, radio, _, planes, driver = data
-    seconds = body['devices'][name]['evidence']['pose_s']
-    minutes = seconds / 60
+    _, radio, _, planes, driver = data
+    seconds = pose_seconds(data, name)
+    minutes = seconds / 60 if seconds is not None else None
     wireless = radio['devices'].get(name, {})
-    section = driver['replay']
-    losses = [row for row in section['losses'] if row['device'] == name] if section else []
-    tracked = section and any(row['device'] == name and row['kind'] == 'tracking' for row in section['timeline'])
+    section = driver.get('replay') or {}
+    losses = [row for row in section.get('losses') or [] if row['device'] == name]
+    tracked = isinstance(section.get('losses'), list) and any(
+        row['device'] == name and row['kind'] == 'tracking' for row in section.get('timeline') or [])
     durations = [row['duration_s'] for row in losses]
     total = sum(durations) if tracked and None not in durations else None
     assessed = [p for p in planes['pairs'] if p['device'] == name and p['verdict'] is not None]
     count = len(losses) if tracked else None
-    missing = wireless.get('missing')
+    measured = wireless.get('motion_measured', True) is True
+    missing = wireless.get('missing') if measured else None
+    missing_pct = loss_map.percentage(wireless.get('missing_pct')) if measured else None
     return dict(pose_minutes=minutes, missing_samples=missing,
                 expected_samples=wireless['received'] + missing if missing is not None else None,
-                missing_pct=wireless.get('missing_pct'), losses=count, loss_seconds=total,
+                missing_pct=missing_pct, losses=count, loss_seconds=total,
                 losses_per_pose_minute=count / minutes if tracked and minutes else None,
                 loss_seconds_per_pose_minute=total / minutes if total is not None and minutes else None,
                 assessed_pairs=len(assessed),
                 plane_split_pairs=sum(p['verdict'] == 'plane_split' for p in assessed) if assessed else None)
 
 
+def receiver_windows(data, device):
+    """The saved average can include a partial window from before recording started."""
+    row = data[1]['devices'].get(device) or {}
+    radio = row.get('radio_exchange')
+    width = loss_map.RADIO_WINDOW
+    if not isinstance(radio, dict) or radio.get('window_s') != width or not isinstance(radio.get('windows'), list):
+        return []
+    full = []
+    for window in radio['windows']:
+        if not isinstance(window, dict):
+            return []
+        start, end = window.get('start_s'), window.get('end_s')
+        loss = loss_map.percentage(window.get('loss_pct'))
+        pose = window.get('pose_s')
+        if (not verdicts._number(start) or not verdicts._valid(end)
+                or not math.isclose(end - start, width, abs_tol=1e-6) or end > data[1]['duration_s']):
+            return []
+        if start < 0:
+            continue
+        if loss is None or not verdicts._valid(pose) or not width / 2 <= pose <= width:
+            return []
+        full.append((start, loss))
+    full.sort()
+    if any(y[0] - x[0] < .9 * width for x, y in zip(full, full[1:])):
+        return []
+    return full
+
+
+def receiver_rates(a, x, b, y):
+    left, right = receiver_windows(a, x), receiver_windows(b, y)
+    # Require the same parts of the routine, allowing 10% of a window for timing jitter.
+    if (not left or len(left) != len(right)
+            or any(abs(t - u) > .1 * loss_map.RADIO_WINDOW for (t, _), (u, _) in zip(left, right))):
+        return None, None
+    return tuple(sum(loss for _, loss in windows) / len(windows) for windows in (left, right))
+
+
+def measured_passes(data, row):
+    minimum = data[2].get('minimum_expected')
+    return (type(minimum) is int and minimum > 0 and verdicts.measured_passes(row)
+            and row['adjusted_expected'] >= minimum)
+
+
+def coverage_rating(data):
+    """A whole-room rating needs one usable row per tracker at every station."""
+    devices = data[0]['devices'].keys()
+    if not data[3]['pairs']:
+        return verdicts.UNKNOWN
+    for base in mapped_bases(data).values():
+        rows = base.get('devices')
+        if (not isinstance(rows, list) or len(rows) != len(devices)
+                or not all(measured_passes(data, row) for row in rows)
+                or {row.get('device') for row in rows} != devices):
+            return verdicts.UNKNOWN
+    return verdicts.coverage(data[2], supported=True, paired=True).rating
+
+
 def base_metrics(data, name, station):
-    section = data[4]['replay']
-    rejections = section and section['rejections']
+    rejections = (data[4].get('replay') or {}).get('rejections')
     runs = None
     if station and rejections and rejections['counts_match']:
         runs = sum(g['count'] for g in rejections['groups'] if g['base'] == station and g['device'] == name)
-    rows = mapped_bases(data).get(station, {}).get('devices', [])
-    row = next((r for r in rows if r['device'] == name), {})
+    rows = mapped_bases(data).get(station, {}).get('devices') or []
+    row = next((r for r in rows if isinstance(r, dict) and r.get('device') == name), {})
     expected, seen = row.get('adjusted_expected'), row.get('adjusted_seen')
-    coverage = report.pct(seen, expected) if expected and expected >= data[2]['minimum_expected'] else None
+    coverage = report.pct(seen, expected) if measured_passes(data, row) else None
     return dict(rejection_runs=runs, adjusted_seen=seen, adjusted_expected=expected, coverage_pct=coverage)
 
 
@@ -208,29 +296,31 @@ def analyze(a, b, mappings=(), roles=()):
     warnings, reasons = [], []
     room_notes = [f"Room: {room['status']}.", *room['unknown']]
     if not room['uses_ids']:
-        room_notes.append('Physical base identity is unknown. Only measured channels and poses are compared.')
+        room_notes.append('Physical base identity is unknown for one or more stations. Unidentified stations stay separate.')
     if any((side[0].get('inputs') or {}).get('current_room') for side in (a, b)):
         room_notes.append('Current saved room used. Verify the capture pairing.')
     if room['status'] == 'differs':
         reasons.append('Room conditions differ.')
         warnings.append('Room change: ' + ', '.join(room['differences']) + '.')
     keys = [catalog.input_hash(side[0], 'recording') for side in (a, b)]
-    if keys[0] and keys[0] == keys[1]:
+    duplicate = keys[0] and keys[0] == keys[1]
+    if duplicate:
         reasons.append('Both reports use the same recording.')
     elif a[0].get('session_id') and a[0]['session_id'] == b[0].get('session_id'):
+        duplicate = True
         # Same tracked positions, whatever the file bytes (a recompressed or renamed copy).
         reasons.append('Identical tracked paths. Cannot establish independent recordings.')
     builds = [(side[0].get('inputs') or {}).get('build') for side in (a, b)]
     if all(builds) and builds[0] != builds[1]:
         warnings.append('Recorded builds differ.')
-    stations_ab = base_pairs(a, b, room['uses_ids'])
+    stations_ab = base_pairs(a, b)
     rows = []
     for index, (x, y, name) in enumerate(matched, 1):
         values = deltas(metrics(a, x), metrics(b, y))
         if name == 'unknown':
             reasons.append('Role unknown or inconsistent across devices.')
-        if min(values['pose_minutes'][k] for k in ('a', 'b')) < MIN_POSE_S / 60:
-            reasons.append(f'Less than {MIN_POSE_S} seconds of pose exposure on a matched device.')
+        if any((pose_seconds(side, device) or 0) < MIN_POSE_S for side, device in ((a, x), (b, y))):
+            reasons.append(f'Missing or less than {MIN_POSE_S} seconds of pose exposure on a matched device.')
         if values['losses']['delta'] is None:
             reasons.append('Missing replay tracking evidence.')
         bases = []
@@ -243,13 +333,104 @@ def analyze(a, b, mappings=(), roles=()):
     # source labels, map hashes, paths, recording titles, timestamps, or private prose.
     totals = {}
     for row in rows:
-        if row['role'] != 'unknown':
+        if row['role'] != 'unknown' and row['metrics']['pose_minutes']['delta'] is not None:
             total = totals.setdefault(row['role'], dict(a=0, b=0, delta=0))
             for key in total:
                 total[key] = round(total[key] + row['metrics']['pose_minutes'][key], 6)
-    result = dict(verdict='inconclusive' if reasons else 'descriptive', warnings=warnings,
-                  room=room, room_notes=room_notes, role_minutes=totals, reasons=list(dict.fromkeys(reasons)), pairs=rows)
+    result = dict(warnings=warnings, room=room, room_notes=room_notes, role_minutes=totals, pairs=rows)
+    result['summary'] = _summary(a, b, matched, result, duplicate)
+    result['reasons'] = list(dict.fromkeys(reasons)) or result['summary']['caveats']
+    result['verdict'] = 'inconclusive' if result['reasons'] else 'descriptive'
     return anonymize.apply(None, {}, data=result)
+
+
+def _caveats(a, b, matched, result, duplicate):
+    """Use fixed copy and validated measurements only. Never pass through report headlines."""
+    reasons = []
+    duration = [side[1].get('duration_s') for side in (a, b)]
+    if not all(verdicts._valid(t) and t >= MIN_POSE_S for t in duration):
+        reasons.append('Recording length is missing or too short. Record at least a minute each time.')
+    elif max(duration) > MAX_LENGTH_RATIO * min(duration):
+        lengths = ' and '.join(report.recording_time(t) for t in duration)
+        reasons.append(f'The recordings have different lengths ({lengths}). Repeat for about the same time.')
+    room = result['room']
+    fallback = any((side[0].get('inputs') or {}).get('current_room') for side in (a, b))
+    if room['status'] == 'differs':
+        reasons.append('The room map changed. Use the same station setup and matching maps.')
+    elif room['status'] == 'unknown' or not room['uses_ids'] or fallback:
+        reasons.append('We cannot verify the room map. Use the original map from each recording.')
+    if duplicate:
+        reasons.append('These look like two copies of one recording. Choose a separate repeat.')
+    if any(side[0].get('anonymized') for side in (a, b)):
+        reasons.append('Anonymous labels cannot verify the same trackers. Compare the private originals.')
+    elif a[0]['devices'].keys() != b[0]['devices'].keys() or any(x != y for x, y, _ in matched):
+        reasons.append('The trackers differ. Use the same trackers and select the same device both times.')
+    elif not matching_placements(a, b):
+        reasons.append('Tracker placements differ or are unclear. Check every tracker, including left and right.')
+    for x, y, _ in matched:
+        exposure = [pose_seconds(a, x), pose_seconds(b, y)]
+        if any(t is None or t < MIN_POSE_S for t in exposure):
+            reasons.append(f'Too little tracking time. Record at least {MIN_POSE_S} seconds of tracked movement each time.')
+            break
+        if (max(exposure) > MAX_LENGTH_RATIO * min(exposure)
+                or any(verdicts._valid(d) and t > round(d, 1) for t, d in zip(exposure, duration))):
+            reasons.append('Tracking time differs too much or exceeds the recording. Repeat with steady tracking.')
+            break
+    if any(event.get('kind') == 'disconnected' or event.get('disconnected_s') is not None
+           for side in (a, b) for field in ('timeline', 'losses')
+           for event in (side[4].get('replay') or {}).get(field) or []):
+        reasons.append('A device disconnected. Keep all trackers connected throughout both recordings.')
+    if (any(row['metrics']['losses']['delta'] is None for row in result['pairs'])
+            or any(verdicts.tracking(side[4].get('replay')).rating == verdicts.UNKNOWN for side in (a, b))):
+        reasons.append('Tracking evidence is incomplete. Start with steady tracking and record through recovery.')
+    return reasons
+
+
+def _summary(a, b, matched, result, duplicate):
+    reasons = _caveats(a, b, matched, result, duplicate)
+    if reasons:
+        return dict(caveats=reasons, checks=[])
+
+    checks = []
+
+    def add(label, before, after, unit='', *, ratings=False):
+        if ratings:
+            order = [verdicts.GOOD, verdicts.CHECK, verdicts.PROBLEM]
+            valid = before in order and after in order
+            if valid:
+                delta = order.index(after) - order.index(before)
+                values = f'{before} -> {after}'
+        else:
+            valid = all(verdicts._valid(n) and (unit != '%' or n <= 100) for n in (before, after))
+            if valid:
+                left, right = (f'{n:.3g}' for n in (before, after))
+                delta = float(right) - float(left)
+                values = f'{left}{unit} -> {right}{unit}'
+        if valid:
+            change = 'better' if delta < 0 else 'worse' if delta > 0 else 'same'
+            line = f'{label}: {values}, {change}'
+        else:
+            change = 'not comparable'
+            reason = 'recovery time unknown' if unit == ' s' else 'missing readings'
+            line = f'{label}: not comparable ({reason})'
+        checks.append(dict(change=change, headline=line))
+
+    for pair, (x, y, name) in zip(result['pairs'], matched):
+        subject = name.capitalize()
+        values = pair['metrics']
+        fields = [('losses_per_pose_minute', 'interruptions per tracked minute', ''),
+                  ('loss_seconds_per_pose_minute', 'time without tracking per tracked minute', ' s'),
+                  ('missing_pct', 'missing motion samples', '%')]
+        for key, label, unit in fields:
+            item = values[key]
+            add(f'{subject} {label}', item['a'], item['b'], unit)
+        add(f'{subject} failed radio exchanges', *receiver_rates(a, x, b, y), '%')
+    add('Room coverage', coverage_rating(a), coverage_rating(b), ratings=True)
+    add('Tracker placements', *(verdicts.trackers(s[0]).rating for s in (a, b)), ratings=True)
+    return dict(caveats=[], checks=checks)
+
+
+REPEAT = 'Repeat the same routine with just one change. Two recordings alone cannot tell you the cause.'
 
 
 def render(data):
@@ -264,7 +445,16 @@ def render(data):
         return [[labels.get(key, key.replace('_', ' ')), *(value(metric[k]) for k in ('a', 'b', 'delta'))]
                 for key, metric in metrics.items()]
 
-    parts = [f"<h2>{escape(data['verdict'].title())}</h2>"]
+    parts = ['<h2>Did my change help?</h2>']
+    summary = data['summary']
+    if summary['caveats']:
+        parts.append('<h3>Not comparable yet</h3>')
+        parts.extend(f'<p class="warn">{escape(line)}</p>' for line in summary['caveats'])
+    else:
+        parts.append('<p>Before (A) and after (B)</p>')
+        parts.extend(f"<p><strong>{escape(row['headline'])}</strong></p>" for row in summary['checks'])
+    parts.append(f'<p>{REPEAT}</p>')
+    parts.append(f"<details><summary>Detailed measurements</summary><h2>{escape(data['verdict'].title())}</h2>")
     parts.extend(f'<p>{escape(line)}</p>' for line in data['room_notes'])
     parts.extend(f'<p class="warn">{escape(line)}</p>' for line in data['warnings'] + data['reasons'])
     parts.append('<p>B minus A, in confirmed pair order. Percent changes are percentage points. '
@@ -279,6 +469,7 @@ def render(data):
         parts.append(report.table(['Station', 'In', *head],
                                   [[base['base'], base['side'], *row] for base in pair['bases']
                                    for row in rows(base['metrics'])]))
+    parts.append('</details>')
     return report.html_page('Compare sessions', 'A and B', ''.join(parts))
 
 
@@ -334,6 +525,10 @@ def run(args):
     with ExitStack() as stack:
         a, b = [load_session(path, linked, args.lhtool, stack, args.anonymize, args.no_cache, args.replay_priority)
                 for path, linked in ((args.a, args.report_a), (args.b, args.report_b))]
+        if args.catalog:
+            entries = catalog.read(args.catalog)
+            for body, *_ in (a, b):
+                catalog.apply_roles(body, entries)
         data = analyze(a, b, args.map, args.confirm_role)
         for note in data['room_notes']:
             print(note)
@@ -352,6 +547,7 @@ def add_command(commands):
     parser.add_argument('--confirm-role', action='append', default=[], metavar='ROLE')
     for side in ('a', 'b'):
         parser.add_argument('--report-' + side, type=Path, help='reuse a matching private report for this zip')
+    parser.add_argument('--catalog', type=Path, help='apply confirmed placements from this private library')
     parser.add_argument('--lhtool', type=Path)
     replay.add_priority_argument(parser)
     parser.add_argument('--out', type=Path, default=Path('comparison'), help='new folder (default: comparison)')

@@ -2,6 +2,20 @@
 
 Use a private catalog to connect a closed recording to its room map and reports. Nothing runs on a schedule. These commands work locally and leave the recording and zip unchanged.
 
+## Did my change help?
+
+1. Pick **Try this test** on Overview, Room map, Trackers, Wireless or Reflections. Record two minutes of a routine that includes the problem move.
+2. Open the recording. On **Trackers**, check what you wore. Choose a tracker and its placement, then **Save placement privately**. This adds the recording to your library too. If all placements look right, you can just choose **Did my change help?** on Home and **Add open recording to library**.
+3. Change one thing. Repeat the movement for the same time with the same trackers and map. Open the second recording and add it too.
+4. On **Compare sessions**, choose **Use as Before** and **Use as After** on the recording cards. The number on each card matches the report selector. Check both tracker IDs and body parts, then choose **Confirm pair and compare**.
+5. Read the changes at the top. The first two lines show interruptions and seconds without tracking per tracked minute. Check both because fewer interruptions can still mean longer gaps. Repeat the test to see if the pattern holds.
+
+The cards rate tracking and wireless for the whole recording. The comparison shows the selected tracker's tracking rates, missing motion samples and failed radio exchanges. Open **Detailed measurements** for totals. Coverage and placement ratings cover the whole setup. Coverage needs usable light counts for every tracker at every station in both recordings. A missing measurement leaves that check **not comparable**.
+
+**Not comparable yet** means the recordings cannot support a fair comparison. Use distinct recordings and the original room maps with identifiable stations. Check every tracker's placement, including left and right. Keep the trackers connected and record at least one minute of tracked movement on each selected tracker. Compare runs with similar recording lengths and tracking times. For each of these measures, the longer time can exceed the shorter by up to 10%. A change alone cannot establish a cause.
+
+**Private placements** are tied to the recording hash. The library keeps confirmations separately from guesses. A correction applies to comparisons immediately. If the open report still shows earlier placements, **Save a copy** requires an updated report. Choose **Build report with saved placements**, then return to **Save a copy**. Earlier reports stay unchanged. After restarting the app, open the library before opening the recording to reuse the placements. Reports still follow your saved analysis and replay speed settings. Use `--catalog library` with `run` or `compare` to use these placements from the command line. Shared copies use anonymous devices and standard body roles. Anonymous mode hides the private library.
+
 ## Start a catalog
 
 Run the examples from the Walkthrough source folder. Substitute your own filenames. Leave out `--report` if you have yet to [build a report](../README.md#run-one-report).
@@ -19,7 +33,7 @@ Walkthrough checks the destination folder, its parents and its contents before w
 
 Use a unique hash prefix from the list in place of `a1b2c3`. The private file is `library\sessions.json`. Without `--catalog`, the catalog commands use `%LOCALAPPDATA%\Walkthrough\Reports\catalog`. Keep that folder private. It contains local paths, hashes and measurements. Use `catalog list --anonymize` or `catalog show a1b2c3 --anonymize` for a summary that omits paths and identifiers. It names devices by a letter per session and their body role (`session 1 device A`, `right knee`), never by tracker number, because tracker numbers in an anonymized report come from that report alone.
 
-The catalog uses `walkthrough.catalog` version 2. Each writer reads the latest version under an exclusive lock and replaces the file in one step. The lock file `.sessions.lock` stays in the folder, and the lock ends with the process that holds it. Retry if another program locks the catalog. Walkthrough leaves foreign files, older versions, duplicate keys and unknown fields untouched. To rebuild, choose a fresh folder and re-add the recordings and their reports. Keep the old folder intact.
+The catalog uses `walkthrough.catalog` version 2. The optional `confirmed_roles` field maps private device IDs to body roles per recording. Catalogs without that field still load. Older apps that reject unknown fields will need an update to open a library with confirmations. Each writer reads the latest version under an exclusive lock and replaces the file in one step. The lock file `.sessions.lock` stays in the folder, and the lock ends with the process that holds it. Retry if another program locks the catalog. Walkthrough leaves foreign files, older versions, duplicate keys and unknown fields untouched. To rebuild, choose a fresh folder and re-add the recordings and their reports. Keep the old folder intact.
 
 Listing, viewing and comparing never run these placement checks. They work even if the catalog folder is no longer a safe place to write. `catalog add` reads its recording and report like replay does: local disks only, with links followed to their local target, which is the path it stores. Stored paths never reserve space. A moved, missing, linked, network or unrecognized file appears as **unverifiable**. Walkthrough skips those paths when counting copies or offering reports to compare. Add a moved recording again at its new location.
 
@@ -31,7 +45,7 @@ Listing, viewing and comparing never run these placement checks. They work even 
 - If the room map is malformed, the catalog keeps the recording and flags the map. Check `map_invalid_reason` under the affected binding in `catalog show`. Each base needs three finite position coordinates and a finite unit quaternion. Check the saved map before replay. A zip that lacks the map file altogether still fails intake.
 - Supply a private report folder with `--report`, or put it beside the source as `SOURCE-walkthrough` using the stem without the extension. The recording hash must match. Walkthrough also checks the original map hash when present. Re-add the source to link a later report. The detail view lists the longest replay loss and the ten-second bin with the most missing samples per affected device. An open loss has no known duration.
 
-In **Sessions**, choose a catalog folder or load the default, then select a recording to inspect its sources and reports. Refresh to check the files again. With two verified reports, pick both devices and confirm the pair. This creates a separate comparison and leaves the catalog unchanged. Anonymous mode hides the private catalog.
+In **Compare sessions**, choose a catalog folder or open the default library. Use **Private file links and recording details** to inspect the sources and reports. Refresh to check the files again. Comparing two verified reports creates a separate comparison and leaves the catalog unchanged.
 
 If a report moves or becomes unavailable, remove its link using the path from `catalog list`. This also clears the intervals from that report. The recording, other links and report files stay intact.
 
@@ -56,10 +70,11 @@ python -m walkthrough compare captures\baseline.zip captures\repeat.zip --report
 - Read `compare.html` or `compare.json`. Both always use fresh aliases in pair order. Add `--anonymize` to hide local console details too. Differences are **B minus A**. Percentage differences are percentage points. Missing values are unknown.
 - Device minutes use the Body page's fresh-pose seconds. Role totals add matched device minutes. Metrics cover the whole session, so use comparable activities and durations.
 - Wireless counts show missing and expected samples. Replay loss counts include open losses. Total duration is unknown if any loss remains open. Loss rates use pose minutes. Rejection runs come only from replay with matching parsed and raw counts. Laser splits count assessed device/base pairs. Base coverage uses adjusted seen and expected sweeps and the report's existing minimum. Unidentified stations remain separate across sessions.
+- The comparison skips partial receiver readings that start before the recording. It averages complete 30-second windows with at least 15 seconds of position data. Both runs need the same number of windows, with matching start times within three seconds and successive starts at least 27 seconds apart. The single-recording average may include partial windows. An unmeasured motion signal stays unknown.
 - Both outputs show the same room result (`room.status` in JSON). **Same** means the parsed station data match. **Differs** lists changes in base count, measured channels, poses or physical IDs. **Unknown** explains missing or ambiguous evidence, including unmeasured or duplicate channels and older reports without rotations. A known difference can still be reported alongside missing evidence.
 - Each station contributes its measured channel and map-frame pose. Position coordinates are rounded to the nearest 0.001 m and rotation matrix entries to the nearest 0.0001. Values in the same rounding bin match. A change of map origin can change the result. Formatting, station order and file hashes have no effect.
-- Only two private reports with physical station IDs can compare those IDs. Otherwise Walkthrough compares channel and pose assignments and keeps station metrics separate. A channel swap across unchanged poses counts as a channel change. A matching anonymous map cannot prove that the same physical hardware was used.
-- Fewer than 60 pose seconds on either side, inconsistent or unknown roles, missing tracking evidence, duplicate recordings or detected room changes make the verdict **inconclusive**. The one-minute minimum is a screening rule. Even a descriptive comparison needs repeats and controls to support a cause.
+- Private reports compare known station IDs even if another ID is missing. Unidentified stations stay separate. A channel swap across unchanged poses counts as a channel change. Matching anonymous maps cannot establish physical identity.
+- The technical verdict is **inconclusive** whenever the summary says **Not comparable yet**. Even a descriptive comparison needs repeats and controls to support a cause.
 
 ## Disk inventory
 

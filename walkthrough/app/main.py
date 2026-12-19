@@ -445,6 +445,7 @@ class App:
         lhtool, reflections = self.lhtool, self.reflections
         no_cache = not self.use_saved
         priority = self.replay_priority
+        library = self.sessions.folder if not self.anonymize and self.sessions and self.sessions.entries else None
         remembered = lhtool is not None and self.lhtool_remembered
 
         def analyze(progress, cancel):
@@ -458,7 +459,7 @@ class App:
             def build(out):
                 return cli.run_all(recording, out, self.anonymize, progress, cancel, lhtool=lhtool,
                                    reflections=reflections, scratch_dir=self.scratch, remembered_lhtool=remembered,
-                                   no_cache=no_cache, replay_priority=priority)
+                                   no_cache=no_cache, replay_priority=priority, placement_catalog=library)
 
             return self._build_report('session-', cancel, build)
 
@@ -530,15 +531,25 @@ class App:
 
     @safety.action('share')
     def _start_share(self, parent):
+        from .sessions import PLACEMENT_NOTICE, pending_placements, placements_changed
+
         if self.result is None or self.busy:
             return
+        if pending_placements(self):
+            self.show_error(PLACEMENT_NOTICE)
+            return
         result = self.result
+        library = self.sessions.folder if not self.anonymize and self.sessions and self.sessions.entries else None
+        body = self.data.body if library and result.source and not result.anonymized else None
 
         def write_share(progress, cancel):
-            from walkthrough import replay
+            from walkthrough import catalog, replay
             from .share import export
 
             replay._scratch_location(self.reports)
+            # A correction may have been saved since the library was opened.
+            if body and placements_changed(body, catalog.read(library)):
+                return 'error', 'Saved placements changed. Refresh the recording library and rebuild before sharing.'
             return 'shared', export(result, parent, self.scratch, progress, cancel)
 
         self._start(write_share, sharing=True, area='share')

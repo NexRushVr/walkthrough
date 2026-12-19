@@ -57,7 +57,9 @@ See [MCP setup, allowed folders and privacy](docs/mcp.md).
 
 ## Keep and compare sessions
 
-Catalog a closed recording or zip from PowerShell without replaying it. Use **Sessions** in the desktop app to browse the catalog and compare linked reports. The tab reads the catalog only when you ask.
+Choose **Did my change help?** on Home. Add the open recording to your private library. Change one thing, repeat the routine for the same length of time and add the second recording. Choose **Before** and **After**, check both placements and confirm the pair. [Compare sessions](docs/sessions.md) explains when the measurements are comparable.
+
+You can also catalog a closed recording or zip from PowerShell without replaying it.
 
 Keep `library\sessions.json` private. It contains local paths and recording hashes. Give the catalog its own folder away from reports, scratch and recordings. These examples use a folder called `library`.
 

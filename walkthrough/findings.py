@@ -322,6 +322,9 @@ def write_index(path, recording, note=None):
                     f'<p>{escape(finding.observation)} <a href="{finding.target}">Show what happened</a></p>'
                     f'<p class="sub"><b>What to try</b> &middot; {escape(finding.test)}</p>'
                     f'<p class="status">{escape(finding.state)}</p></article>')
+    tests = ''.join(f'<details><summary>{escape(name)}</summary><ol>'
+                    + ''.join(f'<li>{escape(step)}</li>' for step in steps)
+                    + '</ol></details>' for name, steps in v.TESTS.items())
     page = f'''{index_header(reports[0])}<style>{STYLE}
 a{{color:var(--blue)}}nav ul{{display:flex;flex-wrap:wrap;gap:8px 24px;padding:0;list-style:none}}
 article{{display:flex;flex-direction:column;gap:6px;border-top:1px solid var(--line);padding:16px 0}}
@@ -337,6 +340,9 @@ dt{{color:var(--muted)}}dd{{font-size:1.4rem;font-weight:600;margin:0}}main{{ove
 </style></head><body><main><header><p class="sub">{escape(recording)}</p></header>
 {annotate(_intro(result, timeline, usable))}{warning}
 <nav aria-label="Analysis pages"><ul>{links}</ul></nav>
+<details><summary>Try this test</summary>
+<p>Keep the same trackers and room map. Open each recording in Walkthrough and choose
+<strong>Did my change help?</strong> on Home to add it to your private library.</p>{tests}</details>
 <details><summary>Details &middot; Other checks and recording information</summary>
 {line}<p>Missing motion samples are gaps in movement data. Failed radio exchanges are reported by the receiver.
 Neither count measures tracking interruptions.</p>{annotate(''.join(rows))}</details>

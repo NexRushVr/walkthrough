@@ -386,9 +386,13 @@ def main(*, priority=lower_priority):
     run(args.cache, args.out)
 
 
-def run(cache, out):
+def run(cache, out, *, entries=None):
     info, arrays = load(cache, 'pos', 'quat', 'kind', 'motion', 'base_pos')
     data = analyze(info, arrays)
+    if entries:
+        from .catalog import apply_roles
+
+        apply_roles(data, entries)
     return write_report(Path(out), 'body_roles', TITLE, data, render(data))
 
 

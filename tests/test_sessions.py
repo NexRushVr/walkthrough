@@ -805,7 +805,7 @@ def test_deltas_roles_exposure_and_unsafe_labels():
     a[4]['replay']['rejections']['groups'].append(dict(device=x, base=STATION, count=3))
     b[2]['bases'][STATION]['devices'][0]['adjusted_seen'] = 240
     result = compare.analyze(a, b, [f'A:{x}=B:{y}'])
-    assert result['verdict'] == 'descriptive'
+    assert result['verdict'] == 'inconclusive' and result['summary']['caveats']
     pair = result['pairs'][0]
     assert pair['role'] == 'left foot' and pair['metrics']['pose_minutes']['a'] == 1.5
     assert result['role_minutes']['left foot']['a'] == 1.5

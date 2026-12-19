@@ -248,6 +248,17 @@ def _facts(facts):
     tips.hint(' '.join(label for label, _ in facts))
 
 
+def _guide(app, name):
+    from walkthrough.verdicts import TESTS
+
+    if name in TESTS and tips.header('Try this test'):
+        for step, line in enumerate(TESTS[name], 1):
+            tips.text(f'{step}. {line}')
+        if not app.anonymize and tips.button('Did my change help?'):
+            app.advanced = True
+            app.navigate('Sessions')
+
+
 def _answer(app, result):
     from walkthrough import role_map
 
@@ -292,6 +303,7 @@ def _answer(app, result):
     if tips.button('Open full report', (176*k, 40*k)):
         app.open_report('index.html')
         app.wake()
+    _guide(app, 'Tracking')
 
 
 def _setup(app):
@@ -456,6 +468,11 @@ def _details(app):
 
 
 def body(app):
+    from .sessions import placement_editor
+
+    placement_editor(app)
+    if app.data is None:  # Rebuilding the report cleared this view.
+        return
     devices = app.data.body['devices']
     if not any(row['evidence']['pose_s'] for row in devices.values()):
         tips.text('Too few known positions to guess where you wore the trackers.')
@@ -807,12 +824,19 @@ def activity(app):
 
 
 def share(app):
+    from .sessions import pending_placements, rebuild_placements
+
     tips.text('Save HTML pages and PNG images on this computer with tracker, station and receiver identifiers replaced.')
     tips.text('The pages still show room geometry and device paths. Review them before sharing.')
     imgui.begin_disabled(app.result is None or app.busy or app.dialog is not None)
-    if tips.button('Save a shareable copy'):
-        app.pick_share_folder()
-    imgui.end_disabled()
+    try:
+        if pending_placements(app):
+            rebuild_placements(app)
+            return
+        if tips.button('Save a shareable copy'):
+            app.pick_share_folder()
+    finally:
+        imgui.end_disabled()
     if app.shared_path:
         imgui.spacing()
         if tips.button('Open export folder'):
@@ -890,4 +914,5 @@ def draw(app):
                 if tips.header('What this means and what to try'):
                     tips.text(check.meaning)
                     tips.text(check.attempt)
+                _guide(app, name)
     TABS[tab](app)

@@ -15,6 +15,7 @@ from uuid import uuid4
 import zipfile
 
 from . import anonymize, extract, inventory, recording, replay, report, saved
+from .body_roles import ROLES
 from .safe_tree import TemporaryFolder
 
 
@@ -164,7 +165,10 @@ def valid_binding(item):
 
 def valid_entry(key, entry):
     return (re.fullmatch('[0-9a-f]{64}', key) and isinstance(entry, dict)
-            and entry.keys() == {'capture_time', 'duration_s', 'map_mismatch', 'devices', 'copies'}
+            and entry.keys() - {'confirmed_roles'} == {'capture_time', 'duration_s', 'map_mismatch', 'devices', 'copies'}
+            and isinstance(entry.get('confirmed_roles', {}), dict)
+            and all(device and isinstance(role, str) and role in ROLES
+                    for device, role in entry.get('confirmed_roles', {}).items())
             and isinstance(entry['capture_time'], (str, type(None)))
             and number(entry.get('duration_s')) and isinstance(entry.get('map_mismatch'), bool)
             and isinstance(entry.get('devices'), list) and all(isinstance(x, str) for x in entry['devices'])
@@ -464,7 +468,17 @@ def intervals(reports, aliases):
     return worst
 
 
-def add(folder, source, *, room=None, report_dir=None, cancel=None):
+def apply_roles(body, entries):
+    """Apply only this recording's private confirmations to a newly built or verified in-memory report."""
+    if body.get('anonymized') or not entries:
+        return
+    key = input_hash(body, 'recording')
+    for device, role in entries.get(key, {}).get('confirmed_roles', {}).items():
+        if device in body['devices'] and role in ROLES:
+            body['devices'][device]['confirmed_role'] = role
+
+
+def add(folder, source, *, room=None, report_dir=None, cancel=None, confirmation=None):
     # Inputs follow the replay intake rules: local disks only, links followed to their local target.
     source = replay._path_key(replay.local_path(source))
     key, metadata, binding, aliases = inspect(source, room, cancel)
@@ -487,6 +501,11 @@ def add(folder, source, *, room=None, report_dir=None, cancel=None):
     with edit(folder) as library:
         duplicate = key in library
         entry = library.setdefault(key, dict(**metadata, copies=[]))
+        if confirmation is not None:
+            device, role = confirmation
+            if not report_dir or device not in report_devices(reports[0]) or device not in aliases or role not in ROLES:
+                raise replay.InputError('Choose a tracker and a placement from this recording.')
+            entry.setdefault('confirmed_roles', {})[device] = role
         copies = entry['copies']
         same = [item for item in copies if all(item[k] == binding[k] for k in ('source', 'map_sha256', 'build'))]
         existing = next((item for item in same if item.get('report') == binding.get('report')), None)
@@ -496,6 +515,12 @@ def add(folder, source, *, room=None, report_dir=None, cancel=None):
             existing.update(binding)
         elif not same or report_dir:
             copies.append(binding)
+        # Interval labels use recording order, independent of the report's own display order.
+        roles = {aliases[d]: role for d, role in entry.get('confirmed_roles', {}).items() if d in aliases}
+        for item in copies:
+            for row in item.get('worst_intervals', []):
+                if row['device'] in roles:
+                    row['role'] = roles[row['device']]
         if not entry['capture_time']:
             entry['capture_time'] = metadata['capture_time']
         entry['map_mismatch'] = len({item['map_sha256'] for item in copies if item['map_sha256']}) > 1
@@ -572,13 +597,16 @@ def copy_status(key, entry, cancel=None):
     return len(verified), stale
 
 
-def status(key, entry, cancel=None):
+def status(key, entry, cancel=None, *, on_report=None):
     count, stale = copy_status(key, entry, cancel)
     reports = {}
     for item in entry['copies']:
         if 'report' in item:
             replay.check_cancel(cancel)
-            reports[item['report']] = linked_report(key, item) is not None
+            linked = linked_report(key, item)
+            reports[item['report']] = linked is not None
+            if linked is not None and on_report:
+                on_report(item['report'], linked)
     return dict(copies=count, stale_sources=stale,
                 unverifiable_reports=[path for path, valid in reports.items() if not valid])
 

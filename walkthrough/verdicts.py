@@ -12,6 +12,41 @@ GOOD, CHECK, PROBLEM, UNKNOWN = 'Good', 'Check', 'Problem', 'Not enough data'
 CARDS = ('Tracking', 'Timeline', 'Room coverage', 'Trackers', 'Wireless', 'Reflections')
 
 
+# Short controlled repeats. Keep the movement and tracker fixed while changing one condition.
+TESTS = {
+    'Tracking': (
+        'Record two minutes of the move that lost tracking. Start and finish with steady tracking.',
+        'Turn to face another direction. Leave the stations and trackers in place.',
+        'Record the same move for two minutes at the same pace.',
+        'Compare interruptions and time without tracking for the affected body part.',
+    ),
+    'Room coverage': (
+        'Record a two-minute route through the weak spot. Keep the tracker in view where you can.',
+        'Move one object that may block the station. Leave the station in place.',
+        'Record the same route, facing the same way, for two minutes.',
+        'Compare coverage for the whole setup. Check interruptions for the same tracker.',
+    ),
+    'Reflections': (
+        'Record two minutes of turns near the suspected shiny surface.',
+        'Cover just that surface with a dull cloth. Keep the play area clear.',
+        'Record the same turns in the same spot for two minutes.',
+        'Compare tracking interruptions. Fewer interruptions alone cannot prove a reflection.',
+    ),
+    'Wireless': (
+        'Record two minutes of the problem move. Include receiver logs for both recordings if available.',
+        'Move just the receiver into clearer view of the tracker.',
+        'Record the same move in the same spot for two minutes.',
+        'Compare failed radio exchanges and missing motion samples separately. Check interruptions too.',
+    ),
+    'Trackers': (
+        'Record two minutes of steps and turns. Check which tracker is on each foot.',
+        'Secure one loose strap without moving the tracker to a different body part.',
+        'Repeat the same steps and turns for two minutes. Confirm both placements.',
+        'Compare interruptions for the tracker on that strap.',
+    ),
+}
+
+
 @dataclass(frozen=True)
 class Verdict:
     rating: str

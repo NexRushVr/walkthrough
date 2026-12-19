@@ -105,8 +105,9 @@ def pack_paths(info, arrays, bases, roles):
                     previous = run[index]
                 segments[-1].extend(observed[index].round(3).tolist())
         role = obj(devices.get(serial))
-        paths.append({'id': serial, 'role': role.get('guess') or 'Unassigned',
-                      'confidence': number(role.get('confidence')), 'samples': len(selected),
+        paths.append({'id': serial, 'role': role.get('confirmed_role') or role.get('guess') or 'Unassigned',
+                      'confidence': None if role.get('confirmed_role') else number(role.get('confidence')),
+                      'samples': len(selected),
                       'segments': segments})
     return paths, extents
 

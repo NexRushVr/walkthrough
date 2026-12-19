@@ -94,9 +94,9 @@ def _check_output(out):
 
 
 def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, stdout=None, current_log=None,
-                    anonymize=False, demo_route=None, pre_roll=timeline.PRE, post_roll=timeline.POST):
+                    anonymize=False, demo_route=None, pre_roll=timeline.PRE, post_roll=timeline.POST, entries=None):
     stage('Analyzing body roles', 0.70)
-    body_roles.run(cache, staged)
+    body_roles.run(cache, staged, entries=entries)
     stage('Analyzing wireless loss', 0.76)
     if log is not None and log.suffix.lower() == '.gz':
         loss_path = loss_map.run(demo_route or cache, staged, log)
@@ -160,7 +160,7 @@ def progress_label(stage):
 def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
             lhtool=None, keep_scratch=False, reflections=None, scratch_dir=None, room=None,
             pre_roll=timeline.PRE, post_roll=timeline.POST, remembered_lhtool=False,
-            no_cache=False, cache_root=None, replay_priority='normal') -> RunResult:
+            no_cache=False, cache_root=None, replay_priority='normal', placement_catalog=None) -> RunResult:
     """Build reports offline. Call on_progress(stage, fraction) from the caller's thread.
 
     A true result from cancel() stops replay or prevents publication at the next stage.
@@ -172,6 +172,7 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
         replay.check_cancel(cancel)
 
     timeline.check_buffer(pre_roll, post_roll)
+    entries = catalog.read(placement_catalog) if placement_catalog else None
     stage('Opening recording', 0.0)
     source = inputs
     out = replay._scratch_location(out)
@@ -195,7 +196,8 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
             print(f'Wrote {cache}', flush=True)
         staged = safe_tree.make_dir(scratch / 'pages')
         mapping = _render_reports(cache, staged, inputs.driver_log, reflections, stage, inputs=inputs,
-                                  stdout=result.stdout, anonymize=anonymize, pre_roll=pre_roll, post_roll=post_roll)
+                                  stdout=result.stdout, anonymize=anonymize, pre_roll=pre_roll, post_roll=post_roll,
+                                  entries=entries)
         if anonymize:
             stage('Replacing identifiers', 0.95)
             shared_recording = 'Shared session'
@@ -245,6 +247,7 @@ def main(argv=None):
     run = commands.add_parser('run', help='build offline room and tracking reports')
     run.add_argument('source', type=Path, metavar='recording|bug-report.zip')
     run.add_argument('--out', type=Path, metavar='DIR', help='report directory (default: SOURCE-walkthrough)')
+    run.add_argument('--catalog', type=Path, help='apply confirmed placements from this private library')
     run.add_argument('--lhtool', type=Path, metavar='PATH', help='path to lhtool.exe from an openhouse release')
     replay.add_priority_argument(run)
     run.add_argument('--room', type=Path, help='matching roommap.json for a loose recording')
@@ -297,7 +300,7 @@ def main(argv=None):
             result = run_all(args.source, out, args.anonymize, progress, lhtool=args.lhtool, room=args.room,
                              keep_scratch=args.keep_scratch, reflections=args.reflections, scratch_dir=args.scratch_dir,
                              pre_roll=args.pre_roll, post_roll=args.post_roll, no_cache=args.no_cache,
-                             replay_priority=args.replay_priority)
+                             replay_priority=args.replay_priority, placement_catalog=args.catalog)
     except KeyboardInterrupt:
         print('walkthrough: Cancelled.', file=sys.stderr)
         return 130

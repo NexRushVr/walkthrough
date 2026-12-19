@@ -246,8 +246,17 @@ def draw(app):
     cards = data.cards if data else {}
     priority = v.first(cards) if cards else None
     imgui.push_font(theme.emphasis(True))
-    imgui.text_wrapped('What would you like to do?')
+    heading = 'What would you like to do?'
+    heading_width = imgui.calc_text_size(heading).x
+    imgui.text_wrapped(heading)
     imgui.pop_font()
+    if not app.anonymize:
+        button_width = min(width, 205*k)
+        if heading_width + gap + button_width <= width:
+            imgui.same_line(imgui.get_cursor_pos_x() + width - button_width)
+        if tips.button('Did my change help?', (button_width, 34*k)):
+            app.advanced = True
+            app.navigate('Sessions')
     imgui.dummy((1, 8*k))
     columns = 2 if width >= 692*k else 1
     for i in range(2):
