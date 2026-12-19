@@ -290,3 +290,66 @@ def test_every_estimate_says_how_many_channels_were_measured(cli, tmp_path, caps
     data = json.loads((out / 'radio_history.json').read_bytes())
     assert 'Suggested channels' in html and 'of 5 channels measured)' in html and 'OHDG-' not in html
     assert 'of 5 channels measured)' in data['split']['day']['receivers']['Receiver A']['current_estimate']
+
+
+def hand_split(serials=(A, B)):
+    """A day split in which the first receiver's own estimate gets worse and the second gains more."""
+    first, second = serials
+    day = {first: dict(current=[2404, 2409, 2414, 2424, 2449], current_pct=1.0, current_measured=3,
+                       observed_pct=1.2, windows=40, proposed=[2419, 2429, 2434, 2439, 2444], proposed_pct=2.5,
+                       proposed_measured=3),
+           second: dict(current=[2419, 2429, 2434, 2439, 2444], current_pct=9.0, current_measured=3,
+                        observed_pct=8.0, windows=40, proposed=[2404, 2409, 2414, 2424, 2449], proposed_pct=1.0,
+                        proposed_measured=3)}
+    current = {serial: row['current'] for serial, row in day.items()}
+    return dict(reasons=dict(day=None, evening='No readings in this period.'), day=day, evening={}, current=current)
+
+
+def test_split_says_in_words_when_a_receiver_gets_worse(cli):
+    from datetime import time
+    from walkthrough import radio_cli, radio_page
+
+    split = hand_split()
+    text = '\n'.join(radio_cli.suggestion_lines(split, {A: 'Receiver A', B: 'Receiver B'}, time(6), time(20)))
+    assert 'Receiver A gets worse: its estimated loss goes from 1.00% to 2.50%' in text
+    assert 'Receiver B gets worse' not in text
+    assert 'best three channels of each home' in text
+    page = radio_page.split_section(radio_page.split_details(split, {A: 'Receiver A', B: 'Receiver B'}), None,
+                                    time(6), time(20))
+    assert 'Receiver A gets worse: its estimated loss goes from 1.00% to 2.50%' in page
+
+
+def test_split_never_shows_a_serial_its_names_lack(cli):
+    from datetime import time
+    from walkthrough import radio_cli, radio_page
+
+    names = {A: 'Receiver A'}  # anonymous names for the readings; B came from the settings file only
+    details = radio_page.split_details(hand_split(), names)
+    shown = json.dumps(details) + radio_page.split_section(details, None, time(6), time(20))
+    shown += '\n'.join(radio_cli.suggestion_lines(hand_split(), names, time(6), time(20)))
+    assert B not in shown and 'Receiver A' in shown
+
+
+def test_split_notes_follow_the_scoring_mode_and_the_measured_total(cli):
+    from datetime import time
+    from walkthrough import radio_cli, radio_page
+
+    # One receiver whose best channels are excluded: its only possible move raises its loss, so the total
+    # rises too. The note gives the measured change and claims nothing else.
+    split = hand_split()
+    del split['day'][B]
+    split['day'][A]['proposed_pct'] = 7.0
+    split['current'] = {A: split['current'][A]}
+    names = {A: 'Receiver A'}
+    text = '\n'.join(radio_cli.suggestion_lines(split, names, time(6), time(20)))
+    page = radio_page.split_section(radio_page.split_details(split, names), None, time(6), time(20))
+    for shown in (text, page):
+        assert 'Receiver A gets worse: its estimated loss goes from 1.00% to 7.00%' in shown
+        assert 'estimated total over these receivers goes from 1.00% to 7.00%' in shown
+        assert 'lowers' not in shown
+    # With manual channels locked, every channel of a home counts, not the best three.
+    split['locked'] = True
+    text = '\n'.join(radio_cli.suggestion_lines(split, names, time(6), time(20)))
+    page = radio_page.split_section(radio_page.split_details(split, names), None, time(6), time(20))
+    for shown in (text, page):
+        assert 'all five channels of each home' in shown and 'best three' not in shown

@@ -9,6 +9,9 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import signal
+import sys
+import threading
 
 import numpy as np
 
@@ -526,23 +529,143 @@ def sha256(path, cancel=None):
     return h.hexdigest()
 
 
-def build(recording, replay_result, cancel=None):
+def build(recording, replay_result, cancel=None, decoded=None):
     """Build cache.npz next to a completed replay trace and return its path."""
-    return build_cache(recording, replay_result, replay_result.trace.with_name('cache.npz'), cancel=cancel)
+    return build_cache(recording, replay_result, replay_result.trace.with_name('cache.npz'), cancel=cancel,
+                       decoded=decoded)
 
 
-def build_cache(recording, replay_result, out, wait=None, *, cancel=None):
-    recording, out = Path(recording), Path(out)
-    trace = replay_result.trace
-    if out.exists():
-        raise FileExistsError(out)
-    check_cancel(cancel)
+def decode(recording, cancel=None):
+    """Decode the recording for build_cache. Reads no replay output, so it can run during the replay."""
     sink = AnalysisSink()
     start, error = lhraw.decode_file(recording, sink, checkpoint=lambda: check_cancel(cancel))
     if start is None or error:
         if error and error.startswith('unsupported recording version'):
             raise lhraw.UnsupportedRecording(error)
         raise ValueError(f'Incomplete decoding: {error or "the recording contains no reports"}')
+    return sink, start
+
+
+HANDOVER_US = 500
+_switching = threading.Lock()
+_decoders = [0, None]  # running decoders, and the interval in microseconds to restore, if it was lowered
+
+
+def _interval_us():
+    return round(sys.getswitchinterval() * 1e6)
+
+
+def _set_interval_us(us):
+    # Python keeps whole microseconds and truncates. Aim at the middle of one so that it round-trips.
+    sys.setswitchinterval((us + .5) / 1e6)
+
+
+@contextmanager
+def _prompt_handover():
+    """Let other threads take the GIL at once while a decoder thread decodes.
+
+    The decoder is pure Python. By default another thread waits up to the 5 ms switch interval for the
+    GIL after each native call, and Windows rounds such waits up to timer ticks. The replay's SteamVR
+    process scan makes hundreds of those calls a second, so it took seconds per pass instead of ~10 ms.
+    Below 1 ms the wait is not rounded up. At 1 ms a pass still took seconds. A shorter interval is
+    left alone, and an interval someone else set meanwhile is kept.
+    """
+    with _switching:
+        if not _decoders[0]:
+            current = _interval_us()
+            _decoders[1] = current if current > HANDOVER_US else None
+            if _decoders[1] is not None:
+                _set_interval_us(HANDOVER_US)
+        _decoders[0] += 1
+    try:
+        yield
+    finally:
+        with _switching:
+            _decoders[0] -= 1
+            if not _decoders[0] and _decoders[1] is not None:
+                if _interval_us() == HANDOVER_US:
+                    _set_interval_us(_decoders[1])
+                _decoders[1] = None
+
+
+@contextmanager
+def _ctrl_c_held():
+    """Hold back Ctrl+C on the main thread for the block, then deliver it. Other threads never get it."""
+    previous = signal.getsignal(signal.SIGINT)
+    if threading.current_thread() is not threading.main_thread() or not callable(previous):
+        yield
+        return
+    held = []
+    signal.signal(signal.SIGINT, lambda number, frame: held.append(frame))
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        if held:
+            previous(signal.SIGINT, held[0])
+
+
+@contextmanager
+def decoding(recording, cancel=None):
+    """Decode the recording on a worker thread while the caller replays it.
+
+    Yields a function for build_cache(decoded=...). It waits for the worker, polling cancel on the
+    caller's thread only, then returns or raises what decode() would have. A cancel seen before the
+    result is taken wins, as it would in the serial decode. The worker polls only its own stop flag.
+
+    Leaving the block, on any path, stops the worker and waits until it has finished, closed the
+    recording and restored the switch interval, with Ctrl+C held back until then. So nothing reads the
+    recording when the caller's scratch cleanup runs. An interrupted Thread.join can return early on
+    Python 3.10, so the wait is on the worker's own completion event.
+    """
+    stop, done = threading.Event(), threading.Event()
+    outcome = []
+
+    def work():
+        try:
+            try:
+                with _prompt_handover():
+                    outcome.append((decode(recording, stop.is_set), None))
+            except BaseException as error:  # raised again on the caller's thread, if it asks for the result
+                if not stop.is_set():
+                    outcome.append((None, error))
+        finally:
+            done.set()
+
+    def result():
+        while not done.wait(.25):
+            check_cancel(cancel)
+        check_cancel(cancel)
+        (value, error), = outcome
+        try:
+            if error is not None:
+                raise error
+            return value
+        finally:
+            value = error = None  # the traceback must not keep the decoded data alive through this frame
+
+    worker = threading.Thread(target=work, name='walkthrough-decode', daemon=True)
+    try:
+        with _ctrl_c_held():
+            worker.start()
+        yield result
+    finally:
+        with _ctrl_c_held():
+            stop.set()
+            if worker.ident is not None:  # started, even if start() was interrupted
+                done.wait()
+                worker.join()
+            outcome.clear()  # drop the decoded data, or an error's traceback, with the block
+
+
+def build_cache(recording, replay_result, out, wait=None, *, cancel=None, decoded=None):
+    """Write cache.npz. decoded, from decoding(), supplies a decode already run alongside the replay."""
+    recording, out = Path(recording), Path(out)
+    trace = replay_result.trace
+    if out.exists():
+        raise FileExistsError(out)
+    check_cancel(cancel)
+    sink, start = decode(recording, cancel) if decoded is None else decoded()
     n = sink.last_bin + 1
     device_order = [serial for serial in sink.device_endpoints if serial in sink.cfg or serial in sink.streams]
     devices = sorted(device_order)

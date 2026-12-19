@@ -329,8 +329,7 @@ def activity(app):
             imgui.set_tooltip(f"{t} s, {row['bins'][min(t, len(row['bins'])-1)]['activity']}")
     imgui.text_wrapped('Longest quiet stretches (seconds)')
     if data.get('unplaced_problems'):
-        imgui.text_colored(theme.WARN, f"{data['unplaced_problems']} problem events have no time on the "
-                           'recording clock. A quiet stretch may still contain one.')
+        imgui.text_colored(theme.WARN, timeline_page.unplaced_warning(data['unplaced_problems']))
     imgui.text_wrapped(', '.join(f'{a:g} to {b:g}' for a, b in data['quiet'][:5]) or 'None')
     pre, post = app.clip_roll
     _, pre = imgui.slider_float('Pre-roll (s)', pre, 0., 120., '%.1f')

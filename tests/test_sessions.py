@@ -1295,3 +1295,95 @@ def test_sessions_stale_third_link_and_responsive_jobs(run_cli, tmp_path, monkey
         press(render, refresh)
         wait(app)
         assert not app.error and not app.sessions.notice
+
+
+def test_runs_with_identical_positions_are_still_different_sessions(run_cli, tmp_path):
+    # Two recordings can replay to the same tracked positions and still differ elsewhere, here in the
+    # driver's receiver log. A data file from one must not pass inside the other's report.
+    run, recording, _ = run_cli
+    other = tmp_path / 'other-source'
+    other.mkdir()
+    for path in recording.parent.iterdir():
+        (other / path.name).write_bytes(path.read_bytes())
+    sidecar = other / 'synthetic-room.driver.jsonl.gz'
+    import gzip
+    with gzip.open(sidecar, 'wt', encoding='utf-8') as stream:
+        stream.write(json.dumps({'t': 102., 'event': f'{DEVICES[1]}: connected on Doorman Dongle OHDG-DEADBEEF slot 3'})
+                     + '\n')
+    first, second = tmp_path / 'first', tmp_path / 'second'
+    assert run(first) == 0 and run(second, source=other / recording.name, tool=other / 'fake_lhtool.py') == 0
+    a, b = (json.loads((folder / 'loss_map.json').read_bytes()) for folder in (first, second))
+    assert a['session_id'] == b['session_id'] and a['recording'] == b['recording'] and a['devices'] != b['devices']
+    (first / 'loss_map.json').write_bytes((second / 'loss_map.json').read_bytes())
+    with pytest.raises(report.OldReport, match='different sessions'):
+        report.load_reports(first)
+    # A repeated run of the same inputs still forms one consistent set.
+    third = tmp_path / 'third'
+    assert run(third) == 0
+    (second / 'loss_map.json').write_bytes((third / 'loss_map.json').read_bytes())
+    with pytest.raises(report.OldReport):
+        report.load_reports(second)
+    (third / 'driver_log.json').write_bytes(((tmp_path / 'first') / 'driver_log.json').read_bytes())
+    assert len(report.load_reports(third)) == 5
+
+
+def test_private_file_in_an_anonymized_folder_is_named_as_a_mix(run_cli, tmp_path):
+    run, _, _ = run_cli
+    private, shared = tmp_path / 'private', tmp_path / 'shared'
+    assert run(private) == 0 and run(shared, '--anonymize') == 0
+    (shared / 'driver_log.json').write_bytes((private / 'driver_log.json').read_bytes())
+    with pytest.raises(report.OldReport) as failure:
+        report.load_reports(shared)
+    assert 'different sessions' not in str(failure.value)
+    assert 'anonymized' in str(failure.value) and str(tmp_path) not in str(failure.value)
+
+
+def test_missing_page_is_a_plain_report_error(run_cli, tmp_path):
+    run, _, _ = run_cli
+    folder = tmp_path / 'report'
+    assert run(folder, '--anonymize') == 0
+    (folder / 'timeline.html').unlink()
+    with pytest.raises(report.OldReport) as failure:
+        report.load_report_set(folder, pages=('index.html', *(name for name, _ in cli.PAGES)))
+    assert 'timeline.html' in str(failure.value) and str(tmp_path) not in str(failure.value)
+
+
+def test_run_id_covers_the_saved_room_flag(run_cli, tmp_path, monkeypatch):
+    # The same room content beside the recording and as the saved-room fallback replays to the same
+    # positions. Only body_roles' current_room differs, and that must change the run ID.
+    from test_cli import use_saved_room
+
+    run, recording, _ = run_cli
+    beside, saved = tmp_path / 'beside', tmp_path / 'saved'
+    assert run(beside) == 0
+    use_saved_room(recording, tmp_path, monkeypatch)
+    assert run(saved) == 0
+    a, b = (json.loads((folder / 'body_roles.json').read_bytes()) for folder in (beside, saved))
+    assert a['session_id'] == b['session_id'] and a['inputs']['current_room'] != b['inputs']['current_room']
+    assert a['run_id'] != b['run_id']
+    (beside / 'body_roles.json').write_bytes((saved / 'body_roles.json').read_bytes())
+    with pytest.raises(report.OldReport, match='different sessions'):
+        report.load_reports(beside)
+
+
+@pytest.mark.parametrize('anonymous', [False, True])
+def test_run_id_is_the_digest_of_the_final_documents(run_cli, tmp_path, anonymous):
+    # One canonical order and the documents exactly as written, for private and anonymized reports alike.
+    run, _, _ = run_cli
+    folder = tmp_path / 'report'
+    assert run(folder, *(['--anonymize'] if anonymous else [])) == 0
+    documents = {stem: json.loads((folder / f'{stem}.json').read_bytes()) for stem in report.DATA_STEMS}
+    runs = {data['run_id'] for data in documents.values()}
+    assert len(runs) == 1
+    assert runs.pop() == report.run_digest(documents['body_roles']['session_id'], documents)
+
+
+def test_sessions_guide_counts_the_files_of_a_report_set():
+    from walkthrough import inventory
+
+    words = {5: 'five', 6: 'six', 7: 'seven', 8: 'eight', 9: 'nine', 10: 'ten'}
+    guide = (Path(__file__).resolve().parents[1] / 'docs' / 'sessions.md').read_text(encoding='utf-8')
+    json_files, pages = words[len(inventory.DATA)], words[len(inventory.PAGES)]
+    assert f'all {json_files} JSON files' in guide and f'all {pages} HTML pages and {json_files} JSON files' in guide
+    # The loader checks reused pages for the schema tag only, and the guide must not claim more.
+    assert 'checked against the session ID only' not in guide

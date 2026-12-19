@@ -5,7 +5,7 @@ import re
 import numpy as np
 import pytest
 
-from walkthrough import anonymize, cli, inventory, loss_map
+from walkthrough import anonymize, cli, inventory, loss_map, report, room3d
 from fixtures.make_synthetic import DEVICES, STATION
 from test_cli import run_cli
 
@@ -116,12 +116,18 @@ def test_ordinary_words_as_names_leave_pages_intact(run_cli, tmp_path, monkeypat
     rename(monkeypatch, **{kind: name})
     assert run(out, '--anonymize') == 0
     assert inventory.regenerable(baseline) and inventory.regenerable(out)
+    for folder in (baseline, out):
+        # The published run ID is the digest of the redacted documents, checked before it is normalized away.
+        documents = {stem: json.loads((folder / f'{stem}.json').read_bytes()) for stem in report.DATA_STEMS}
+        session = documents['body_roles']['session_id']
+        assert {data['run_id'] for data in documents.values()} == {report.run_digest(session, documents)}
     for path in baseline.iterdir():
         # A different receiver letter also changes the digest. Check both before normalizing.
         pages = []
         for folder in (baseline, out):
             text = (folder / path.name).read_text(encoding='utf-8')
             text = re.sub(r'("walkthrough_sha256":"|name="walkthrough-sha256" content=")[0-9a-f]{64}', r'\1', text)
+            text = re.sub(r'("run_id":")[0-9a-f]{16}', r'\1', text)  # a digest of the redacted files
             pages.append(re.sub(r'Receiver [A-Z]\b', 'Receiver', text))
         assert pages[0] == pages[1], path.name
 
@@ -174,9 +180,133 @@ def test_label_shaped_reflection_ids_are_replaced_and_survive_share(run_cli, tmp
     out = tmp_path / 'share'
     assert run(out, '--anonymize', '--reflections', str(reflections)) == 0
     assert device_id not in (out / 'room3d.html').read_text(encoding='utf-8')
-    # Sharing anonymizes again; stamped labels stay as they are.
+    # Sharing anonymizes again. A reflection ID no roster names is labelled afresh, never kept as it is.
     monkeypatch.setattr(share, 'find_edge', lambda: None)
-    before = room_data(out)['reflections']['hits'][-1]['device']
     exported = share.export(cli.RunResult(out, out / 'index.html', None, anonymized=True), tmp_path / 'b', tmp_path)
     assert device_id not in (exported.out / 'room3d.html').read_text(encoding='utf-8')
-    assert room_data(exported.out)['reflections']['hits'][-1]['device'] == before
+    assert re.fullmatch(r'Tracker \d+', room_data(exported.out)['reflections']['hits'][-1]['device'])
+
+
+@pytest.mark.parametrize('swapped', ['private', 'anonymized'])
+def test_swapped_room_never_keeps_its_own_path_ids(run_cli, tmp_path, monkeypatch, swapped):
+    # A 3D room page copied in from another run carries path IDs that neither this report's roster nor a
+    # label map knows. Label-shaped names among them are original names, not labels.
+    run, _, _ = run_cli
+    other, target = tmp_path / 'other', tmp_path / 'target'
+    with monkeypatch.context() as patch:
+        rename(patch, device='Tracker 834921')
+        assert run(other, *(['--anonymize'] if swapped == 'anonymized' else [])) == 0
+    assert run(target) == 0
+    if swapped == 'anonymized':
+        # Fake a page that a stamped anonymized run left with an unknown label-shaped path ID.
+        room = room_data(other)
+        room['paths'][-1]['id'] = 'Tracker 834921'
+        page = room3d.render(room)
+        session = json.loads((other / 'body_roles.json').read_bytes())['session_id']
+        report.write_page(other / 'room3d.html', page, session)
+    (target / 'room3d.html').write_bytes((other / 'room3d.html').read_bytes())
+    # The page is from another run, so Share refuses it rather than relabel it.
+    with pytest.raises(report.OldReport, match='3D room page is not from this run'):
+        anonymize.apply(target, {}, shared_recording='Shared session')
+    assert json.loads((target / 'body_roles.json').read_bytes()).get('anonymized') is not True
+
+
+def restamp_room(out, change):
+    """Edit the 3D room data the way a person with a text editor could, then stamp the page again."""
+    room = room_data(out)
+    change(room)
+    session = json.loads((out / 'body_roles.json').read_bytes())['session_id']
+    report.write_page(out / 'room3d.html', room3d.render(room), session)
+
+
+def test_share_refuses_a_room_page_from_another_run(run_cli, tmp_path, monkeypatch):
+    # A stamped anonymized page from another run of the same recording, with a name left in a reflection.
+    run, _, _ = run_cli
+    other, target = tmp_path / 'other', tmp_path / 'target'
+    assert run(other, '--anonymize') == 0
+    assert run(target) == 0
+
+    def willow(room):
+        room['reflections']['hits'].append({'position': [0, 1, 0], 'label': 'Device location with reflected hits',
+                                            'hits': 1, 'device': 'Receiver Willow'})
+
+    restamp_room(other, willow)
+    (target / 'room3d.html').write_bytes((other / 'room3d.html').read_bytes())
+    with pytest.raises(report.OldReport, match='3D room page is not from this run'):
+        anonymize.apply(target, {}, shared_recording='Shared session')
+    # Refused before anything was written.
+    assert json.loads((target / 'body_roles.json').read_bytes()).get('anonymized') is not True
+
+
+def test_room_page_carries_the_run_id(run_cli, tmp_path):
+    run, _, _ = run_cli
+    for anonymized in (False, True):
+        out = tmp_path / f'out-{anonymized}'
+        assert run(out, *(['--anonymize'] if anonymized else [])) == 0
+        assert room_data(out)['run_id'] == json.loads((out / 'body_roles.json').read_bytes())['run_id']
+
+
+def test_stamped_room_of_this_run_never_keeps_an_unknown_reflection_id(run_cli, tmp_path):
+    run, _, _ = run_cli
+    out = tmp_path / 'share'
+    assert run(out, '--anonymize') == 0
+
+    def willow(room):
+        room['reflections']['hits'].append({'position': [0, 1, 0], 'label': 'Device location with reflected hits',
+                                            'hits': 1, 'device': 'Receiver Willow'})
+
+    restamp_room(out, willow)
+    anonymize.apply(out, {}, shared_recording='Shared session')
+    page = (out / 'room3d.html').read_text(encoding='utf-8')
+    assert 'Willow' not in page
+    assert re.fullmatch(r'Tracker \d+', room_data(out)['reflections']['hits'][-1]['device'])
+
+
+def test_edited_room_text_never_reaches_a_shared_room(run_cli, tmp_path):
+    # Only fields the viewer draws are rebuilt, from typed values and fixed wording.
+    run, _, _ = run_cli
+    out = tmp_path / 'share'
+    assert run(out, '--anonymize') == 0
+    private = r'D:\zqprivate\walk\notes.txt'
+
+    def edit(room):
+        room['floorNote'] = f'Floor from {private}'
+        room['notes'] = private
+        room['bases'][next(iter(room['bases']))]['owner'] = private
+        room['paths'][0]['role'] = private
+        room['paths'][0]['segments'] = [[0, 1, private]]
+        room['missing'] = [private]
+        room['radio']['signals'].append({'id': 'samples', 'label': private, 'devices': {}, 'note': private})
+        room['reflections']['note'] = private
+        room['reflections']['hits'].append({'position': [0, 1, 0], 'label': private, 'device': None})
+
+    restamp_room(out, edit)
+    anonymize.apply(out, {}, shared_recording='Shared session')
+    room = room_data(out)
+    assert 'zqprivate' not in (out / 'room3d.html').read_text(encoding='utf-8')
+    assert 'notes' not in room and room['paths'][0]['role'] == 'Unassigned'
+    assert room['floorNote'] in anonymize.FLOOR_NOTES
+
+
+def test_hardware_model_with_a_path_is_not_shared(run_cli, tmp_path, monkeypatch):
+    run, _, _ = run_cli
+    build = cli.extract.build
+
+    def odd_model(*args):
+        cache = build(*args)
+        with np.load(cache) as source:
+            arrays = {name: source[name] for name in source.files}
+        info = json.loads(str(arrays['info']))
+        info['metadata'][1]['model'] = r'D:\zqprivate\tracker'
+        arrays['info'] = np.array(json.dumps(info))
+        with open(cache, 'wb') as stream:
+            np.savez_compressed(stream, **arrays)
+        return cache
+
+    monkeypatch.setattr(cli.extract, 'build', odd_model)
+    out = tmp_path / 'share'
+    assert run(out, '--anonymize') == 0
+    for path in out.iterdir():
+        assert 'zqprivate' not in path.read_text(encoding='utf-8'), path.name
+    models = {row['model'] for row in json.loads((out / 'body_roles.json').read_bytes())['devices'].values()}
+    assert anonymize.UNKNOWN_MODEL in models

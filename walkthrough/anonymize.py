@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 from . import body_roles, driver_log, findings, light_planes, loss_map, occlusion_map, role_map, room3d, timeline_page
-from .report import html_page, verifies, write_json, write_page
+from .report import OTHER_RUN_ROOM, OldReport, html_page, run_digest, verifies, write_json, write_page
 
 SERIAL = re.compile(r'LH[RB]-[0-9A-Z_-]+|OHDG-[0-9A-Z_-]*', re.IGNORECASE)
 SLOT = re.compile(r'(?: slot |/)\d+$', re.IGNORECASE)
@@ -19,6 +19,39 @@ NAME_MAPS = {'devices': 'Tracker', 'bases': 'Base', 'stations': 'Base'}
 # anonymized whose digest still verifies, so an edited file or a label-shaped original name is replaced.
 LABEL = re.compile(r'(?:Tracker \d+|Base(?: ch)? \d+[a-z]*|Receiver [A-Z]+)', re.IGNORECASE)
 RECEIVER_MAPS = {'doorman_receivers', 'receiver_curve_checks', 'receiver_directions'}
+# A hardware model is a short product name. Anything else, such as a path, is not shared.
+MODEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9 ._+()-]{0,47}')
+UNKNOWN_MODEL = 'Unknown model'
+# Fixed wording a shared 3D room may carry. Everything else in it is rebuilt from typed values.
+ROOM_ROLE = re.compile(r'(?:(?:left|right) )?(?:foot|knee|elbow|hand)|waist|chest|head|unknown|static / not worn')
+NO_PATH = ' Not enough data to display a replay path.'
+FLOOR_FALLBACK = 'Floor source not kept in this shared report.'
+FLOOR_NOTES = frozenset(note + suffix for suffix in ('', NO_PATH) for note in (
+    'Floor from the body-role analysis.', 'Floor field in the replay room solve.',
+    'Lowest sustained foot-like tracker height.', 'Fallback: head 80th-percentile height minus 1.60 m.',
+    'Floor could not be estimated.', 'Body-role floor unavailable. Display floor estimated from scene extents.',
+    FLOOR_FALLBACK))
+SIGNALS = {
+    'samples': ('Motion-sample gaps',
+                'Missing / (received + missing) motion samples with a position and gaps up to 0.2 s.'),
+    'exchanges': ('Doorman failed exchanges', 'Failed / attempted exchanges.'),
+}
+SIGNAL_NOTE = re.compile(
+    r'(?:Missing / \(received \+ missing\) motion samples with a position and gaps up to 0\.2 s\.'
+    r'|Failed / attempted exchanges, averaged over (?:\d{1,6}(?:\.\d{1,6})? s|rolling) windows by '
+    r'(?:time on the simulated route|fresh pose time)\.)'
+    r'(?: The demo maps wireless data along the simulated route, including the replay gap\.)?')
+REFLECTION_NOTE = re.compile(
+    r'(?:No confirmed surface\. Candidate locations are shown\. )?(?:None found\. No reflections JSON supplied\.'
+    r'|None found in the supplied reflections JSON\.'
+    r'|Station alignment could not be verified\. Reflection coordinates are shown as supplied\.'
+    r'|Too few station constraints to verify alignment\. Reflection coordinates are shown as supplied\.'
+    r'|Reflection overlay unavailable because the station frames disagree\.'
+    r'|Aligned using \d{1,4} shared stations \(max residual \d{1,6}\.\d cm\)\.)')
+REFLECTION_FALLBACK = 'Reflection notes are not kept in this shared report.'
+HIT_LABEL = re.compile(r'Surface \d{1,6} · estimated bounce point|Horizontal reflection candidate \d{1,6}'
+                       r'|Contact candidate · sensor location \d{1,6}|Device location with reflected hits')
+MISSING_LAYERS = ('Body roles', 'Optical coverage', 'Radio loss')
 
 
 def _letters(index):
@@ -112,8 +145,15 @@ def apply(out_dir, mapping, *, shared_recording=None, data=None):
         session = documents.get(out / 'body_roles.json', {}).get('session_id', '')
         room_path = out / 'room3d.html'
         room = None
+        runs = {item.get('run_id') for item in documents.values()}
         if room_path.exists():
-            room = json.loads(ROOM_DATA.search(room_path.read_text(encoding='utf-8'))[2])
+            match = ROOM_DATA.search(room_path.read_text(encoding='utf-8'))
+            room = json.loads(match[2]) if match else {}
+            # The page must be this run's own, unedited. A page copied in from another run or edited by hand
+            # is refused rather than shared. Files from several runs are refused by the report set check.
+            if len(runs) == 1 and (None in runs or room.get('run_id') not in runs
+                                   or not verifies(room_path, session)):
+                raise OldReport(OTHER_RUN_ROOM)
         stamped = {path: _stamped(path, item, item.get('session_id', '')) for path, item in documents.items()}
         room_stamped = room is not None and _stamped(room_path, room, session)
         # Reserve the labels of stamped data, so new labels never collide with them.
@@ -168,6 +208,8 @@ def apply(out_dir, mapping, *, shared_recording=None, data=None):
                 return label_name(value, 'Tracker')
             if field == 'base' and value:
                 return label_name(value, 'Base')
+            if field == 'model' and value and not MODEL.fullmatch(value):
+                return UNKNOWN_MODEL
             return receiver(value) if field in RECEIVER_FIELDS else plain(value)
         return value
 
@@ -178,19 +220,106 @@ def apply(out_dir, mapping, *, shared_recording=None, data=None):
                 data.pop(field, None)
         return redact(data)
 
-    def reflection_data(layer):
-        # The reflections layer comes from another program, so none of its own text is kept.
-        surfaces = {}
-        for i, surface in enumerate(layer['surfaces'], 1):
-            surfaces.setdefault(surface['label'], f'Surface {i}')
-            surface.update(label=f'Surface {i}', facing=None)
-        for hit in layer['hits']:
-            origin, dot, kind = hit['label'].rpartition(' \u00b7 ')
+    def shared_room(room, run):
+        """Rebuild the 3D room from the fields the viewer draws: typed values, fresh labels and fixed wording.
+
+        Every name in it is labelled as untrusted, so an ID no roster names gets a fresh label even in a
+        stamped page. Path IDs come first, so a reflection hit on the same device gets the same label.
+        """
+        trusted[0] = False
+        number, vector, obj, rows = room3d.number, room3d.vector, room3d.obj, room3d.rows
+
+        def device(value):
+            return label_name(str(value), 'Tracker') if value not in (None, '') else None
+
+        def cell(row):
+            return [value if type(value) is bool else number(value) for value in rows(row)]
+
+        def count_of(value):
+            return int(value) if number(value) is not None else 0
+
+        paths = []
+        for row in map(obj, rows(room.get('paths'))):
+            role = row.get('role')
+            paths.append({'id': label_name(str(row.get('id', '')), 'Tracker'),
+                          'role': role if isinstance(role, str) and ROOM_ROLE.fullmatch(role) else 'Unassigned',
+                          'confidence': number(row.get('confidence')), 'samples': count_of(row.get('samples')),
+                          'segments': [[number(value, 0.) for value in rows(segment)]
+                                       for segment in rows(row.get('segments'))]})
+        bases = {}
+        for key, row in obj(room.get('bases')).items():
+            row = obj(row)
+            turn = [vector(line) for line in rows(row.get('rotation'))]
+            channel = row.get('channel')
+            bases[label_name(key, 'Base')] = {
+                'position': vector(row.get('position')) or [0, 0, 0],
+                'rotation': turn if len(turn) == 3 and None not in turn else [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                'channel': channel if type(channel) is int else 0}
+        coverage = obj(room.get('coverage'))
+        shaded = {}
+        for key, row in obj(coverage.get('bases')).items():
+            row = obj(row)
+            blockers = []
+            for blocker in map(obj, rows(row.get('blockers'))):
+                if (position := vector(blocker.get('position'))) is None:
+                    continue
+                confidence = blocker.get('confidence')
+                blockers.append({'position': position,
+                                 'confidence': confidence if confidence in ('probable', 'weak') else 'weak',
+                                 'shadow': number(blocker.get('shadow')), 'lit': number(blocker.get('lit')),
+                                 'targetSeen': number(blocker.get('targetSeen')),
+                                 'depth': vector(blocker.get('depth'), 2),
+                                 'devices': [device(name) for name in rows(blocker.get('devices'))]})
+            shaded[label_name(key, 'Base')] = {'cells': [cell(line) for line in rows(row.get('cells'))],
+                                               'lit': count_of(row.get('lit')),
+                                               'shadow': count_of(row.get('shadow')), 'blockers': blockers}
+        radio = obj(room.get('radio'))
+        signals = []
+        for signal in map(obj, rows(radio.get('signals'))):
+            if (kind := signal.get('id')) not in SIGNALS:
+                continue
+            label, fallback = SIGNALS[kind]
+            note = signal.get('note')
+            signals.append({'id': kind, 'label': label,
+                            'devices': {device(name): [cell(line) for line in rows(cells)]
+                                        for name, cells in obj(signal.get('devices')).items()},
+                            'note': note if isinstance(note, str) and SIGNAL_NOTE.fullmatch(note) else fallback})
+        layer = obj(room.get('reflections'))
+        surfaces, hits, names = [], [], {}
+        for i, surface in enumerate(map(obj, rows(layer.get('surfaces'))), 1):
+            names.setdefault(str(surface.get('label')), f'Surface {i}')
+            surfaces.append({'label': f'Surface {i}',
+                             'hull': [point for raw in rows(surface.get('hull')) if (point := vector(raw)) is not None],
+                             'looks': number(surface.get('looks')), 'hits': number(surface.get('hits')),
+                             'facing': None})
+        for hit in map(obj, rows(layer.get('hits'))):
+            if (position := vector(hit.get('position'))) is None:
+                continue
+            label = str(hit.get('label'))
+            origin, dot, kind = label.rpartition(' \u00b7 ')
             if dot and origin.startswith('Surface '):
-                hit['label'] = surfaces.setdefault(origin, f'Surface {len(surfaces) + 1}') + dot + kind
-            if hit.get('device') is not None:
-                hit['device'] = label_name(str(hit['device']), 'Tracker')
-        return layer
+                label = names.setdefault(origin, f'Surface {len(names) + 1}') + dot + kind
+            shared = {'position': position, 'label': label if HIT_LABEL.fullmatch(label) else 'Reflection candidate'}
+            if 'hits' in hit:
+                shared['hits'] = number(hit.get('hits'), 0)
+            if 'device' in hit:
+                shared['device'] = device(hit.get('device'))
+            hits.append(shared)
+        bounds = [vector(corner) for corner in rows(room.get('bounds'))]
+        floor_note, reflection_note = room.get('floorNote'), layer.get('note')
+        recording = shared_recording if shared_recording is not None else plain(str(room.get('recording', '')))
+        return {'schema_version': room3d.SCHEMA_VERSION, 'recording': recording,
+                'duration': number(room.get('duration'), 0),
+                'bounds': bounds if len(bounds) == 2 and None not in bounds else [[-1, 0, -1], [1, 2, 1]],
+                'floorNote': floor_note if floor_note in FLOOR_NOTES else FLOOR_FALLBACK,
+                'bases': bases, 'paths': paths,
+                'coverage': {'size': number(coverage.get('size'), .2), 'bases': shaded},
+                'radio': {'size': number(radio.get('size'), .25), 'signals': signals},
+                'reflections': {'surfaces': surfaces, 'hits': hits,
+                                'note': reflection_note if isinstance(reflection_note, str)
+                                and REFLECTION_NOTE.fullmatch(reflection_note) else REFLECTION_FALLBACK},
+                'missing': [name for name in MISSING_LAYERS if name in rows(room.get('missing'))],
+                'anonymized': True, 'run_id': run}
 
     if data is not None:
         result = redact(data)
@@ -198,12 +327,20 @@ def apply(out_dir, mapping, *, shared_recording=None, data=None):
             raise RuntimeError('An identifier remains in the summary. Export stopped.')
         return result
 
+    runs = {data.get('run_id') for data in documents.values()}
     for path, data in list(documents.items()):
         trusted[0] = stamped[path]
         data = report_data(data)
         data['anonymized'] = True
-        write_json(path, data)
         documents[path] = data
+    if len(runs) == 1 and None not in runs:
+        # Recomputed from the redacted files, so the shared digest never depends on a replaced name.
+        # Files from several runs keep their own digests, and the report set check still refuses them.
+        run = run_digest(session, {path.stem: data for path, data in documents.items()})
+        for data in documents.values():
+            data['run_id'] = run
+    for path, data in documents.items():
+        write_json(path, data)
     documents = {path.stem: data for path, data in documents.items()}
 
     if (out / 'timeline.html').exists() and 'timeline' not in documents:
@@ -211,18 +348,9 @@ def apply(out_dir, mapping, *, shared_recording=None, data=None):
     if (out / 'role_map.html').exists() and 'role_map' not in documents:
         raise ValueError('Body-part map data missing. Rebuild the report before sharing.')
     _render_pages(out, documents)
-    path = room_path
     if room is not None:
-        trusted[0] = room_stamped
-        layer = reflection_data(room.pop('reflections'))
-        # Path IDs are device names, even when absent from the body roster.
-        path_ids = [label_name(row['id'], 'Tracker') for row in room['paths']]
-        room = report_data(room)
-        for row, label in zip(room['paths'], path_ids):
-            row['id'] = label
-        room['anonymized'] = True
-        room['reflections'] = layer
-        write_page(path, room3d.render(room), documents.get('body_roles', {}).get('session_id', ''))
+        room = shared_room(room, documents.get('body_roles', {}).get('run_id'))
+        write_page(room_path, room3d.render(room), documents.get('body_roles', {}).get('session_id', ''))
 
     if (out / 'index.html').exists() and 'driver_log' in documents:
         findings.write_index(out / 'index.html', documents['driver_log']['recording'])

@@ -183,6 +183,13 @@ def render(data):
 def run(cache, out, recording, info=None):
     with np.load(cache, allow_pickle=False) as f:
         pairs = json.loads(str(f['light_planes'])) if 'light_planes' in f else []
+    # A cache from an older version can hold verdicts below today's evidence limits. Withhold them as
+    # summarize() does now.
+    for p in pairs:
+        if (p.get('pairs') or 0) < MIN_PAIRS:
+            p['gap_ms'] = None
+        if (p.get('sweeps') or 0) < MIN_SWEEPS or not p.get('gap_ms'):
+            p['verdict'] = p['pair_verdict'] = None
     # A channel received by the decoder may be absent from the solved room.
     if info and any(not p['base'] for p in pairs):
         with open_text(info) as stream:

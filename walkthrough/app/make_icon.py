@@ -7,10 +7,12 @@ time:
 
     python -m walkthrough.app.make_icon [OUT.ico]
 
-Without OUT it rewrites walkthrough.ico beside this file. theme.mark draws the same shapes for the sidebar.
+Without OUT it rewrites walkthrough.ico beside this file. OUT must be a new file: it never replaces another. theme.mark draws the same shapes for the sidebar.
 """
 
+import os
 from pathlib import Path
+import stat
 import sys
 
 RENDER = 1024
@@ -148,7 +150,29 @@ def main(argv=None):
     if len(argv) > 1:
         print('usage: python -m walkthrough.app.make_icon [OUT.ico]', file=sys.stderr)
         return 2
-    print(write_ico(Path(argv[0]) if argv else ICO))
+    out = Path(argv[0]) if argv else ICO
+    if os.path.normcase(os.path.abspath(out)) == os.path.normcase(str(ICO)):
+        print(write_ico(ICO))  # the shipped icon is the one file it rebuilds in place
+        return 0
+    try:
+        stream = open(out, 'xb')  # a new file only: never another file, and never through a link
+    except FileExistsError:
+        print('OUT.ico already exists. Choose a new file name.', file=sys.stderr)
+        return 1
+    made = os.fstat(stream.fileno())
+    try:
+        with stream:
+            write_ico(stream)
+    except BaseException:
+        # Remove the file this call made, never one that has taken its name since.
+        try:
+            now = os.lstat(out)
+        except OSError:
+            now = None
+        if now is not None and stat.S_ISREG(now.st_mode) and (now.st_dev, now.st_ino) == (made.st_dev, made.st_ino):
+            out.unlink()
+        raise
+    print(out)
     return 0
 
 

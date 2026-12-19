@@ -5,6 +5,7 @@ Nothing here starts a program. The shortcut is written in-process through the sh
 
 import os
 from pathlib import Path
+import secrets
 import stat
 import sys
 import uuid
@@ -111,21 +112,44 @@ def create_shortcut(folder, *, target=None, write=None):
     if os.path.lexists(destination):
         raise Refused(EXISTS)
     program, arguments, start_in, icon = target or launch_target()
-    staged = folder / f'{SHORTCUT}.{os.getpid()}.new'
-    if os.path.lexists(staged):
-        raise Refused(EXISTS)
+    staged, made = _new_staged(folder)  # saving the link keeps this file, so its identity stays the same
     try:
         (write or _write_link)(staged, program, arguments, start_in, icon)
-        if not _plain_file(staged):
-            raise OSError('The new shortcut is not a plain file.')
+        if not _plain_file(staged) or _identity(staged) != made:
+            raise OSError('The new shortcut is not the file Walkthrough made.')
         # A rename on Windows never replaces an existing file, so a shortcut that appeared meanwhile stays.
         os.rename(staged, destination)
     except FileExistsError:
         raise Refused(EXISTS) from None
     finally:
-        if _plain_file(staged):
+        if _plain_file(staged) and _identity(staged) == made:  # never a file that has taken its name since
             staged.unlink()
     return destination
+
+
+def _identity(path):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def _new_staged(folder):
+    """A new empty file under a random name, created by this call, for the link to be saved into. Nothing else
+    can have placed a file or a link there in advance. Returns the path and the new file's identity."""
+    for _ in range(100):
+        staged = folder / f'{SHORTCUT}.{secrets.token_hex(8)}.new'
+        try:
+            descriptor = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0))
+        except FileExistsError:
+            continue
+        try:
+            info = os.fstat(descriptor)
+        finally:
+            os.close(descriptor)
+        return staged, (info.st_dev, info.st_ino)
+    raise OSError('No unused name for the new shortcut.')
 
 
 def _write_link(path, program, arguments, start_in, icon):

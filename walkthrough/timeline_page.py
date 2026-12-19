@@ -14,6 +14,12 @@ def clock(seconds):
     return f'{minutes}:{remainder:02}'
 
 
+def unplaced_warning(count):
+    """The CLI and app warning for problem events without a time on the recording clock."""
+    events = '1 problem event has' if count == 1 else f'{count} problem events have'
+    return f'{events} no time on the recording clock. A quiet stretch may still contain one.'
+
+
 def unplaced_note(data):
     count = data.get('unplaced_problems', 0)
     if not count:

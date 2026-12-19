@@ -22,6 +22,14 @@ OPTIONAL = ('timeline', 'role_map')
 DATA_STEMS = (*REPORTS, *OPTIONAL)
 
 
+# Fixed report-set messages. They name no path, so the desktop app shows them as they are.
+MIXED_COPY = ('These report files mix an anonymized copy with a private one. '
+              'Copy the whole report folder again, or run the report again.')
+OTHER_SESSIONS = 'These report files come from different sessions. Run the report again.'
+OTHER_RUN_ROOM = 'The 3D room page is not from this run. Run the report again.'
+MISSING_PAGE = '{} is missing from the report folder. Run the report again.'
+
+
 class OldReport(InputError):
     def __init__(self, message='Incompatible Walkthrough report. Run the report again.'):
         super().__init__(message)
@@ -56,10 +64,17 @@ def load_report_set(folder, *, pages=()):
         raise OldReport()
     activity = extras['timeline']
     checked = [*reports, *(data for data in extras.values() if data is not None)]
-    if len({(data.get('session_id'), data.get('recording')) for data in checked}) != 1:
-        raise OldReport('These report files come from different sessions. Run the report again.')
+    if len({(data.get('session_id'), data.get('run_id'), data.get('recording')) for data in checked}) != 1:
+        if (len({data.get('session_id') for data in checked}) == 1
+                and len({data.get('anonymized') is True for data in checked}) != 1):
+            raise OldReport(MIXED_COPY)
+        raise OldReport(OTHER_SESSIONS)
     for name in pages:
-        with (folder / name).open('rb') as page:
+        try:
+            page = (folder / name).open('rb')
+        except FileNotFoundError:
+            raise OldReport(MISSING_PAGE.format(name)) from None
+        with page:
             if SCHEMA_TAG.encode() not in page.read(512):
                 raise OldReport()
     return reports, activity
@@ -271,6 +286,23 @@ def _digest(path, session, content, tail=None):
 def _text_bytes(text):
     # Match the text writers' native newlines. Inventory checks the actual bytes on disk.
     return text.replace('\n', os.linesep).encode('utf-8')
+
+
+def run_digest(session, documents):
+    """Tie the data files of one run together beyond its tracked positions.
+
+    documents maps each data file's stem to its final content. Two recordings can replay to the same positions
+    and still differ, for example in their driver logs or saved-room use. The digest covers every document as
+    written, in stem order, so private and anonymized reports use the same canonical order. Anonymizing
+    recomputes it from the redacted documents, so a shared report's digest never depends on a replaced name.
+    """
+    digest = hashlib.sha256(f'{session}\0'.encode())
+    for stem in sorted(documents):
+        payload = {key: value for key, value in documents[stem].items()
+                   if key not in ('walkthrough_sha256', 'run_id')}
+        digest.update(f'{stem}\0'.encode())
+        digest.update(json.dumps(payload, sort_keys=True, allow_nan=False, separators=(',', ':')).encode())
+    return digest.hexdigest()[:16]
 
 
 def write_json(path, data, *, mode='wb'):

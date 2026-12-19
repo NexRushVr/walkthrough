@@ -8,12 +8,13 @@ import json
 import os
 from pathlib import Path
 import re
+from time import sleep
 
 import pytest
 
 from fixtures.make_synthetic import replay_inputs
 from test_lhtool_pick import (app_module, cli_run, downloads_release, junctions, loose_recording,  # noqa: F401
-                              replay, report_zip, tool_at)
+                              replay, report_zip, settle_tool, tool_at)
 
 pytestmark = pytest.mark.driver_search
 
@@ -522,6 +523,7 @@ def test_browsed_versionless_tool_explains_the_version_file(app_module, replay, 
     settings = tmp_path / 'settings.json'
     app = app_module.App(tmp_path / 'reports', tmp_path / 'scratch', settings=settings)
     app.choose_lhtool(dev)
+    settle_tool(app)
     if remembered:
         app = app_module.App(tmp_path / 'reports', tmp_path / 'scratch', settings=settings)
         app.refresh_tool()
@@ -739,6 +741,7 @@ def test_overview_shows_driver_and_match(app_module, replay, tmp_path):
     assert app.driver_info == 'Your SteamVR driver is 1.2.3 (1a2b3c4). This lhtool is from that build.'
     other = tool_at(tmp_path / 'chosen', {'version': '1.2.4-5e6f7a8'})
     app.choose_lhtool(other)
+    settle_tool(app)
     assert app.driver_info == ('Your SteamVR driver is 1.2.3 (1a2b3c4). This lhtool is not from that build. '
                                f'The automatic search would use lhtool 1.2.3 (1a2b3c4) at {built}, built with it. '
                                + replay.SELECTED_ALTERNATIVE)
@@ -747,6 +750,7 @@ def test_overview_shows_driver_and_match(app_module, replay, tmp_path):
     assert hidden.driver_info == 'Your SteamVR driver is 1.2.3. This lhtool is from that build.'
     (tmp_path / 'local' / 'openvr' / 'openvrpaths.vrpath').unlink()
     app.forget_lhtool()
+    settle_tool(app)
     assert app.driver_info is None
 
 
@@ -830,3 +834,107 @@ def test_mcp_wording_for_the_driver_help(replay):
     worded = mcp_server._wording(NO_MATCH.replace(' (1a2b3c4)', ''), 'preflight')
     assert worded.endswith('restart it with --lhtool set to the lhtool.exe built with it, with the BUILD.json or '
                            'VERSION.txt from that build beside it.')
+
+
+@pytest.mark.parametrize('origin', ['found', 'selected'])
+def test_unversioned_tool_might_be_the_build(replay, tmp_path, origin):
+    # A tool without a version file in the search could be the one built with the driver. The note must not
+    # say that none from that build exists.
+    steamvr(tmp_path, '1.2.3-1a2b3c4')
+    other = downloads_release(tmp_path, 'openhouse-other', 2000, {'version': '1.2.9-5e6f7a8'})
+    tool_at(tmp_path / 'local' / 'openhouse' / 'package')  # installed, no version file
+    driver = replay.live_driver_build()
+    note = replay.driver_note(other, driver, origin=origin)
+    assert 'No lhtool.exe from that build was found' not in note
+    assert 'without a version file' in note and note.endswith(replay.DRIVER_HELP)
+
+
+@pytest.mark.parametrize('origin', ['found', 'selected'])
+def test_same_version_tool_without_a_commit_might_be_the_build(replay, tmp_path, origin):
+    # The right version with no commit in its version file cannot be ruled out, so the note stays uncertain.
+    steamvr(tmp_path, '1.2.3-1a2b3c4')
+    other = downloads_release(tmp_path, 'openhouse-other', 2000, {'version': '1.2.9-5e6f7a8'})
+    downloads_release(tmp_path, 'openhouse-release', 1000, {'version': '1.2.3'})
+    driver = replay.live_driver_build()
+    note = replay.driver_note(other, driver, origin=origin)
+    assert 'No lhtool.exe from that build was found' not in note
+    assert 'No lhtool.exe known to be from that build was found' in note and note.endswith(replay.DRIVER_HELP)
+
+
+def test_first_driver_read_is_off_the_ui_thread(app_module, replay, tmp_path, monkeypatch):
+    import threading
+    from time import monotonic, sleep
+
+    steamvr(tmp_path, '1.2.3-1a2b3c4')
+    read, readers, release = replay.live_driver_build, [], threading.Event()
+
+    def slow():
+        readers.append(threading.current_thread())
+        release.wait(10)
+        return read()
+
+    monkeypatch.setattr(replay, 'live_driver_build', slow)
+    app = app_module.App(tmp_path / 'reports', tmp_path / 'scratch')
+    app.start_tool_check()  # returns while the driver file is still being read
+    deadline = monotonic() + 10
+    while not readers and monotonic() < deadline:
+        sleep(.01)
+    assert readers and readers[0] is not threading.main_thread() and app.tool_info is None
+    release.set()
+    while app.tool_info is None and monotonic() < deadline:
+        app.poll()
+        sleep(.01)
+    assert app.driver_info == NO_TOOL
+
+
+def test_whole_tool_discovery_runs_off_the_ui_thread(app_module, replay, tmp_path, monkeypatch):
+    # The driver read, the tool search and the notes all run on the worker; the UI thread only applies them.
+    import threading
+
+    steamvr(tmp_path, '1.2.3-1a2b3c4')
+    downloads_release(tmp_path, 'openhouse-built', 1000, {'version': '1.2.3-1a2b3c4'})
+    seen = []
+    for name in ('live_driver_build', '_lhtool_candidates', 'find_lhtool'):
+        original = getattr(replay, name)
+
+        def spy(*args, _original=original, **kwargs):
+            seen.append(threading.current_thread())
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(replay, name, spy)
+    app = app_module.App(tmp_path / 'reports', tmp_path / 'scratch')
+    app.start_tool_check()
+    settle_tool(app)
+    assert seen and threading.main_thread() not in seen
+    assert app.driver_info == 'Your SteamVR driver is 1.2.3 (1a2b3c4). This lhtool is from that build.'
+
+
+def test_stale_tool_result_never_overwrites_a_newer_choice(app_module, replay, tmp_path, monkeypatch):
+    import threading
+
+    steamvr(tmp_path, '1.2.3-1a2b3c4')
+    original, release, finished, calls = replay.live_driver_build, threading.Event(), threading.Event(), []
+
+    def slow():
+        calls.append(None)
+        if len(calls) > 1:
+            return original()
+        release.wait(10)  # the first search is still running when the person browses
+        try:
+            return original()
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(replay, 'live_driver_build', slow)
+    app = app_module.App(tmp_path / 'reports', tmp_path / 'scratch')
+    app.start_tool_check()
+    chosen = tool_at(tmp_path / 'chosen', {'version': '1.2.4-5e6f7a8'})
+    app.choose_lhtool(chosen)
+    settle_tool(app)
+    assert app.tool_path == chosen
+    release.set()
+    assert finished.wait(10)
+    for _ in range(50):
+        app.poll()
+        sleep(.01)
+    assert app.tool_path == chosen and 'selected' in app.tool_info

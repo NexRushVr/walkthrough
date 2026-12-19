@@ -27,7 +27,7 @@ If something just went wrong, choose **Save last 5 minutes** in the openhouse ov
 python -m walkthrough run "path\to\openhouse-report.zip" --lhtool "path\to\apps\lhtool.exe" --out check-01 --open-index
 ```
 
-Walkthrough checks the zip, room map, replay version, SteamVR and free space before replay. Progress appears in PowerShell. Your browser opens `check-01\index.html` with **What went wrong?** Select **See evidence** for the relevant row. Check a guessed role against what you wore. The files stay on your PC. [Review privacy before sharing](#before-you-share-a-report).
+Walkthrough checks the zip, the replay version, SteamVR, free space and that the room map can be read before replay. It cannot tell whether a room map matches the recording; a report zip carries its own. Progress appears in PowerShell. Your browser opens `check-01\index.html` with **What went wrong?** Select **See evidence** for the relevant row. Check a guessed role against what you wore. The files stay on your PC. [Review privacy before sharing](#before-you-share-a-report).
 
 **Stuck? [Ask an AI tool with these prompts](docs/ai-prompts.md).** Start with P09 and a reviewed summary. Keep the zip private.
 
@@ -257,16 +257,21 @@ Check the status line in the desktop app. On a paused tab, choose **Retry** or *
 | **[Base-station coverage](docs/images/base-station-coverage.png)** | **[3D room](docs/images/room-3d.png)** |
 | ![Base-station coverage for the synthetic session](docs/images/base-station-coverage.png) | ![3D paths, optical shadows and radio loss in the synthetic room](docs/images/room-3d.png) |
 
+## Beta 5 (0.2.0b5)
+
+- Process recordings faster: Walkthrough decodes the recording while lhtool replays it, so reports are ready seconds after the replay ends instead of minutes.
+- Keep a private **radio history** from your openhouse logs and see sync and coverage per receiver and channel over days in the new **Radio over time** tab.
+- Check that the lhtool you pick matches the build of your side-loaded openhouse driver, and say so when it cannot tell.
+- Keep the desktop app open when a tab or a job fails, with a short status message and local details for troubleshooting.
+- Give the app its own taskbar icon, and add **Create Start menu shortcut** in About.
+- Many fixes: shared copies are rebuilt only from allowed fields and refuse pages from another run, safer cleanup of report windows, clearer radio and driver-match notes, and no console window from any child process.
+
 ## Beta 4 (0.2.0b4)
 
 - Add a [live tracking panel to OBS](docs/live-overlay.md) in the new **Live overlay** tab. Turn it for sideways cameras and hide base stations you have not seen this session.
 - Pick an `lhtool.exe` at least as new as the recording when several are found, name the version used in every check and failure, and remember the tool you choose in the app. Versions ending in `-dirty` are read as modified builds.
 - Keep console windows hidden when the desktop app runs lhtool and other tools.
 - Make temporary folders private to your account and remove them without following links or junctions.
-
-### Changes since beta 4
-
-- Keep the desktop app open when a tab or a job fails, with a short status message and local details for troubleshooting.
 
 ## Beta 3 (0.2.0b3)
 

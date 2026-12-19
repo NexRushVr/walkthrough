@@ -16,6 +16,9 @@ from . import safety
 
 
 def main(argv=None):
+    from . import shell
+
+    shell.set_app_id()  # first, so even a startup failure's message box groups under Walkthrough's own icon
     hooks = safety.Hooks()
     with hooks.installed():
         try:
@@ -62,7 +65,7 @@ def _launch(argv, hooks):
         reports = replay._local_appdata() / 'Walkthrough' / 'Reports'
         scratch = replay._scratch_location(gettempdir())
         app = hooks.app = App(reports, scratch, anonymize=args.anonymize, settings=settings_path())
-        safety.guard(app, 'tool', app.refresh_tool)
+        app.start_tool_check()
         previous = safe_tree.set_reporter(app.cleanup_note)
         try:
             # Keep the recording worker free while collecting the two most recent logs.
@@ -171,6 +174,8 @@ class App:
         self.driver_info = None  # the live SteamVR driver's build and whether the tool matches it
         self.tool_note = None
         self.tool_warning = None
+        self.tool_pending = False  # a check is running on a worker
+        self._tool_check = 0  # number of the newest check; older results are dropped
         if settings is not None:
             remembered = load_settings(settings).get('lhtool')
             self.lhtool = stored_lhtool(remembered)
@@ -221,6 +226,8 @@ class App:
         # Replay checks for cancellation at least once per second while its child runs.
         self.cancel.set()
         safety.guard(self, 'overlay', self.overlay.stop)
+        if (share := sys.modules.get('walkthrough.app.share')) is not None:
+            safety.guard(self, 'background', share.close_views)  # closed Edge windows, with the same grace period
         if self._radio is not None:
             from . import radio
 
@@ -468,7 +475,7 @@ class App:
             except OSError as error:
                 self.show_error(safety.failure('tool', error))
                 self.tool_note = 'Using this tool until Walkthrough closes. Could not save the choice.'
-        self.refresh_tool()
+        self.start_tool_check()
 
     @safety.action('tool')
     def forget_lhtool(self):
@@ -482,39 +489,71 @@ class App:
             except OSError as error:
                 self.show_error(safety.failure('tool', error))
                 self.tool_note = 'Could not clear the remembered lhtool.exe.'
-        self.refresh_tool()
+        self.start_tool_check()
+
+    def start_tool_check(self, *, announce=True):
+        """Name the tool the next replay will use, worked out on a worker thread.
+
+        The driver read, the tool search and the driver note all run there; the UI thread only applies the
+        result. Each check has a number, and a result older than the newest check is dropped. A failure always
+        shows on the Overview; with announce=False it leaves the status line to the job that just ended.
+        """
+        self._tool_check += 1
+        check, self.tool_pending = self._tool_check, True
+        lhtool, remembered, anonymize = self.lhtool, self.lhtool_remembered, self.anonymize
+
+        def work():
+            try:
+                result = (True, self._tool_display(lhtool, remembered, anonymize))
+            except (Exception, SystemExit) as error:
+                result = (False, error)
+            self.events.put(('tool_ready', (check, result, announce)))
+
+        Thread(target=work, name='walkthrough-tool', daemon=True).start()
 
     def refresh_tool(self):
-        """Name the tool the next replay will use. Reads release metadata only and never launches it.
+        """Name the tool the next replay will use, here and now. Reads release metadata only and never launches it.
 
         The automatic pick comes from the same function as preflight, for a recording of unknown version:
-        the live SteamVR driver's build is the guess when it is an openhouse driver.
+        the live SteamVR driver's build is the guess when it is an openhouse driver. A check still running on
+        a worker is superseded.
         """
+        self._tool_check += 1
+        self.tool_pending = False
         try:
-            self.tool_path, self.tool_info, self.driver_info = self._tool_display()
+            result = (True, self._tool_display(self.lhtool, self.lhtool_remembered, self.anonymize))
         except (Exception, SystemExit) as error:
-            self.tool_path = self.tool_info = self.driver_info = None
-            self.tool_warning = safety.failure('tool', error)
-            self.show_error(self.tool_warning)
-        else:
-            self.tool_warning = None
+            result = (False, error)
+        self._apply_tool(result)
 
-    def _tool_display(self):
+    def _apply_tool(self, result, announce=True):
+        ok, value = result
+        if ok:
+            self.tool_path, self.tool_info, self.driver_info = value
+            self.tool_warning = None
+        else:
+            self.tool_path = self.tool_info = self.driver_info = None
+            self.tool_warning = safety.failure('tool', value)
+            if announce:
+                self.show_error(self.tool_warning)
+
+    @staticmethod
+    def _tool_display(lhtool, remembered, anonymize):
         from walkthrough import replay
 
-        private = not self.anonymize
+        private = not anonymize
         # The live SteamVR driver, shown beside the tool. It is also the guessed build for a recording
         # without a version, so the automatic pick here is the one preflight makes for such a recording.
         driver = replay.live_driver_build()
-        if self.lhtool is not None:
-            kind = 'remembered' if self.lhtool_remembered else 'selected'
+        if lhtool is not None:
+            kind = 'remembered' if remembered else 'selected'
             try:
                 # Refuse network paths before reading any metadata beside the tool.
-                name = replay.lhtool_build(replay.local_path(self.lhtool)).name(anonymize=not private)
+                name = replay.lhtool_build(replay.local_path(lhtool)).name(anonymize=not private)
             except (OSError, ValueError, RuntimeError):
                 name = replay.Build().name()
-            info = f'Replay tool ({kind}): {name}' + (f' at {self.lhtool}' if private else '')
-            return self.lhtool, info, replay.driver_note(self.lhtool, driver, anonymize=not private, origin=kind)
+            info = f'Replay tool ({kind}): {name}' + (f' at {lhtool}' if private else '')
+            return lhtool, info, replay.driver_note(lhtool, driver, anonymize=not private, origin=kind)
         try:
             count = len(replay._lhtool_candidates())
             tool = replay.find_lhtool(anonymize=True, driver=driver)
@@ -533,7 +572,7 @@ class App:
         Reads release metadata only, a few small files, and never launches a tool.
         """
         if self.tool_info is not None or self.tool_warning:
-            self.refresh_tool()
+            self.start_tool_check(announce=False)
 
     @safety.action('picker')
     def pick_reflections(self):
@@ -612,6 +651,12 @@ class App:
                 return
             if event == 'background':
                 self.show_error(value)
+                continue
+            if event == 'tool_ready':
+                check, result, announce = value
+                if check == self._tool_check:  # a newer check supersedes this result
+                    self.tool_pending = False
+                    safety.guard(self, 'tool', lambda: self._apply_tool(result, announce))
                 continue
             if event == 'cleanup':
                 # Shown in place of the finished job's status (never its error), or at once when idle.

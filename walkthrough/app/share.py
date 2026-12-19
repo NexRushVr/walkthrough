@@ -10,13 +10,13 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-from tempfile import mkdtemp
+from threading import Lock, Thread
 from time import monotonic, sleep
 
 import websocket
 
 from walkthrough import anonymize, cli, replay
-from walkthrough.safe_tree import TemporaryFolder
+from walkthrough.safe_tree import TemporaryFolder, remove_made
 from walkthrough.report import load_report_set
 
 from . import safety
@@ -28,6 +28,9 @@ EDGE_FLAGS = ('--no-first-run', '--no-default-browser-check', '--disable-backgro
               '--disable-component-update', '--disable-sync', '--disable-extensions', '--disable-default-apps',
               '--disable-domain-reliability', '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND')
 WIDTH, HEIGHT, MAX_PNG_HEIGHT = 1440, 900, 8000
+VIEW_SETTLE_S = 60  # a window just opened may not have locked its profile yet
+_views = []  # (profile, identity, opened, process) for each Edge window this process opened
+_views_lock = Lock()
 
 
 @dataclass(frozen=True)
@@ -46,14 +49,49 @@ def find_edge():
     return None
 
 
+def close_views(settle=VIEW_SETTLE_S):
+    """Remove the profiles of the Edge windows this process opened, once Edge has closed them.
+
+    A profile stays while its Edge process runs, while it holds Edge's lockfile, and for settle seconds after it
+    was opened, at every sweep. Each profile is checked through a held handle that never follows links before
+    anything is looked at; a link or another folder in its place is left untouched and forgotten.
+    """
+    if not _views_lock.acquire(blocking=False):
+        return  # another sweep is running
+    try:
+        for view in list(_views):
+            profile, identity, opened, process = view
+            if monotonic() - opened < settle or (process is not None and process.poll() is None):
+                continue
+            outcome = remove_made(profile, identity, unless='lockfile')
+            if outcome.replaced or not outcome.left:
+                _views.remove(view)
+    finally:
+        _views_lock.release()
+
+
+def close_views_in_background():
+    Thread(target=close_views, name='walkthrough-edge-cleanup', daemon=True).start()
+
+
 def open_page(page, scratch, anchor=''):
     edge = find_edge()
     if edge is None:
         raise FileNotFoundError(f'Edge is unavailable. The HTML report is at {page}.')
-    profile = Path(mkdtemp(prefix='edge-view-', dir=scratch))
+    close_views_in_background()  # earlier views, never on the UI thread
+    # Made like every other work folder, then released: Edge owns it while the window is open.
+    folder = TemporaryFolder(prefix='edge-view-', dir=scratch, delete=False)
+    profile, identity = Path(folder.name), folder.identity
+    folder.cleanup()
     uri = page.as_uri() + (f'#{anchor}' if anchor else '')
-    subprocess.Popen([str(edge), f'--user-data-dir={profile}', *EDGE_FLAGS, '--new-window', uri],
-                     creationflags=replay.BELOW_NORMAL)
+    try:
+        process = subprocess.Popen([str(edge), f'--user-data-dir={profile}', *EDGE_FLAGS, '--new-window', uri],
+                                   creationflags=replay.BELOW_NORMAL | replay.NO_WINDOW)  # Edge's window still opens
+    except BaseException:
+        remove_made(profile, identity)
+        raise
+    with _views_lock:
+        _views.append((profile, identity, monotonic(), process))
 
 
 class _DevTools:

@@ -337,6 +337,7 @@ def test_desktop_launch_updates_the_history_on_its_own_thread(tmp_path, monkeypa
     monkeypatch.setenv('TEMP', str(tmp_path))
     monkeypatch.setenv('TMP', str(tmp_path))
     monkeypatch.setattr(desktop.App, 'refresh_tool', lambda self: None)
+    monkeypatch.setattr(desktop.App, 'start_tool_check', lambda self: None)
     openhouse_log(tmp_path)
     release, threads, seen = Event(), [], []
     update = radio_history.update_history
@@ -554,3 +555,19 @@ def test_app_split_shows_measured_channel_counts(tmp_path, app, monkeypatch):
     wait(app)
     text = _render(app, monkeypatch)
     assert 'of 5 channels measured)' in text
+
+
+@pytest.mark.parametrize('anonymous', [False, True])
+def test_app_split_says_in_words_when_a_receiver_gets_worse(tmp_path, app, monkeypatch, anonymous):
+    from dataclasses import replace
+    from test_radio_cli import hand_split
+
+    openhouse_log(tmp_path)
+    app.anonymize = anonymous
+    app.start_radio_update()
+    wait(app)
+    view = app.radio.view
+    app.radio.view = replace(view, split=hand_split((A, B)), split_error=None, settings={'day': '{}'})
+    text = _render(app, monkeypatch)
+    assert f'{view.names[A]} gets worse: its estimated loss goes from 1.00% to 2.50%' in text
+    assert 'best three channels of each home' in text

@@ -650,7 +650,8 @@ def test_catalog_add_waits_for_the_cli_writer_lock(tmp_path):
     holder = subprocess.Popen(
         [sys.executable, '-B', '-c', 'import sys,time; from pathlib import Path; from walkthrough import catalog\n'
          'with catalog.writer(Path(sys.argv[1])):\n print("held", flush=True); sys.stdin.readline()', str(store)],
-        cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     try:
         assert holder.stdout.readline().strip() == 'held'
 
@@ -794,7 +795,8 @@ def test_stdout_carries_only_json_rpc(tmp_path):
     process = subprocess.Popen(
         [sys.executable, '-B', '-c', code, 'mcp', '--output-root', str(tmp_path / 'out'), '--show-identifiers'],
         cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        env=dict(os.environ, **{k: str(tmp_path) for k in ('APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'TMPDIR')}))
+        env=dict(os.environ, **{k: str(tmp_path) for k in ('APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'TMPDIR')}),
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     messages = [
         dict(id=1, method='initialize', params=dict(protocolVersion='2025-06-18', capabilities={},
                                                     clientInfo=dict(name='test', version='0'))),
@@ -913,3 +915,11 @@ def test_radio_summary_reads_the_saved_history_only(tmp_path, private):
             assert await call('radio_summary', error=True) == radio_history.DAMAGED
 
     asyncio.run(exercise())
+
+
+def test_version_file_help_is_worded_for_the_server():
+    from walkthrough import mcp_server as server
+
+    note = f'{replay.DRIVER_NO_VERSION} {replay.VERSION_FILE_HELP}'
+    text = server._wording(note, 'run_report')
+    assert replay.VERSION_FILE_HELP not in text and 'person running the server' in text

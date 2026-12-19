@@ -368,13 +368,31 @@ def _file_lines(source, cancel):
     return _bounded_lines(source, size - source.tell(), cancel), bool(start)
 
 
+class _Counted:
+    """A stream that counts every byte read from it, kept or not."""
+
+    def __init__(self, stream):
+        self.stream, self.count = stream, 0
+
+    def readline(self, size=-1):
+        line = self.stream.readline(size)
+        self.count += len(line)
+        return line
+
+    def read(self, size=-1):
+        data = self.stream.read(size)
+        self.count += len(data)
+        return data
+
+
 def _tail_lines(stream, cancel=None, scan=None):
     """The newest SOURCE_LIMIT bytes of complete lines from a stream that cannot seek, such as a zip member.
-    Returns (lines, partial, bytes unpacked). At most scan bytes (default ZIP_SCAN_LIMIT) are unpacked."""
+    Returns (lines, partial, bytes unpacked). At most scan bytes (default ZIP_SCAN_LIMIT) are unpacked, plus one
+    to tell whether more follow. Bytes unpacked counts every byte read, including skipped and unfinished lines."""
     scan = ZIP_SCAN_LIMIT if scan is None else scan
-    kept, size, partial, unpacked = deque(), 0, False, 0
+    stream = _Counted(stream)
+    kept, size, partial = deque(), 0, False
     for line in _bounded_lines(stream, scan, cancel):
-        unpacked += len(line)
         kept.append(line)
         size += len(line)
         while size > SOURCE_LIMIT:
@@ -382,7 +400,7 @@ def _tail_lines(stream, cancel=None, scan=None):
             partial = True
     if stream.read(1):
         partial = True  # longer than the scan budget: the newest part of what was unpacked
-    return list(kept), partial, unpacked
+    return list(kept), partial, stream.count
 
 
 class LogTail:
@@ -578,7 +596,9 @@ def _zip_events(path, read, cancel):
         with zipfile.ZipFile(path) as archive:
             members = [item for item in archive.infolist()
                        if not item.is_dir() and PurePosixPath(item.filename).name.lower() in LOG_NAMES]
-            members.sort(key=lambda item: (LOG_NAMES.index(PurePosixPath(item.filename).name.lower()),
+            # The current log first: it holds the newest readings, and the budget below covers the whole zip.
+            # Readings are merged by key, so the reading order does not change the result.
+            members.sort(key=lambda item: (-LOG_NAMES.index(PurePosixPath(item.filename).name.lower()),
                                            item.filename))
             budget = ZIP_SCAN_LIMIT  # for the whole zip, so a zip of many large logs stays bounded too
             for item in members[:ZIP_MEMBERS]:

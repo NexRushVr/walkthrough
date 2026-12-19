@@ -487,3 +487,17 @@ def test_share_rebuilds_timeline_and_refuses_mixed_sessions(tmp_path, monkeypatc
     with pytest.raises(OldReport, match='different sessions'):
         share.export(result, tmp_path / 'mixed', tmp_path)
     assert not (tmp_path / 'mixed').exists()
+
+
+@pytest.mark.parametrize('count, expected', [(1, '1 problem event has no time'), (2, '2 problem events have no time')])
+def test_active_only_warning_counts_in_words(tmp_path, monkeypatch, count, expected):
+    driver = tmp_path / 'driver_log.json'
+    driver.write_text(json.dumps({'replay': None}), encoding='utf-8')
+    monkeypatch.setattr(trim.driver_log, 'run', lambda *args, **kwargs: driver)
+    monkeypatch.setattr(trim.timeline, 'build', lambda *args: dict(unplaced_problems=count, active=[(1, 2)],
+                                                                    duration_s=5))
+    said = []
+    ranges = trim._ranges(None, replay.ReplayResult(None, None, None), tmp_path, 0, 5, None, True, 0, 0,
+                          announce=said.append)
+    assert ranges == [(1, 2)] and said[0].startswith(f'WARNING: {expected} on the recording clock.')
+    assert timeline_page.unplaced_warning(count).startswith(expected)

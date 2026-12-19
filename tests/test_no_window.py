@@ -13,8 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 PACKAGE = Path(__file__).resolve().parents[1] / 'walkthrough'
-# Opens a visible Edge window for the user. Edge is a GUI program and never opens a console.
-VISIBLE = {('app/share.py', 'open_page')}
+TESTS = Path(__file__).resolve().parent
 # CREATE_NO_WINDOW exists only on Windows. Elsewhere the flag is 0 and there is no console to hide.
 windows_only = pytest.mark.skipif(os.name != 'nt', reason='CREATE_NO_WINDOW is Windows only')
 
@@ -105,8 +104,19 @@ def test_every_captured_child_is_hidden():
     found = list(_calls())
     assert len(found) >= 9
     for name, function, call in found:
-        if (name, function) in VISIBLE:
-            continue
         flags = {keyword.arg: ast.unparse(keyword.value) for keyword in call.keywords}
         assert 'NO_WINDOW' in flags.get('creationflags', '') or (
             name == 'video_sync.py' and function == 'ffmpeg_pipe'), (name, function)
+
+
+def test_every_child_a_test_starts_is_hidden_too():
+    # The tests' own helpers and stand-ins follow the same rule as the package.
+    import ast
+
+    for path in sorted(TESTS.glob('*.py')):
+        for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in ('run', 'Popen', 'call', 'check_call', 'check_output')
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == 'subprocess'):
+                flags = {keyword.arg: ast.unparse(keyword.value) for keyword in node.keywords}
+                assert 'NO_WINDOW' in flags.get('creationflags', ''), (path.name, node.lineno)

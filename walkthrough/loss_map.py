@@ -45,8 +45,11 @@ def solve(xx, xy):
     return np.arctan2(-coef[1], -coef[0]), float(np.linalg.norm(coef))
 
 
-def fit_direction(t, p, a, received, missing):
-    """Fit loss = background - amplitude*cos(tracker bearing - receiver bearing)."""
+def fit_direction(t, p, a, received, missing, *, midpoint):
+    """Fit loss = background - amplitude*cos(tracker bearing - receiver bearing).
+
+    midpoint is the middle of the session in seconds. The split check compares the session's two halves.
+    """
     if len(t) < 300:
         return {'confidence': 'insufficient', 'reason': 'Fewer than 300 usable pose bins.'}
     # Compare in the same half-metre patch and five-minute window. A patch visited only
@@ -64,10 +67,13 @@ def fit_direction(t, p, a, received, missing):
     y -= np.bincount(g, weights=missing)[g] / exposure_group[g]
     weight *= positive
     coverage = sum(r+m >= 500 for _, r, m in sectors(a, received, missing))
-    return fit_residuals(t, x, y, weight, coverage)
+    return fit_residuals(t, x, y, weight, coverage, midpoint)
 
 
-def fit_residuals(t, x, y, weight, coverage):
+FLAT_PP = .01  # fitted best-to-worst loss below this many percentage points has no meaningful bearing
+
+
+def fit_residuals(t, x, y, weight, coverage, midpoint):
     block, blk = np.unique(t.astype(int) // 60, return_inverse=True)
     gram = np.empty((len(block), 2, 2))
     cov = np.empty((len(block), 2))
@@ -79,10 +85,17 @@ def fit_residuals(t, x, y, weight, coverage):
     if fit is None:
         return {'confidence': 'insufficient', 'reason': 'Too little bearing variation within the same area and time.'}
     bearing, amplitude = fit
+    if 200 * amplitude < FLAT_PP:
+        return {'confidence': 'insufficient', 'reason': 'Loss did not change with bearing.'}
     informative = np.trace(gram, axis1=1, axis2=2) > .001
     available = len(gram[informative])
-    split = block < (t.min() + t.max()) / 120
-    halves = [solve(gram[keep].sum(axis=0), cov[keep].sum(axis=0)) for keep in (split, ~split)]
+    # Session halves, not halves of the observed data, split at the exact midpoint rather than by minute
+    # block: data from one half alone must not check itself. Minute blocks stay for the bootstrap.
+    first = t < midpoint
+    halves = []
+    for keep in (first, ~first):
+        part = weight[keep][:, None] * x[keep]
+        halves.append(solve(part.T @ x[keep], part.T @ y[keep]))
     half_deg = [deg(h[0]) if h is not None else None for h in halves]
     split_error = abs(float(np.degrees(wrap(halves[0][0] - halves[1][0])))) if all(h is not None for h in halves) else None
     rng = np.random.default_rng(316)
@@ -179,8 +192,8 @@ def match_slot_curves(info, meta, received, missing, diagnostics):
     return results
 
 
-def fit_radio(by_device):
-    """Fit one observation per slot report, sharing time blocks across trackers."""
+def fit_radio(by_device, midpoint):
+    """Fit one observation per slot report, sharing time blocks across trackers. midpoint as in fit_direction."""
     rows = [row for series in by_device.values() for row in series]
     device = np.repeat(np.arange(len(by_device)), [len(series) for series in by_device.values()])
     if len(rows) < 30:
@@ -202,7 +215,7 @@ def fit_radio(by_device):
     y = loss / 100
     y -= np.bincount(group, weights=y)[group] / size[group]
     coverage = int((sectors_by_window[keep].sum(axis=0) >= 3).sum())
-    result = fit_residuals(t[keep], x[keep], y[keep], np.ones(usable), coverage)
+    result = fit_residuals(t[keep], x[keep], y[keep], np.ones(usable), coverage, midpoint)
     result['usable_windows'] = result.pop('usable_bins', usable)
     return result
 
@@ -257,7 +270,8 @@ def align_radio(info, device, t, loc, position, bearing, angle_good, links, diag
               'windows': reports,
               'floor_cells': [[int(x), int(z), round(seconds, 3), round(loss / seconds, 4), n]
                               for (x, z), (seconds, loss, n) in sorted(floor.items())],
-              'receiver_directions': {receiver: fit_radio({device: rows}) for receiver, rows in sorted(fit_rows.items())}}
+              'receiver_directions': {receiver: fit_radio({device: rows}, t[-1] / 2)
+                                      for receiver, rows in sorted(fit_rows.items())}}
     return result, fit_rows
 
 
@@ -306,7 +320,8 @@ def analyze(info, a, reference=None, receivers=None, diagnostics=None, later=Non
         body = angle_good & yaw_good
         absolute = sectors(bearing[angle_good], r[angle_good], m[angle_good])
         relative = sectors(wrap(bearing[body] - yaw[body]), r[body], m[body])
-        direction = fit_direction(t[angle_good], loc[angle_good], bearing[angle_good], r[angle_good], m[angle_good])
+        direction = fit_direction(t[angle_good], loc[angle_good], bearing[angle_good], r[angle_good], m[angle_good],
+                                  midpoint=t[-1] / 2)
         if head == i:
             direction = {'confidence': 'insufficient', 'reason': 'The reference tracker has no displacement from itself.'}
         key = (t / 10).astype(int)
@@ -381,7 +396,7 @@ def analyze(info, a, reference=None, receivers=None, diagnostics=None, later=Non
     data['stations'] = dict(zip(info['stations'], a['base_pos'].tolist()))
     data['doorman_receivers'] = {receiver: {'trackers': list(fits),
                                           'trackers_with_bearings': [device for device, rows in fits.items() if rows],
-                                          'direction': fit_radio(fits)}
+                                          'direction': fit_radio(fits, t[-1] / 2)}
                                  for receiver, fits in sorted(radio_fits.items())}
     return data
 

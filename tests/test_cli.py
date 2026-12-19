@@ -118,13 +118,17 @@ def test_run_with_saved_room_fallback(run_cli, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(('room_source', 'delta', 'warn'), [
     ('saved', 2, True), ('saved', 0, False), ('saved', -2, False),
+    ('explicit saved', 2, True), ('explicit saved', -2, False),
     ('adjacent', 2, False), ('zip', 2, False),
 ])
 def test_run_warns_once_only_for_newer_saved_room(run_cli, tmp_path, monkeypatch, capsys, room_source, delta, warn):
     run, recording, _ = run_cli
     room = recording.with_name('roommap.json')
-    if room_source == 'saved':
+    extra = ()
+    if room_source.endswith('saved'):
         room = use_saved_room(recording, tmp_path, monkeypatch)
+    if room_source == 'explicit saved':
+        extra = ('--room', str(room))  # the current saved room, chosen by hand
     timestamp = 1_700_000_000
     os.utime(recording, (timestamp, timestamp))
     os.utime(room, (timestamp, timestamp + delta))
@@ -135,7 +139,7 @@ def test_run_warns_once_only_for_newer_saved_room(run_cli, tmp_path, monkeypatch
             bundle.write(recording, 'recording/' + recording.name)
             bundle.write(room, 'config/roommap.json')
     out = tmp_path / 'report'
-    assert run(out, source=source) == 0 and (out / 'index.html').is_file()
+    assert run(out, *extra, source=source) == 0 and (out / 'index.html').is_file()
     warning = ('Your saved room file is newer than this recording. '
                'If you moved a base station since then, its position in this report may be wrong.')
     lines = capsys.readouterr().err.splitlines()
@@ -349,3 +353,29 @@ def test_anonymous_argument_errors_hide_unexpected_paths(run_cli, tmp_path, caps
     with pytest.raises(SystemExit) as stopped:
         run(tmp_path / 'report', '--anonymize', str(tmp_path / 'PrivateName'))
     assert stopped.value.code == 2 and 'PrivateName' not in capsys.readouterr().err
+
+
+def test_readme_room_check_claims_only_what_preflight_checks(run_cli, tmp_path):
+    # Preflight reads the room map as JSON. A readable map from another room still passes, so the README
+    # must not promise a match.
+    run, recording, _ = run_cli
+    room = recording.parent / 'roommap.json'
+    data = json.loads(room.read_bytes())
+    data['rooms'][0]['bases'][0]['pose']['position'] = [3, 2, 1]  # the base somewhere else entirely
+    room.write_text(json.dumps(data), encoding='utf-8')
+    assert run(tmp_path / 'report') == 0
+    readme = (Path(__file__).resolve().parents[1] / 'README.md').read_text(encoding='ascii')
+    quick = readme.split('## Try the synthetic demo')[0]
+    assert 'cannot tell whether a room map matches the recording' in quick
+
+
+def test_preflight_failure_transcript_never_names_the_room_folder(run_cli, tmp_path, capsys):
+    # A transcript of a failed check can be pasted somewhere public. The room map's folder stays out of it.
+    run, recording, _ = run_cli
+    assert run(tmp_path / 'report', tool=tmp_path / 'missing' / 'lhtool.exe') == 1
+    from walkthrough import replay
+
+    output = capsys.readouterr()
+    assert output.err.endswith(f'walkthrough: {replay.MISSING_LHTOOL}\n')
+    assert 'Room map beside recording' in output.err
+    assert str(recording.parent) not in output.out + output.err

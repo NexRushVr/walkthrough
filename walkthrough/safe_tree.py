@@ -524,6 +524,78 @@ def remove_tree(path, identity=None):
     return outcome
 
 
+def remove_made(path, identity, *, unless=None):
+    """Remove a folder this program made earlier, only while it is still that same real folder. Returns an Outcome.
+
+    The folder is opened without following links and held, and its identity is checked through that handle before
+    anything inside is looked at or removed. A link, a file or another folder at path is a replacement and is left
+    untouched (Outcome.replaced). unless names a child: while the held folder has it, everything stays
+    (Outcome.left). Anything in use is left too and counted.
+    """
+    outcome = Outcome()
+    try:
+        hold = _Hold.at(path)
+    except FileNotFoundError:
+        return outcome  # already gone
+    except PermissionError:
+        outcome.left += 1  # in use or not allowed
+        return outcome
+    except OSError:
+        outcome.replaced = True  # a link or a file: never ours to touch
+        return outcome
+    try:
+        if hold.identity != identity:
+            outcome.replaced = True
+            return outcome
+        if os.name == 'nt':
+            names = {name.casefold() for name, _, _ in _entries(hold.handle)}
+        else:
+            names = {name.casefold() for name in os.listdir(path)}
+        if unless is not None and unless.casefold() in names:
+            outcome.left += 1
+            return outcome
+        if os.name == 'nt':
+            # Emptied relative to the held handle, so nothing outside the folder can be reached.
+            emptied = _Walk(outcome).clear(hold.handle, identity[0])
+    except OSError:
+        outcome.left += 1
+        return outcome
+    finally:
+        hold.close()
+    if os.name != 'nt':
+        try:
+            info = os.lstat(path)
+        except OSError:
+            return outcome
+        if stat.S_ISLNK(info.st_mode) or (info.st_dev, info.st_ino) != identity:
+            outcome.replaced = True
+            return outcome
+        _remove(path, identity, outcome)
+        return outcome
+    if not emptied:
+        outcome.left += 1
+        return outcome
+    try:
+        handle = _open_path(path, DELETE | READ_ATTRIBUTES | SYNCHRONIZE)
+    except FileNotFoundError:
+        return outcome
+    except OSError:
+        outcome.left += 1
+        return outcome
+    try:
+        found, current = _info(handle)
+        if found & REPARSE or current != identity:
+            outcome.replaced = True  # swapped in the instant after the hold: left untouched
+            return outcome
+        _delete(handle, found)
+        outcome.removed += 1
+    except OSError:
+        outcome.left += 1
+    finally:
+        _close(handle)
+    return outcome
+
+
 _LOCK = RLock()
 # normalised path -> (_Hold, the holds list of its TemporaryFolder). Never the folder object itself, so a
 # forgotten TemporaryFolder is still collected and its finalizer releases and removes everything.

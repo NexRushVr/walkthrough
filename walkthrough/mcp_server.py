@@ -390,6 +390,8 @@ WORDING = [
     (replay.SELECTED_ALTERNATIVE, 'Ask the person running the server to restart it with --lhtool set to that tool.'),
     (replay.DRIVER_HELP, 'Ask the person running the server to restart it with --lhtool set to the lhtool.exe '
                          'built with it, with the BUILD.json or VERSION.txt from that build beside it.'),
+    (replay.VERSION_FILE_HELP, 'Ask the person running the server to put the BUILD.json or VERSION.txt from the '
+                               'same build beside that lhtool.exe, then restart it.'),
     ('Replaying anyway because you selected it.', 'Replaying anyway because the server was started with it.'),
     ('Choose a new folder with --out.', 'Choose a new name for out.'),
     ('Supply --map "A:device=B:device" or --confirm-role ROLE.',

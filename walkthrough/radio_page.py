@@ -288,10 +288,56 @@ def suggestion(events, policy_path=None, *, morning=clock_time(6), evening=clock
         return None, SETTINGS_UNREADABLE
 
 
+def _count(number):
+    return {1: 'one', 2: 'two', 3: 'three', 4: 'four', 5: 'five'}.get(number, str(number))
+
+
+def estimate_note(split):
+    """How the estimates were scored: the best FLOOR channels of a home, or all of them with manual channels
+    locked, as radio_history.suggest_split scored them."""
+    if split.get('locked'):
+        used = f'all {_count(radio_history.HOME_SIZE)} channels of each home (manual channels locked)'
+    else:
+        used = f'the best {_count(radio_history.FLOOR)} channels of each home'
+    return f'Estimates use past readings and {used}. A suggestion has not been tested.'
+
+
+def split_names(split, names):
+    """Display names for every receiver in a split. A receiver the readings did not name, for example one only in
+    the settings file, gets a placeholder: never its serial, which anonymous names must not show."""
+    shown = {}
+    for period in ('day', 'evening'):
+        for serial in radio_history.period_rows(split, period):
+            if serial not in shown:
+                shown[serial] = names.get(serial) or f'Unlisted receiver {sum(1 for s in shown if s not in names) + 1}'
+    return shown
+
+
+def worse_notes(split, period, names):
+    """Receivers whose own estimate rises with the suggested channels, in words, then the measured total over the
+    receivers with both estimates. Nothing beyond those numbers is claimed: exclusions can force a move that
+    raises the total too."""
+    if split['reasons'][period] is not None:
+        return []
+    shown = split_names(split, names)
+    notes, before, after = [], 0., 0.
+    for serial, row in radio_history.period_rows(split, period).items():
+        now, then = row.get('current_pct'), row.get('proposed_pct')
+        if now is None or then is None:
+            continue
+        before, after = before + now, after + then
+        if round(then, 2) > round(now, 2):
+            notes.append(f'{shown[serial]} gets worse: its estimated loss goes from {now:.2f}% to {then:.2f}%.')
+    if notes:
+        notes.append(f'The estimated total over these receivers goes from {before:.2f}% to {after:.2f}%.')
+    return notes
+
+
 def split_details(split, names):
     """Per period: the reason there is no suggestion, or none, and per receiver its channels and estimates with how
     many of the home's channels were measured. Receiver names as given; no serial unless names holds them."""
     details = {}
+    shown = split_names(split, names)
     for period in ('day', 'evening'):
         reason = split['reasons'][period]
         rows = {}
@@ -305,8 +351,9 @@ def split_details(split, names):
                             proposed_estimate=radio_history.estimate_text(row['proposed_pct'],
                                                                           row['proposed_measured']),
                             proposed_measured=min(row['proposed_measured'], radio_history.HOME_SIZE))
-            rows[names.get(serial, serial)] = item
-        details[period] = dict(reason=reason, receivers=rows)
+            rows[shown[serial]] = item
+        details[period] = dict(reason=reason, receivers=rows, notes=worse_notes(split, period, names))
+    details['estimate_note'] = estimate_note(split)
     return details
 
 
@@ -315,8 +362,7 @@ def split_section(details, error, morning, evening):
     if error:
         body.append(f'<p>{escape(error)}</p></section>')
         return ''.join(body)
-    body.append('<p>Estimates use past readings and the best three channels of each home. '
-                'A suggestion has not been tested.</p>')
+    body.append(f"<p>{escape(details.get('estimate_note') or estimate_note({}))}</p>")
     for period, hours in (('day', f'{morning:%H:%M}-{evening:%H:%M}'), ('evening', f'{evening:%H:%M}-{morning:%H:%M}')):
         part = details[period]
         body.append(f'<h3>{period.title()} ({hours} local)</h3>')
@@ -334,6 +380,7 @@ def split_section(details, error, morning, evening):
                 cells += [', '.join(map(str, row['proposed'])), row['proposed_estimate']]
             rows.append(cells)
         body.append(table(headings, rows))
+        body.extend(f'<p>{escape(note)}</p>' for note in part.get('notes', ()))
     body.append('</section>')
     return ''.join(body)
 

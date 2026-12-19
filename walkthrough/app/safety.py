@@ -12,7 +12,7 @@ import threading
 import traceback
 
 
-VERSION = '0.2.0b4'
+VERSION = '0.2.0b5'
 FATAL = ('Walkthrough hit a problem and has to close. Details were saved to the Walkthrough folder '
          'in your local app data.')
 UNSAVED = 'Walkthrough hit a problem and has to close. Details could NOT be saved.'
@@ -47,6 +47,15 @@ _INPUT_HINTS = (
     'Incompatible Walkthrough report. Run the report again.',
     'Malformed linked report. Check both reports and try again.',
 )
+
+
+def _report_set_messages():
+    from walkthrough import findings, report
+
+    pages = (report.MISSING_PAGE.format(name) for name in ('index.html', *(name for name, _ in findings.PAGES)))
+    return {report.MIXED_COPY, report.OTHER_SESSIONS, report.OTHER_RUN_ROOM, *pages}
+
+
 _LIMIT = 1024 * 1024 // 3
 _lock = threading.Lock()
 
@@ -180,6 +189,8 @@ def failure(where, error):
             return 'lhtool.exe was not found. Browse for the replay tool on Overview.'
         if hint.startswith('The bug-report zip is missing recording/'):
             return 'The zip has no recording. Export a bug report with a recording included.'
+        if hint in _report_set_messages():
+            return hint
     if where == 'replay' and isinstance(error, FileNotFoundError):
         return 'File not found. Check the recording and room map.'
     if where == 'replay' and isinstance(error, (OSError, ValueError, EOFError)):

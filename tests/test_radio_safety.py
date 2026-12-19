@@ -553,9 +553,20 @@ def test_one_zip_unpacks_at_most_its_scan_budget_over_all_logs(tmp_path, monkeyp
     monkeypatch.setattr(radio_history, 'ZIP_SCAN_LIMIT', len(LINES[1]) * 4 + len(LINES[2]) * 2)
     report = tmp_path / 'report.zip'
     with zipfile.ZipFile(report, 'w', zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr('logs/openhouse.previous.txt', LINES[1] * 4)
-        archive.writestr('logs/openhouse.txt', LINES[2] * 50 + LINES[3])
+        archive.writestr('logs/openhouse.previous.txt', LINES[2] * 50 + LINES[3])
+        archive.writestr('logs/openhouse.txt', LINES[1] * 4)
     update = radio_history.update_history(sources=[report])
-    # The previous log uses four lines of the budget, the current one two more: never the whole member.
+    # The current log, read first, uses four lines of the budget, the previous one two more: never the whole member.
     assert update.partial == 1 and update.added == 2
     assert [event['type'] for event in radio_history.load_history()] == ['channels', 'channels']
+
+
+@pytest.mark.parametrize('data', [
+    b'x' * 300,  # one unfinished line longer than the budget
+    b'ok\n' * 10 + b'unfinished',  # complete lines, then one still being written
+    b'y' * 400 + b'\n' + b'z' * 20 + b'\n',  # a line cut by the budget, then more
+])
+def test_zip_budget_charges_every_byte_read_not_only_kept_lines(data):
+    stream = io.BytesIO(data)
+    _, _, unpacked = radio_history._tail_lines(stream, scan=256)
+    assert unpacked == stream.tell() > 0

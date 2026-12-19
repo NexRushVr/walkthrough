@@ -946,11 +946,11 @@ def driver_note(tool, driver, *, anonymize=False, origin='found'):
             return f'{head} This lhtool is another version. {DRIVER_HELP}'
         return f'{head} {DRIVER_NO_VERSION} {VERSION_FILE_HELP}'
     alternative = ''
+    try:
+        found = _lhtool_candidates()
+    except (OSError, ValueError, RuntimeError):
+        found = []
     if origin != 'found':
-        try:
-            found = _lhtool_candidates()
-        except (OSError, ValueError, RuntimeError):
-            found = []
         match = select_lhtool(found, driver=driver)[0] if found else None
         if match is not None and same_build(lhtool_build(match), driver):
             name = lhtool_build(match).name(anonymize=anonymize) + ('' if anonymize else f' at {match}')
@@ -960,6 +960,22 @@ def driver_note(tool, driver, *, anonymize=False, origin='found'):
         return f'{head} {DRIVER_NO_VERSION} {VERSION_FILE_HELP}{alternative}'
     if alternative:
         return f'{head} This lhtool is not from that build.{alternative}'
+
+    def candidate_build(tool):
+        try:
+            return lhtool_build(tool)
+        except (OSError, ValueError, RuntimeError):
+            return Build()
+
+    builds = [candidate_build(candidate) for candidate, _ in found]
+    if any(other.number is None for other in builds):
+        # Its build cannot be read, so it may be the one built with the driver.
+        return (f'{head} No lhtool.exe known to be from that build was found; '
+                f'one without a version file might be. {DRIVER_HELP}')
+    if any(other.number == driver.number and not other.commit for other in builds):
+        # The same version with no commit to compare: it may be the one built with the driver.
+        return (f'{head} No lhtool.exe known to be from that build was found; '
+                f'one of the same version without a commit in its version file might be. {DRIVER_HELP}')
     return f'{head} No lhtool.exe from that build was found. {DRIVER_HELP}'
 
 
@@ -1023,7 +1039,8 @@ def preflight(source, scratch, tool, stage, cancel=None, room_override=None, *, 
         stage(f'Warning! {inputs.room_note} Use a paired map for spatial checks.', .02)
     else:
         origin = 'selected with recording' if paired or room_override else 'beside recording'
-        stage(f'Room map {origin}' if anonymize else f'Room map {origin} ({inputs.room})', .02)
+        # The file name only: a transcript of a failed check that follows may be pasted somewhere public.
+        stage(f'Room map {origin}' if anonymize else f'Room map {origin} ({inputs.room.name})', .02)
     try:
         with open_text(inputs.room) as stream:
             if not isinstance(json.load(stream), dict):
@@ -1181,12 +1198,18 @@ def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, pro
         with inputs.room.open('rb') as reader, result.roommap.open('xb') as writer:
             _copy(reader, writer, cancel, room_digest)
     room = None
-    if inputs.room_note or video_window is not None:
+    saved = bool(inputs.room_note)
+    if not saved:
+        try:
+            saved = is_saved_room(inputs.room)  # --room can name the current saved room as well
+        except OSError:
+            pass
+    if saved or video_window is not None:
         # Sample the saved map immediately after copying it. A missing timestamp
         # should not prevent replay of the completed copy.
         try:
             room = inputs.room.stat()
-            newer = inputs.room_note and room.st_mtime_ns > inputs.recording.stat().st_mtime_ns
+            newer = saved and room.st_mtime_ns > inputs.recording.stat().st_mtime_ns
         except OSError:
             pass
         else:
@@ -1231,10 +1254,14 @@ def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, pro
 def capabilities(lhtool: Path, *, scratch: Path | None = None) -> set[str]:
     """Read the optional capability response, with stock lhtool's usage as a fallback."""
     tool = Path(lhtool).expanduser().resolve(strict=True)
-    directory = _new_scratch(_scratch_location(scratch), 'capabilities-')
-    result = subprocess.run(_tool_command(tool) + ['capabilities'], cwd=directory, env=_offline_env(directory),
-                            capture_output=True, text=True, errors='replace', timeout=30,
-                            creationflags=BELOW_NORMAL | NO_WINDOW)
+    parent = _scratch_location(scratch)
+    parent.mkdir(parents=True, exist_ok=True)
+    # Removed afterwards, without following links, like every other work folder.
+    with safe_tree.TemporaryFolder(prefix='capabilities-', dir=parent) as folder:
+        directory = Path(folder)
+        result = subprocess.run(_tool_command(tool) + ['capabilities'], cwd=directory, env=_offline_env(directory),
+                                capture_output=True, text=True, errors='replace', timeout=30,
+                                creationflags=BELOW_NORMAL | NO_WINDOW)
     if result.returncode == 0:
         try:
             response = json.loads(result.stdout)

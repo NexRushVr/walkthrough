@@ -19,6 +19,7 @@ pytest.importorskip('imgui_bundle')
 from imgui_bundle import imgui, implot
 
 from fixtures.make_synthetic import replay_inputs
+from test_lhtool_pick import settle_tool
 from walkthrough import demo, replay
 from walkthrough.app import main as desktop, panels, radio, safety, theme
 from walkthrough.app.main import App
@@ -388,6 +389,7 @@ def test_fatal_dialog_once_and_child_stopped(app, monkeypatch, startup):
     mock_win = SimpleNamespace(user32=SimpleNamespace(MessageBoxW=boxes))
     monkeypatch.setattr(ctypes, 'windll', mock_win, raising=False)
     monkeypatch.setattr(desktop.App, 'refresh_tool', lambda self: None)
+    monkeypatch.setattr(desktop.App, 'start_tool_check', lambda self: None)
     monkeypatch.setattr(desktop.App, 'start_radio_update', lambda self, **kwargs: None)
     monkeypatch.setattr('walkthrough.report.lower_priority', lambda: None)
     child = MagicMock()
@@ -547,6 +549,7 @@ def window(controller):
 
 safety._message_box = box
 desktop.App.refresh_tool = lambda self: None
+desktop.App.start_tool_check = lambda self: None
 desktop.App.start_radio_update = lambda *args, **kwargs: None
 desktop._run_window = window
 raise SystemExit(main([]))
@@ -608,6 +611,7 @@ share._edge_target = lambda *args: blocked.wait()
 replay._check_steamvr = lambda: blocked.wait() if children and started.is_set() else None
 safety._message_box = box
 desktop.App.refresh_tool = lambda self: None
+desktop.App.start_tool_check = lambda self: None
 desktop.App.start_radio_update = lambda *args, **kwargs: None
 desktop._run_window = window
 raise SystemExit(desktop.main([]))
@@ -647,6 +651,7 @@ def test_window_interrupt_cancels_and_stops_before_propagating(app, monkeypatch,
 
     monkeypatch.setattr(desktop, 'App', lambda *args, **kwargs: app)
     monkeypatch.setattr(app, 'refresh_tool', lambda: None)
+    monkeypatch.setattr(app, 'start_tool_check', lambda: None)
     monkeypatch.setattr(app, 'start_radio_update', lambda **kwargs: None)
     monkeypatch.setattr(desktop, '_run_window', window)
     monkeypatch.setattr('walkthrough.report.lower_priority', lambda: None)
@@ -775,6 +780,35 @@ def test_fixed_guidance_by_cause(app, anonymous, failure, guidance):
     assert app.fraction == 0
 
 
+@pytest.mark.parametrize('message', [
+    'These report files mix an anonymized copy with a private one. '
+    'Copy the whole report folder again, or run the report again.',
+    'These report files come from different sessions. Run the report again.',
+    'room3d.html is missing from the report folder. Run the report again.',
+    'The 3D room page is not from this run. Run the report again.',
+])
+def test_share_keeps_the_fixed_report_set_messages(app, message):
+    from walkthrough.report import OldReport
+
+    def fail(progress, cancel):
+        raise OldReport(message)
+
+    app._start(fail, sharing=True, area='share')
+    wait(app)
+    assert app.status == message and app.error
+
+
+def test_share_never_shows_a_path_from_a_report_set_message(app):
+    from walkthrough.report import OldReport
+
+    def fail(progress, cancel):
+        raise OldReport(f'{SECRET} is missing from the report folder. Run the report again.')
+
+    app._start(fail, sharing=True, area='share')
+    wait(app)
+    assert app.status == safety.MESSAGES['share']
+
+
 @pytest.mark.parametrize('anonymous', [False, True])
 def test_no_tool_for_detected_driver(app, tmp_path, monkeypatch, anonymous):
     app.anonymize = anonymous
@@ -866,10 +900,12 @@ def test_tool_display_refresh_failure_is_separate(app, tmp_path, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(replay, 'live_driver_build', broken)
         app.choose_lhtool(chosen)
+        settle_tool(app)
         assert app.lhtool == chosen
         assert app.tool_path is app.tool_info is app.driver_info is None
         app._start(lambda *_: ('trimmed', 'Clip ready'))
         wait(app)
+        settle_tool(app)
         assert app.status == 'Clip ready' and app.tool_warning == safety.MESSAGES['tool']
         shown = []
         wrapped = imgui.text_wrapped

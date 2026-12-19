@@ -12,7 +12,7 @@ from tempfile import NamedTemporaryFile, gettempdir
 import zipfile
 import zlib
 
-from . import driver_log, extract, recording, replay, timeline
+from . import driver_log, extract, recording, replay, timeline, timeline_page
 from .safe_tree import TemporaryFolder
 
 WARMUPS = (15., 30., 60., 120.)
@@ -178,8 +178,7 @@ def _ranges(cache, full, scratch, start, end, clip, active_only, pre, post, anno
     data = timeline.build(cache, section, pre, post)
     if active_only:
         if count := data['unplaced_problems']:
-            announce(f'WARNING: {count} problem events have no time on the recording clock. '
-                     'A skipped quiet stretch may still contain one.')
+            announce(f'WARNING: {timeline_page.unplaced_warning(count)}')
         return [(max(0., a - pre), min(data['duration_s'], b + post)) for a, b in data['active']]
     choices = data['clips'] + data['highlights']
     if not 1 <= clip <= len(choices):

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import zipfile
 
 import numpy as np
@@ -59,7 +60,7 @@ def test_cli_no_private_options():
 def test_beta_release_and_guided_video_instructions():
     root = Path(__file__).resolve().parents[1]
     project = (root/'pyproject.toml').read_text(encoding='ascii')
-    assert 'version = "0.2.0b4"' in project.split('[project]')[1].split('[project.optional-dependencies]')[0]
+    assert 'version = "0.2.0b5"' in project.split('[project]')[1].split('[project.optional-dependencies]')[0]
     readme = (root/'README.md').read_text(encoding='ascii').split('## Make a tracking video (beta)')[1]
     docs = (root/'docs/video.md').read_text(encoding='ascii')
     steps = docs.split('## Guided overlay (beta)')[1].split('\n## ')[0]
@@ -316,7 +317,7 @@ def test_mp4_and_renamed_playlist(tmp_path):
     movie = tmp_path / 'take.mp4'
     subprocess.run([ffmpeg, '-nostdin', '-v', 'error', '-n', '-f', 'lavfi',
                     *video_sync.media_input('color=s=16x16:r=1'), '-frames:v', '2', '-c:v', 'mpeg4', movie],
-                   check=True)
+                   check=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     out = tmp_path / 'out'
     assert video.probe(ffprobe, movie, out=out) == (120, False)
     playlist = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2,\ntake.mp4\n#EXT-X-ENDLIST\n'
@@ -331,7 +332,7 @@ def test_mp4_and_renamed_playlist(tmp_path):
         assert str(tmp_path) not in str(failure.value)
         assert 'FFprobe failed (exit ' in str(failure.value)
         result = subprocess.run([ffmpeg, '-nostdin', '-v', 'error', *video_sync.media_input(path), '-f', 'null', '-'],
-                                capture_output=True)
+                                capture_output=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         assert result.returncode != 0
     assert len(list(out.glob('*.ffmpeg-log.txt'))) == 3
 
@@ -1247,3 +1248,102 @@ def test_edge_offline_panel(tmp_path):
     pixels = buf.getvalue()
     n = 432 * 384 * 3 // 2
     assert len(pixels) == 2 * n and len(set(pixels)) > 32 and pixels[:n] != pixels[n:]
+
+
+def test_same_size_edit_with_restored_write_time_is_a_change(tmp_path):
+    from time import sleep
+    from walkthrough import video
+
+    path = tmp_path / 'points.json'
+    path.write_bytes(b'a' * 100)
+    sources = video.Sources(points=path)
+    # What an export does with an input never counts as a change: reading, hashing, another process reading it.
+    path.read_bytes()
+    sources.hash_inputs()
+    subprocess.run([sys.executable, '-c', f'open({str(path)!r}, "rb").read()'], check=True,
+                   creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    sources.verify()
+    before = path.stat()
+    sleep(.05)
+    with path.open('r+b') as stream:
+        stream.write(b'b' * 100)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))  # an editor that puts the time back
+    assert path.stat().st_size == before.st_size and path.stat().st_mtime_ns == before.st_mtime_ns
+    with pytest.raises(ValueError, match='changed during the export'):
+        sources.verify()
+    video.Sources(points=path).verify()  # an untouched file passes
+
+
+def test_encoder_failing_first_is_not_blamed_on_edge(tmp_path, monkeypatch):
+    # FFmpeg stops taking frames. The frame sink answers HTTP 500 and the page throws, but Edge did nothing
+    # wrong: draw must report a pipe failure so the encoder's own error is shown without the Edge prefix.
+    import http.client
+    import sys
+    import types
+    from urllib.parse import urlsplit
+    from walkthrough import video_render
+
+    class Error(Exception):
+        pass
+
+    class Page:
+        def goto(self, address, **kwargs):
+            self.address = urlsplit(address)
+
+        def wait_for_function(self, *args):
+            pass
+
+        def evaluate(self, script, options=None):
+            if options is None:
+                return None  # window.panelError
+            connection = http.client.HTTPConnection(self.address.hostname, self.address.port, timeout=5)
+            connection.request('POST', self.address.path + 'frames', body=b'\0' * (4 * 4 * 3 // 2),
+                               headers={'Origin': f'http://{self.address.netloc}'})
+            status = connection.getresponse().status
+            connection.close()
+            if status != 200:
+                raise Error('Error: Could not pass the frame to FFmpeg.')
+
+    browser = types.SimpleNamespace(new_page=lambda **kwargs: Page(), close=lambda: None)
+    driver = types.SimpleNamespace(chromium=types.SimpleNamespace(launch=lambda **kwargs: browser))
+
+    class Session:
+        def __enter__(self):
+            return driver
+
+        def __exit__(self, *args):
+            return False
+
+    sync_api = types.SimpleNamespace(Error=Error, sync_playwright=Session)
+    monkeypatch.setitem(sys.modules, 'playwright', types.SimpleNamespace(sync_api=sync_api))
+    monkeypatch.setitem(sys.modules, 'playwright.sync_api', sync_api)
+
+    class Closed:
+        def write(self, data):
+            raise BrokenPipeError('FFmpeg exited')
+
+    with pytest.raises(OSError):
+        video_render.draw({}, Closed(), 0, 1, 4, 4, scratch=tmp_path)
+
+
+def test_metadata_only_change_checks_content_instead_of_stopping(tmp_path):
+    # Touching only the timestamps moves the change time, but the bytes are the same: no abort.
+    from time import sleep
+    from walkthrough import video
+
+    path = tmp_path / 'points.json'
+    path.write_bytes(b'a' * 100)
+    hashed = video.Sources(points=path)
+    hashed.hash_inputs()  # a content baseline
+    plain = video.Sources(points=path)  # no baseline: the identity, size and write time check alone
+    before = path.stat()
+    sleep(.05)
+    os.utime(path, ns=(before.st_atime_ns + 10**9, before.st_mtime_ns))
+    hashed.verify()
+    plain.verify()
+    # A same-size edit with the write time put back is caught where a baseline exists.
+    with path.open('r+b') as stream:
+        stream.write(b'b' * 100)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    with pytest.raises(ValueError, match='changed during the export'):
+        hashed.verify()

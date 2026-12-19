@@ -562,3 +562,10 @@ def test_free_space(replay, session, tmp_path, monkeypatch):
     with pytest.raises(replay.InsufficientSpace, match=r'8\.14 GB.*6\.65 GB'):
         replay.run(inputs, scratch, lhtool=fake_lhtool(tmp_path))
     assert not list(scratch.rglob('trace.jsonl'))
+
+
+def test_capabilities_leaves_no_folder_behind(replay, tmp_path):
+    fake = fake_lhtool(tmp_path)
+    scratch = tmp_path / 'capability-scratch'
+    assert replay.capabilities(fake, scratch=scratch) == {'replay', 'hitlog'}
+    assert not list(scratch.iterdir())

@@ -156,6 +156,43 @@ def digest(path):
     return h.hexdigest()
 
 
+def change_time(path):
+    """When the file's data or attributes last changed. Unlike the write time, editors do not set it back.
+
+    POSIX stat has it as st_ctime. On Windows st_ctime is the creation time, so ask the file system.
+    """
+    if os.name != 'nt':
+        return path.stat().st_ctime_ns
+    import ctypes
+    from ctypes import wintypes
+
+    class BasicInfo(ctypes.Structure):
+        _fields_ = [('created', ctypes.c_longlong), ('accessed', ctypes.c_longlong),
+                    ('written', ctypes.c_longlong), ('changed', ctypes.c_longlong), ('attributes', wintypes.DWORD)]
+
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                     wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    kernel32.GetFileInformationByHandleEx.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    # Attributes only, sharing everything, so no other program is ever blocked by the check.
+    handle = kernel32.CreateFileW(str(path), 0x80, 0x7, None, 3, 0x02000000, None)
+    if handle in (None, ctypes.c_void_p(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        info = BasicInfo()
+        if not kernel32.GetFileInformationByHandleEx(handle, 0, ctypes.byref(info), ctypes.sizeof(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel32.CloseHandle(handle)
+    return info.changed
+
+
+def _signature(path):
+    return replay.file_signature(path.stat()) + (change_time(path),)
+
+
 class Sources:
     """Watch both styles from before probing through the last output copy."""
 
@@ -171,7 +208,7 @@ class Sources:
             if path is not None:
                 self.paths[key] = path
                 if path not in self._signatures:
-                    self._signatures[path] = replay.file_signature(path.stat())
+                    self._signatures[path] = _signature(path)
 
     def hash_inputs(self):
         # A raw recording is also the capture. Only overlays need camera hashes.
@@ -187,11 +224,22 @@ class Sources:
     def verify(self):
         for path, original in self._signatures.items():
             try:
-                current = path.stat()
+                current = _signature(path)
             except OSError as error:
                 raise ValueError(INPUT_CHANGED) from error
-            if replay.file_signature(current) != original:
+            if current[:-1] != original[:-1]:
                 raise ValueError(INPUT_CHANGED)
+            if current[-1] != original[-1]:
+                # Only the change time moved, as a timestamp or attribute change also does. Compare the bytes with
+                # the baseline where one was hashed. Without one, identity, size and write time decide as before.
+                baseline = self._digests.get(original[:2])
+                if baseline is not None:
+                    try:
+                        same = digest(path) == baseline
+                    except OSError as error:
+                        raise ValueError(INPUT_CHANGED) from error
+                    if not same:
+                        raise ValueError(INPUT_CHANGED)
 
 
 def run(args):

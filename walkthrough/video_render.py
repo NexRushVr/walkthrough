@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import secrets
 import subprocess
-from threading import Thread
+from threading import Event, Thread
 
 from . import replay
 from .video_encode import COMMON, HEIGHT, WIDTH, hevc
@@ -20,8 +20,11 @@ ASSETS = {'': ('panel.html', 'text/html; charset=utf-8'),
 
 
 @contextmanager
-def local_site(payload, pipe, frame_bytes):
-    """Expose only this panel, its display data and a single frame sink on loopback."""
+def local_site(payload, pipe, frame_bytes, pipe_failed=None):
+    """Expose only this panel, its display data and a single frame sink on loopback.
+
+    pipe_failed, an Event, is set when FFmpeg stops taking frames, before the page hears about it.
+    """
     root = Path(__file__).parent
     prefix = '/' + secrets.token_hex(16) + '/'
     assets = {prefix + name: ((root / file).read_bytes(), mime) for name, (file, mime) in ASSETS.items()}
@@ -64,6 +67,8 @@ def local_site(payload, pipe, frame_bytes):
                 try:
                     pipe.write(chunk)
                 except OSError:
+                    if pipe_failed is not None:
+                        pipe_failed.set()
                     self.send_error(500)
                     return
                 remaining -= len(chunk)
@@ -106,7 +111,9 @@ def _driver(scratch):
 def draw(payload, pipe, start, end, width=WIDTH, height=HEIGHT, *, scratch):
     from playwright.sync_api import Error
 
-    with local_site(payload, pipe, width * height * 3 // 2) as address, _driver(scratch) as playwright:
+    encoder_stopped = Event()
+    with (local_site(payload, pipe, width * height * 3 // 2, encoder_stopped) as address,
+          _driver(scratch) as playwright):
         try:
             browser = playwright.chromium.launch(channel='msedge', headless=True, args=[
                 '--disable-background-networking', '--disable-component-update', '--no-first-run',
@@ -129,6 +136,9 @@ def draw(payload, pipe, start, end, width=WIDTH, height=HEIGHT, *, scratch):
                               dict(first=first, last=last, start=start / FPS, fps=FPS))
                 print(f'Panel: {last}/{count} frames', flush=True)
         except Error as error:
+            if encoder_stopped.is_set():
+                # FFmpeg refused a frame first. The page only reported the refusal, so FFmpeg's error applies.
+                raise BrokenPipeError('FFmpeg stopped taking panel frames.') from error
             detail = str(error).splitlines()[0]
             raise RuntimeError(f'Edge could not render the panel. Check WebGL 2 and FFmpeg. {detail}') from error
         finally:

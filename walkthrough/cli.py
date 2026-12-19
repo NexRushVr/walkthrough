@@ -17,7 +17,7 @@ from . import anonymize as privacy
 from . import (ab, body_roles, catalog, compare, driver_log, extract, inventory, light_planes, loss_map,
                occlusion_map, radio_cli, replay, role_map, room3d, safe_tree, timeline, timeline_page, trim, video)
 from .findings import PAGES, write_index as _write_index
-from .report import DATA_STEMS, load, lower_priority, write_json, write_page, write_report
+from .report import DATA_STEMS, load, lower_priority, run_digest, write_json, write_page, write_report
 
 
 OUTPUT_FILES = (*(f'{stem}.json' for stem in DATA_STEMS),
@@ -135,9 +135,9 @@ def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, stdo
     # names, deterministic, and nothing beyond the paths a shared 3D room already shows.
     _, arrays = load(cache, 'pos')
     session = hashlib.sha256(np.ascontiguousarray(arrays['pos']).tobytes()).hexdigest()[:16]
+    documents = {}
     for stem in DATA_STEMS:
-        path = staged / f'{stem}.json'
-        data = json.loads(path.read_bytes())
+        data = documents[stem] = json.loads((staged / f'{stem}.json').read_bytes())
         data['session_id'] = session
         if stem == 'body_roles' and inputs and data.get('inputs'):
             # The replay tool can rewrite its working copy of the room.
@@ -148,7 +148,16 @@ def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, stdo
             _, geometry = load(cache, 'base_rot')
             for name, rotation in zip(info['stations'], geometry['base_rot']):
                 data['bases'][name]['rotation'] = rotation.tolist()
-        write_json(path, data)
+    # Two recordings can replay to the same positions and still differ. The run ID covers every document as final.
+    run = run_digest(session, documents)
+    for stem, data in documents.items():
+        data['run_id'] = run
+        write_json(staged / f'{stem}.json', data)
+    # The 3D room carries the run ID too, so Share can tell this run's page from one copied in.
+    room_page = staged / 'room3d.html'
+    room = json.loads(privacy.ROOM_DATA.search(room_page.read_text(encoding='utf-8'))[2])
+    room['run_id'] = run
+    room_page.write_bytes(room3d.render(room))
     for name, _ in PAGES:
         page = staged / name
         write_page(page, page.read_bytes(), session)
@@ -187,10 +196,13 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
         inventory.start_scratch(scratch)
         inputs, tool, duration = replay.preflight(inputs, scratch, lhtool, stage, cancel, room, anonymize=anonymize,
                                                    remembered=remembered_lhtool)
-        result = replay.run(inputs, scratch, lhtool=tool, cancel=cancel, duration=duration, progress=stage,
-                            keep_scratch=keep_scratch, anonymize=anonymize)
-        stage('Extracting tracking data', 0.55)
-        cache = extract.build(inputs.recording, result, cancel)
+        # Decode the recording while lhtool replays it. Failures still surface in the serial order: a
+        # replay error first, then any decode error. Leaving this block stops and joins the decoder.
+        with extract.decoding(inputs.recording, cancel) as decoded:
+            result = replay.run(inputs, scratch, lhtool=tool, cancel=cancel, duration=duration, progress=stage,
+                                keep_scratch=keep_scratch, anonymize=anonymize)
+            stage('Extracting tracking data', 0.55)
+            cache = extract.build(inputs.recording, result, cancel, decoded)
         if not anonymize:
             print(f'Wrote {cache}', flush=True)
         staged = safe_tree.make_dir(scratch / 'pages')

@@ -593,3 +593,54 @@ def test_lost_at_startup_is_not_an_untimed_loss():
                                         dict(t=2., device=DEVICE, kind='tracking')])
     result = findings.tracking('replay', section)
     assert 'without timestamps' not in result.observation
+
+
+@pytest.mark.parametrize('sweeps, pairs', [(1000, light_planes.MIN_PAIRS - 1), (light_planes.MIN_SWEEPS - 1, 600)])
+def test_cached_verdict_below_the_evidence_limits_is_withheld(tmp_path, sweeps, pairs):
+    # A cache from an older version can hold a verdict that the current limits withhold.
+    p = pair()
+    p.update(sweeps=sweeps, pairs=pairs, verdict='no_finding', pair_verdict='no_finding', gap_ms=[1., 2., 3.])
+    cache = tmp_path / 'cache.npz'
+    np.savez(cache, light_planes=json.dumps([p]))
+    report = light_planes.run(cache, tmp_path, 'Synthetic')
+    row, = json.loads(report.read_bytes())['pairs']
+    assert row['verdict'] is None and row['pair_verdict'] is None
+    assert 'Insufficient evidence' in report.with_suffix('.html').read_text(encoding='utf-8')
+    fresh = pair()
+    np.savez(cache, light_planes=json.dumps([fresh]))
+    (tmp_path / 'fresh').mkdir()
+    assert json.loads(light_planes.run(cache, tmp_path / 'fresh', 'Synthetic').read_bytes())['pairs'][0] == fresh
+
+
+def bearing_session(minutes=10, flat=False):
+    """Usable bins for the first minutes only, the tracker circling the head once every five seconds."""
+    n = minutes * 600
+    t = np.arange(n) * .1
+    bearing = 2 * np.pi * np.arange(n) / 50
+    missing = np.full(n, 20) if flat else np.round(100 * (.2 - .1 * np.cos(bearing - 1.))).astype(int)
+    return t, np.full((n, 2), .1), bearing, 100 - missing, missing
+
+
+def test_bearing_split_uses_the_session_halves():
+    # Loss data from the first half only: the split check has nothing from the second half to compare.
+    fit = loss_map.fit_direction(*bearing_session(), midpoint=600.)
+    assert fit['split_bearings_deg'][1] is None and fit['split_difference_deg'] is None
+    assert fit['confidence'] == 'weak'
+    # Data across the whole session still supports a direction.
+    fit = loss_map.fit_direction(*bearing_session(), midpoint=300.)
+    assert fit['confidence'] == 'moderate' and abs(fit['bearing_deg'] - 57.3) < 1
+
+
+def test_flat_loss_has_no_bearing():
+    fit = loss_map.fit_direction(*bearing_session(flat=True), midpoint=300.)
+    assert fit['confidence'] == 'insufficient' and 'bearing_deg' not in fit
+    assert loss_map.shown_bearing(fit) == '\u2014'
+
+
+def test_bearing_split_at_the_exact_midpoint_not_the_minute():
+    # The midpoint falls inside a minute block. Samples after it belong to the second half only, so data
+    # from one half cannot check itself even when it starts in the midpoint's minute.
+    t, p, bearing, received, missing = bearing_session()
+    fit = loss_map.fit_direction(t + 610, p, bearing, received, missing, midpoint=605.)
+    assert fit['split_bearings_deg'][0] is None and fit['split_difference_deg'] is None
+    assert fit['confidence'] == 'weak'

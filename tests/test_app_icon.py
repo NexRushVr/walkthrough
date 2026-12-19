@@ -234,6 +234,74 @@ def test_failed_write_leaves_nothing_behind(programs):
     assert not any(programs.iterdir())
 
 
+def test_failed_shortcut_write_never_removes_a_file_put_in_its_place(programs):
+    def write(path, *target):
+        path.unlink()
+        path.write_bytes(b'someone else')  # another file under the staged name, not the one this call made
+        raise OSError('disk full')
+
+    with pytest.raises(OSError):
+        shell.create_shortcut(programs, target=TARGET, write=write)
+    assert [path.read_bytes() for path in programs.iterdir()] == [b'someone else']
+
+
+def test_failed_icon_write_never_removes_a_file_put_in_its_place(tmp_path, monkeypatch):
+    pytest.importorskip('PIL')
+    from walkthrough.app import make_icon
+
+    out, other = tmp_path / 'out.ico', tmp_path / 'other.ico'
+
+    class Swapped:
+        """The new file, replaced by another one as soon as it is closed."""
+
+        def __init__(self, stream):
+            self.stream = stream
+
+        def fileno(self):
+            return self.stream.fileno()
+
+        def __enter__(self):
+            return self.stream
+
+        def __exit__(self, *exc):
+            self.stream.close()
+            other.write_bytes(b'theirs')
+            os.replace(other, out)
+
+    def broken(stream):
+        raise OSError('disk full')
+
+    monkeypatch.setattr(make_icon, 'open', lambda path, mode: Swapped(open(path, mode)), raising=False)
+    monkeypatch.setattr(make_icon, 'write_ico', broken)
+    with pytest.raises(OSError, match='disk full'):
+        make_icon.main([str(out)])
+    assert out.read_bytes() == b'theirs'
+
+
+def test_shortcut_never_installs_a_file_put_in_place_of_its_own(programs):
+    def write(path, *target):
+        path.unlink()
+        path.write_bytes(b'someone else')  # the writer returns normally, but this is not the file the call made
+
+    with pytest.raises(OSError):
+        shell.create_shortcut(programs, target=TARGET, write=write)
+    assert [(path.name.endswith('.new'), path.read_bytes()) for path in programs.iterdir()] == [(True, b'someone else')]
+
+
+def test_failed_icon_write_removes_its_own_new_file(tmp_path, monkeypatch):
+    pytest.importorskip('PIL')
+    from walkthrough.app import make_icon
+
+    def broken(stream):
+        stream.write(b'half')
+        raise OSError('disk full')
+
+    monkeypatch.setattr(make_icon, 'write_ico', broken)
+    with pytest.raises(OSError, match='disk full'):
+        make_icon.main([str(tmp_path / 'out.ico')])
+    assert not any(tmp_path.iterdir())
+
+
 @windows_only
 def test_shortcut_that_appears_meanwhile_is_kept(programs):
     def write(path, *target):
@@ -275,3 +343,48 @@ def test_shell_link_carries_the_app_id(programs):
     assert data[:4] == b'L\0\0\0'
     assert shell.APP_ID.encode('utf-16-le') in data
     assert [path.name for path in programs.iterdir()] == ['Walkthrough.lnk']
+
+
+def test_generator_never_overwrites_another_file(tmp_path):
+    pytest.importorskip('PIL')
+    from walkthrough.app import make_icon
+
+    other = tmp_path / 'notes.ico'
+    other.write_bytes(b'someone else')
+    assert make_icon.main([str(other)]) == 1
+    assert other.read_bytes() == b'someone else'
+
+
+def test_leftover_staged_file_is_not_the_shortcut(programs):
+    # A staged file left by an earlier attempt is not a Walkthrough shortcut, and a staged name cannot be
+    # guessed in advance: it is new and random each time.
+    leftover = programs / f'Walkthrough.lnk.{os.getpid()}.new'
+    leftover.write_bytes(b'left over')
+    written = []
+
+    def write(path, *target):
+        assert path.read_bytes() == b''  # created by this call, before the link is written
+        fake_writer(written)(path, *target)
+
+    destination = shell.create_shortcut(programs, target=TARGET, write=write)
+    [(staged, _)] = written
+    assert destination.is_file() and staged.name not in (leftover.name, destination.name)
+    assert leftover.read_bytes() == b'left over'
+
+
+def test_app_id_comes_before_any_startup_failure(monkeypatch):
+    from walkthrough.app import jobs, safety
+
+    order = []
+    monkeypatch.setattr(shell, 'set_app_id', lambda: order.append('app id'))
+    monkeypatch.setattr(jobs, 'start', lambda: order.append('job'))
+
+    def broken(*args):
+        order.append('launch')
+        raise RuntimeError('startup failed')
+
+    monkeypatch.setattr(desktop, '_launch', broken)
+    monkeypatch.setattr(safety, 'record', lambda *args, **kwargs: True)
+    monkeypatch.setattr(safety, '_message_box', lambda *args: order.append('message box'))
+    assert desktop.main([]) == 1
+    assert order == ['app id', 'job', 'launch', 'message box']

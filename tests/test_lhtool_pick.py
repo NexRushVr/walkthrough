@@ -48,6 +48,17 @@ def junctions():
             link.unlink()
 
 
+def settle_tool(app):
+    """Wait for the Overview's tool line, which the app works out on a worker thread."""
+    from time import monotonic, sleep
+
+    deadline = monotonic() + 20
+    while app.tool_pending and monotonic() < deadline:
+        app.poll()
+        sleep(.01)
+    assert not app.tool_pending
+
+
 def tool_at(folder, build=None, version_txt=None):
     tool = folder / 'apps' / 'lhtool.exe'
     tool.parent.mkdir(parents=True, exist_ok=True)
@@ -502,6 +513,7 @@ def test_app_remembers_browsed_tool(app_module, tmp_path):
     app = app_module.App(tmp_path / 'reports', tmp_path / 'scratch', settings=settings)
     assert app.lhtool is None and app.tool_note is None
     app.choose_lhtool(tool)
+    settle_tool(app)
     assert json.loads(settings.read_text()) == {'lhtool': str(tool)}
     assert app.tool_info == f'Replay tool (selected): lhtool 1.2.3 (1a2b3c4, modified) at {tool}'
 
@@ -511,9 +523,11 @@ def test_app_remembers_browsed_tool(app_module, tmp_path):
     hidden.refresh_tool()
     assert hidden.tool_info == 'Replay tool (remembered): lhtool 1.2.3 (modified)'
     hidden.choose_lhtool(tool)
+    settle_tool(hidden)
     assert not hidden.lhtool_remembered and hidden.tool_info.startswith('Replay tool (selected)')
 
     again.forget_lhtool()
+    settle_tool(again)
     assert json.loads(settings.read_text()) == {} and again.lhtool is None
     assert again.tool_info.startswith('Replay tool: no lhtool.exe found.')
     assert app_module.App(tmp_path / 'r', tmp_path / 's', settings=settings).lhtool is None
@@ -592,6 +606,7 @@ def test_overview_follows_new_releases(app_module, replay, tmp_path, monkeypatch
     newer = downloads_release(tmp_path, 'openhouse-new', 1000, {'version': '1.2.4'})
     monkeypatch.setattr(app, '_start', lambda task, **kwargs: None)
     app.start_recording(tmp_path / 'any.lhraw')
+    settle_tool(app)
     assert app.tool_path == newer
     # So does the end of a job.
     newer.unlink()
@@ -599,6 +614,7 @@ def test_overview_follows_new_releases(app_module, replay, tmp_path, monkeypatch
     app.worker.start()
     app.events.put(('cancelled', 'Cancelled'))
     app.poll()
+    settle_tool(app)
     assert app.tool_path == old and app.worker is None
 
 

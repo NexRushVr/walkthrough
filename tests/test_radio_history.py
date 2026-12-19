@@ -1116,3 +1116,18 @@ def test_own_measurements_skip_search_only_for_allowed_disjoint_homes():
         assert radio_history.period_rows(split, 'evening')[A]['current'] == split['day'][A]['current']
         split = radio_history.suggest_split(events, {}, min_samples=1, exclude=[2404])
         assert combinations.called and 2404 not in split['day'][A]['proposed']
+
+
+def test_zip_budget_reads_the_current_log_first(tmp_path, monkeypatch):
+    # The unpack budget covers the whole zip. A large previous log must not use it up before the current log,
+    # which holds the newest readings.
+    import zipfile
+
+    monkeypatch.setattr(radio_history, 'ZIP_SCAN_LIMIT', 4096)
+    old, new = LINES[1], LINES[4]
+    archive = tmp_path / 'bug-report.zip'
+    with zipfile.ZipFile(archive, 'x') as bundle:
+        bundle.writestr('logs/openhouse.previous.txt', old + 'filler line\n' * 1000)
+        bundle.writestr('logs/openhouse.txt', new)
+    dongles = {event['dongle'] for event in radio_history.read_sources([archive]) if event['type'] == 'channels'}
+    assert B in dongles

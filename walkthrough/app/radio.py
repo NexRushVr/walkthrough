@@ -558,8 +558,9 @@ def _split(app, view):
     if view.split is None:
         imgui.text_wrapped('No suggestion: there are no channel readings yet.')
         return
-    if view.settings:
-        imgui.text_wrapped('These suggestions use past readings. They have not been tested.')
+    if any(reason is None for reason in view.split['reasons'].values()):
+        imgui.text_wrapped(radio_page.estimate_note(view.split))
+    names = radio_page.split_names(view.split, view.names)
     # The hours the split was computed for, not the sliders' current position.
     morning, evening = view.morning, view.evening
     for period, hours in (('day', f'{morning:%H:%M}-{evening:%H:%M}'), ('evening', f'{evening:%H:%M}-{morning:%H:%M}')):
@@ -580,7 +581,7 @@ def _split(app, view):
                     imgui.set_tooltip('Contains receiver serials. Keep these settings private.')
         rows = []
         for serial, row in radio_history.period_rows(view.split, period).items():
-            cells = [view.names.get(serial, '-'), ', '.join(map(str, row['current'])) or '-',
+            cells = [names[serial], ', '.join(map(str, row['current'])) or '-',
                      radio_history.estimate_text(row['current_pct'], row['current_measured']),
                      f"{_percent(row['observed_pct'])} ({row['windows']})"]
             if not reason:
@@ -589,6 +590,10 @@ def _split(app, view):
             rows.append(cells)
         if rows:
             _table(f'split-{period}', columns, rows)
+        for note in radio_page.worse_notes(view.split, period, view.names):
+            imgui.push_style_color(imgui.Col_.text, theme.WARN)
+            imgui.text_wrapped(note)
+            imgui.pop_style_color()
 
 
 def _health(view):

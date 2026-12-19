@@ -450,3 +450,101 @@ def test_share_refuses_report_files_from_different_sessions(tmp_path, monkeypatc
     body.write_text(json.dumps(data), encoding='utf-8')
     with pytest.raises(OldReport, match='different sessions'):
         share.export(one, tmp_path / 'share', scratch)
+
+
+def test_closed_edge_views_are_removed(tmp_path, monkeypatch):
+    pytest.importorskip('websocket')
+    from walkthrough.app import share
+
+    launched = []
+    monkeypatch.setattr(share, 'find_edge', lambda: tmp_path / 'example.exe')
+    monkeypatch.setattr(share.subprocess, 'Popen', lambda args, **kwargs: launched.append(args))
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    page = tmp_path / 'index.html'
+    page.write_text('<p>page</p>', encoding='utf-8')
+    share.open_page(page, scratch)
+    profile = Path(launched[0][1].split('=', 1)[1])
+    (profile / 'Default').mkdir()
+    (profile / 'Default' / 'Preferences').write_text('{}', encoding='utf-8')
+    (profile / 'lockfile').write_bytes(b'')  # what Edge keeps while the window is open
+    share.close_views(settle=0)
+    assert (profile / 'Default' / 'Preferences').is_file()  # still in use: left alone
+    (profile / 'lockfile').unlink()  # Edge closed
+    share.close_views(settle=0)
+    assert not profile.exists() and not list(scratch.iterdir())
+
+
+def _edge_view(tmp_path, monkeypatch, process=None):
+    """Open one stand-in Edge view and return (share module, its profile folder)."""
+    pytest.importorskip('websocket')
+    from walkthrough.app import share
+
+    launched = []
+    monkeypatch.setattr(share, '_views', [])
+    monkeypatch.setattr(share, 'find_edge', lambda: tmp_path / 'example.exe')
+    monkeypatch.setattr(share.subprocess, 'Popen', lambda args, **kwargs: launched.append(args) or process)
+    monkeypatch.setattr(share, 'close_views_in_background', lambda: None, raising=False)
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir(exist_ok=True)
+    page = tmp_path / 'index.html'
+    page.write_text('<p>page</p>', encoding='utf-8')
+    share.open_page(page, scratch)
+    return share, Path(launched[-1][1].split('=', 1)[1])
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='junctions are Windows only')
+def test_edge_view_replaced_by_a_junction_is_left_alone(tmp_path, monkeypatch):
+    import _winapi
+
+    share, profile = _edge_view(tmp_path, monkeypatch)
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'keep.txt').write_text('kept', encoding='utf-8')
+    profile.rename(tmp_path / 'moved-profile')
+    _winapi.CreateJunction(str(outside), str(profile))
+    share.close_views(settle=0)
+    assert (outside / 'keep.txt').read_text(encoding='utf-8') == 'kept'
+    assert os.path.lexists(profile)  # the junction itself was not removed either
+    assert not share._views  # a replacement is not ours: never retried
+    os.rmdir(profile)  # the junction itself, for tmp cleanup
+
+
+def test_edge_view_still_running_or_fresh_is_kept(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    running = SimpleNamespace(poll=lambda: None)
+    share, profile = _edge_view(tmp_path, monkeypatch, process=running)
+    share.close_views(settle=0)
+    assert profile.is_dir()  # Edge still runs, even without a lockfile yet
+    running.poll = lambda: 0
+    share.close_views()  # the grace period applies at every sweep, shutdown included
+    assert profile.is_dir()
+    share.close_views(settle=0)
+    assert not profile.exists()
+
+
+def test_app_shutdown_keeps_the_grace_period(tmp_path, monkeypatch):
+    from walkthrough.app.main import App
+
+    share, profile = _edge_view(tmp_path, monkeypatch)
+    App(tmp_path, tmp_path / 'scratch').shutdown()
+    assert profile.is_dir()
+
+
+def test_edge_view_cleanup_runs_off_the_ui_thread(tmp_path, monkeypatch):
+    import threading
+
+    pytest.importorskip('websocket')
+    from walkthrough.app import share
+
+    threads, done = [], threading.Event()
+    monkeypatch.setattr(share, 'close_views', lambda *args, **kwargs: threads.append(threading.current_thread())
+                        or done.set())
+    monkeypatch.setattr(share, 'find_edge', lambda: tmp_path / 'example.exe')
+    monkeypatch.setattr(share.subprocess, 'Popen', lambda args, **kwargs: None)
+    monkeypatch.setattr(share, '_views', [])
+    page = tmp_path / 'index.html'
+    page.write_text('<p>page</p>', encoding='utf-8')
+    share.open_page(page, tmp_path)
+    assert done.wait(10) and threads[0] is not threading.main_thread()

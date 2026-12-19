@@ -134,8 +134,9 @@ def _percent(value):
 
 def suggestion_lines(split, names, morning, evening):
     lines = []
+    shown = radio_page.split_names(split, names)
     if any(split['reasons'][period] is None for period in ('day', 'evening')):
-        lines.append('Loss estimates use past readings. The new split has not been tested.')
+        lines.append(radio_page.estimate_note(split))
     lines.append(f'Day {morning:%H:%M}-{evening:%H:%M}, evening {evening:%H:%M}-{morning:%H:%M} (local)')
     for period in ('day', 'evening'):
         lines.append(f'\n{period.capitalize()}')
@@ -145,13 +146,14 @@ def suggestion_lines(split, names, morning, evening):
         lines.append('Receiver | Current MHz | Estimated loss | Observed loss (windows)'
                      + ('' if reason else ' | Proposed MHz | Estimated loss'))
         for serial, row in radio_history.period_rows(split, period).items():
-            line = (f"{names[serial]} | {row['current']} | "
+            line = (f"{shown[serial]} | {row['current']} | "
                     f"{radio_history.estimate_text(row['current_pct'], row['current_measured'])} | "
                     f"{_percent(row['observed_pct'])} ({row['windows']})")
             if not reason:
                 line += (f" | {row['proposed']} | "
                          f"{radio_history.estimate_text(row['proposed_pct'], row['proposed_measured'])}")
             lines.append(line)
+        lines.extend(radio_page.worse_notes(split, period, names))
     return lines
 
 
