@@ -57,12 +57,16 @@ def load_reports(folder, *, pages=()):
 
 
 def load_report_set(folder, *, pages=()):
+    reports, extras = validated_reports(folder, pages=pages)
+    return reports, extras['timeline']
+
+
+def validated_reports(folder, *, pages=()):
     """Validate the report set, including any finished pages that will be reused."""
     reports = [check_report(json.loads((folder / f'{stem}.json').read_bytes())) for stem in REPORTS]
     extras = {stem: load_optional(folder, stem) for stem in OPTIONAL}
     if any(data is None and f'{stem}.html' in pages for stem, data in extras.items()):
         raise OldReport()
-    activity = extras['timeline']
     checked = [*reports, *(data for data in extras.values() if data is not None)]
     if len({(data.get('session_id'), data.get('run_id'), data.get('recording')) for data in checked}) != 1:
         if (len({data.get('session_id') for data in checked}) == 1
@@ -77,7 +81,7 @@ def load_report_set(folder, *, pages=()):
         with page:
             if SCHEMA_TAG.encode() not in page.read(512):
                 raise OldReport()
-    return reports, activity
+    return reports, extras
 
 
 def lower_priority():

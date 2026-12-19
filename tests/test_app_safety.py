@@ -66,6 +66,7 @@ def frames(app, size=(1200, 735), scale=1):
         io.fonts.get_tex_data_as_rgba32()
 
         def render():
+            app.poll()
             imgui.new_frame()
             app.render(title)
             imgui.render()

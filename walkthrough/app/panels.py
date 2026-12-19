@@ -1,19 +1,50 @@
 """Render a completed Walkthrough report in the desktop tabs."""
 
 from dataclasses import dataclass
+from functools import cached_property
 import json
 
 from imgui_bundle import IM_COL32, imgui, implot
 import numpy as np
 
-from walkthrough import replay, role_map, timeline, timeline_page
-from walkthrough.anonymize import ROOM_DATA
-from walkthrough.findings import CLOCKS, FINDING, PAGES, summarize
-from walkthrough.light_planes import LH2_REQUIRED
-from walkthrough.loss_map import UNMEASURED
-from walkthrough.report import check_report, load_optional, load_report_set, pct
+from walkthrough import replay
+from walkthrough.report import check_report, pct, validated_reports
 
-from . import live, radio as radio_over_time, sessions, theme, view3d
+from . import live, radio as radio_over_time, theme, view3d
+from .textures import Image
+
+
+ACTIVITY_COLORS = {
+    'still': bytes((66, 78, 91, 255)),
+    'light': bytes((87, 191, 132, 255)),
+    'active': bytes((110, 168, 255, 255)),
+    'fast': bytes((255, 145, 60, 255)),
+    'unknown': bytes((160, 160, 160, 255)),
+}
+
+
+def activity_image(devices):
+    """One row per device, one texel per second including the partial last second."""
+    width = len(next(iter(devices.values()))['bins'])
+    pixels = b''.join(ACTIVITY_COLORS[b['activity']] for row in devices.values() for b in row['bins'])
+    if not width or any(len(row['bins']) != width for row in devices.values()):
+        raise ValueError('Inconsistent Timeline bins.')
+    return Image(width, len(devices), pixels)
+
+
+def room_summary(path):
+    """The standalone viewer reads geometry from disk. Keep only the desktop fields."""
+    from walkthrough.anonymize import ROOM_DATA
+
+    embedded = ROOM_DATA.search(path.read_text(encoding='utf-8'))
+    if embedded is None:
+        raise ValueError('The 3D report is missing its room data.')
+    room = check_report(json.loads(embedded[2]))
+    reflections = room['reflections']
+    return dict(duration=room['duration'], path_count=len(room['paths']),
+                bases={key: dict(position=base['position']) for key, base in room['bases'].items()},
+                reflections=dict(note=reflections['note'], surface_count=len(reflections['surfaces']),
+                                 hit_count=len(reflections['hits'])))
 
 
 @dataclass
@@ -26,16 +57,106 @@ class PanelData:
     summary: list
     activity: dict
     roles: dict
+    _roll: tuple | None = None
+    _clips: tuple = ()
+
+    @cached_property
+    def activity_image(self):
+        return activity_image(self.activity['devices'])
+
+    def clips(self, roll):
+        if roll != self._roll:
+            from walkthrough import timeline, timeline_page
+
+            duration = self.activity['duration_s'] or 1
+            groups = []
+            number = 0
+            for field, title in [('clips', 'Problems'), ('highlights', 'Fast movement')]:
+                events = [e for clip in self.activity[field] for e in clip['evidence']]
+                clips = timeline.suggestions(events, duration, *roll)
+                summary = timeline_page.summary(dict(self.activity, clips=clips)) if field == 'clips' else None
+                rows = []
+                for clip in clips:
+                    number += 1
+                    strongest = max(clip['evidence'], key=lambda e: e['severity'])
+                    label = (f"#{number}  {clip['start_s']:.2f} to {clip['end_s']:.2f} s. "
+                             + timeline_page.evidence(strongest))
+                    rows.append((number, label, clip))
+                groups.append((summary, f'{title} ({len(clips)})', rows))
+            self._clips, self._roll = tuple(groups), roll
+        return self._clips
+
+    @cached_property
+    def role_scores(self):
+        return [
+            (serial, row['guess'], f'{row["confidence"]:.0%}', _number(ev['pose_s'], ' s'),
+             _number(ev['height_m'], ' m', 2), _number(ev['gyro_rms_dps'], ' deg/s'))
+            for serial, row in self.body['devices'].items() if (ev := row['evidence'])
+        ]
+
+    @cached_property
+    def motion_rows(self):
+        return [
+            (serial, row['model'] or '-', _number(ev['below_head_m'], ' m', 2),
+             _number(ev['horizontal_swing_p80_m'], ' m', 2), _number(ev['position_spread_p95_m'], ' m', 2))
+            for serial, row in self.body['devices'].items() if (ev := row['evidence'])
+        ]
+
+    @cached_property
+    def wireless_rows(self):
+        return [
+            (serial, row['receiver'] or '-', f'{row["received"]:,}',
+             f'{row["missing"]:,}' if row['missing'] is not None else '-',
+             _number(row['missing_pct'], '%', 2) if row.get('motion_measured', True) else 'Insufficient evidence',
+             sum(int(cell[4]) for cell in row['floor_cells']) if row.get('motion_measured', True) else '-')
+            for serial, row in self.radio['devices'].items()
+        ]
+
+    @cached_property
+    def station_rows(self):
+        return [
+            (name, base['channel'] or '-', f'{sum(d["seen"] for d in base["devices"]):,}',
+             f'{sum(d["expected"] for d in base["devices"]):,}', base['lit_voxels'], base['shadow_voxels'])
+            for name, base in self.coverage['bases'].items()
+        ]
+
+    @cached_property
+    def map_rows(self):
+        from walkthrough import role_map
+
+        return [[str(item).replace('\u2014', '-') for item in row] for row in role_map.role_rows(self.roles)]
+
+    @cached_property
+    def map_checks(self):
+        from walkthrough import role_map
+
+        return [line.replace('<strong>', '').replace('</strong>', '') for line in role_map.checks(self.roles)]
+
+    @cached_property
+    def wireless_names(self):
+        return list(self.radio['devices'])
+
+    @cached_property
+    def loss_maxima(self):
+        maxima = {}
+        for name, (_, loss) in self.timelines.items():
+            observed = loss[np.isfinite(loss)]
+            maxima[name] = observed.max() if observed.size else None
+        return maxima
+
+    @cached_property
+    def blocker_rows(self):
+        return [(name, b['confidence'], ', '.join(f'{v:.2f}' for v in b['xyz_m']), b['shadow_rays'], b['lit_rays'])
+                for name, base in self.coverage['bases'].items() for b in base['blockers']]
 
     @classmethod
     def load(cls, result):
+        from walkthrough.findings import PAGES, summarize
+
         pages = ['index.html', *(name for name, _ in PAGES)]
-        reports, activity = load_report_set(result.out, pages=pages)
+        reports, extras = validated_reports(result.out, pages=pages)
         body, radio, coverage, planes, driver = reports
-        embedded = ROOM_DATA.search((result.out / 'room3d.html').read_text(encoding='utf-8'))
-        if embedded is None:
-            raise ValueError('The 3D report is missing its room data.')
-        room = check_report(json.loads(embedded[2]))
+        room = room_summary(result.out / 'room3d.html')
         timelines = {}
         for serial, row in radio['devices'].items():
             bins = row['time_counts'] if row.get('motion_measured', True) else []
@@ -44,7 +165,7 @@ class PanelData:
                              for _, received, missing in bins], dtype=float)
             timelines[serial] = seconds, loss
         summary = summarize(body, radio, coverage, planes, driver)
-        return cls(body, radio, coverage, room, timelines, summary, activity, load_optional(result.out, 'role_map'))
+        return cls(body, radio, coverage, room, timelines, summary, extras['timeline'], extras['role_map'])
 
 
 def _table(name, columns, rows):
@@ -131,6 +252,8 @@ def overview(app):
                            '(Walkthrough uses your saved room map and shows a warning if there is no map beside it), '
                            'or drop a recording together with its roommap.json.')
         return
+    from walkthrough.findings import CLOCKS, FINDING
+
     data = app.data
     imgui.spacing()
     imgui.separator_text('What went wrong?')
@@ -174,18 +297,11 @@ def body(app):
         imgui.text_disabled('Not enough valid poses to infer body roles.')
     else:
         imgui.text_wrapped('Body roles and confidence scores are inferred from recorded motion and replay poses.')
-        _table('roles', ('Device', 'Likely role', 'Score', 'Pose time', 'Height', 'Gyro RMS'), (
-            (serial, row['guess'], f'{row["confidence"]:.0%}', _number(ev['pose_s'], ' s'),
-             _number(ev['height_m'], ' m', 2), _number(ev['gyro_rms_dps'], ' deg/s'))
-            for serial, row in devices.items() if (ev := row['evidence'])
-        ))
+        _table('roles', ('Device', 'Likely role', 'Score', 'Pose time', 'Height', 'Gyro RMS'), app.data.role_scores)
         imgui.spacing()
         imgui.separator_text('Motion evidence')
-        _table('motion', ('Device', 'Model', 'Below head', 'Horizontal swing', 'P95 position spread'), (
-            (serial, row['model'] or '-', _number(ev['below_head_m'], ' m', 2),
-             _number(ev['horizontal_swing_p80_m'], ' m', 2), _number(ev['position_spread_p95_m'], ' m', 2))
-            for serial, row in devices.items() if (ev := row['evidence'])
-        ))
+        _table('motion', ('Device', 'Model', 'Below head', 'Horizontal swing', 'P95 position spread'),
+               app.data.motion_rows)
     if imgui.button('Open body report'):
         app.open_report('body_roles.html')
 
@@ -197,15 +313,17 @@ def body_map(app):
                        'are unknown. Roles are guesses unless confirmed. Times for a role add up over all of its devices, '
                        'so they can exceed the session length, and rates are per occupied device-minute.')
     if not data['coverage_measured']:
+        from walkthrough.light_planes import LH2_REQUIRED
+
         imgui.text_wrapped(f'Coverage was not measured: no recorded light. {LH2_REQUIRED}')
     elif data['base_count'] == 1:
         imgui.text_colored(theme.WARN, 'One base station: every measured second counts as weak coverage.')
     _table('body-map', ('Role', 'Devices', 'Dwell (s)', 'Cells', 'Weak (s) of measured', 'Loss starts', 'Per device-minute'),
-           [[str(item).replace('\u2014', '-') for item in row] for row in role_map.role_rows(data)])
+           app.data.map_rows)
     imgui.spacing()
     imgui.separator_text('Totals check')
-    for line in role_map.checks(data):
-        imgui.text_wrapped(line.replace('<strong>', '').replace('</strong>', ''))
+    for line in app.data.map_checks:
+        imgui.text_wrapped(line)
     if imgui.button('Open body-part map'):
         app.open_report('role_map.html')
 
@@ -219,36 +337,32 @@ def radio(app):
                            'exchanges. Only gaps up to 0.2 s with a position appear on the map.')
         if note := app.data.radio.get('position_note'):
             imgui.text_wrapped(note)
-        _table('wireless', ('Device', 'Receiver', 'Samples', 'Missing', 'Loss', 'Hot spots'), (
-            (serial, row['receiver'] or '-', f'{row["received"]:,}',
-             f'{row["missing"]:,}' if row['missing'] is not None else '-',
-             _number(row['missing_pct'], '%', 2) if row.get('motion_measured', True) else 'Insufficient evidence',
-             sum(int(cell[4]) for cell in row['floor_cells']) if row.get('motion_measured', True) else '-')
-            for serial, row in devices.items()
-        ))
+        _table('wireless', ('Device', 'Receiver', 'Samples', 'Missing', 'Loss', 'Hot spots'), app.data.wireless_rows)
         imgui.spacing()
         imgui.separator_text('Loss over time')
-        names = list(devices)
+        names = app.data.wireless_names
         imgui.set_next_item_width(imgui.get_font_size() * 22)
         _, app.radio_device = imgui.combo('Device', app.radio_device, names)
         serial = names[app.radio_device]
         row = devices[serial]
         seconds, loss = app.data.timelines[serial]
-        observed = loss[np.isfinite(loss)]
-        if observed.size and implot.begin_plot('##wireless-timeline', (-1, imgui.get_font_size() * 15),
-                                               implot.Flags_.no_legend):
+        maximum = app.data.loss_maxima[serial]
+        if maximum is not None and implot.begin_plot('##wireless-timeline', (-1, imgui.get_font_size() * 15),
+                                                     implot.Flags_.no_legend):
             try:
                 implot.setup_axes('Session time (s)', 'Missing (%)')
                 implot.setup_axes_limits(0, max(seconds[-1], app.data.radio['time_bin_s']),
-                                         0, max(1, observed.max() * 1.2))
+                                         0, max(1, maximum * 1.2))
                 implot.set_next_line_style(theme.ACCENT, 2)
                 implot.set_next_marker_style(implot.Marker_.circle, 2)
                 implot.plot_line('Missing motion samples', seconds, loss)
             finally:
                 implot.end_plot()
         if not row.get('motion_measured', True):
+            from walkthrough.loss_map import UNMEASURED
+
             imgui.text_wrapped(UNMEASURED)
-        elif not observed.size:
+        elif maximum is None:
             imgui.text_disabled('Not enough motion samples to plot loss.')
         bearing = row['direction'].get('bearing_deg')
         if bearing is not None:
@@ -262,6 +376,8 @@ def radio(app):
 def base_stations(app):
     bases = app.data.coverage['bases']
     if not any(base['active_s'] for base in bases.values()):
+        from walkthrough.light_planes import LH2_REQUIRED
+
         imgui.text_wrapped(LH2_REQUIRED)
     if not bases:
         imgui.text_disabled('No placed base stations in the saved room.')
@@ -270,21 +386,14 @@ def base_stations(app):
             imgui.text_colored(theme.WARN, 'Coverage is from one base station.')
         imgui.text_wrapped('A sweep is a half turn. Seeing it requires light on two sensors. '
                            'Expected sweeps, shadows and blockers are inferred.')
-        _table('stations', ('Base station', 'Channel', 'Sweeps seen', 'Expected', 'Lit voxels', 'Shadow voxels'), (
-            (name, base['channel'] or '-', f'{sum(d["seen"] for d in base["devices"]):,}',
-             f'{sum(d["expected"] for d in base["devices"]):,}', base['lit_voxels'], base['shadow_voxels'])
-            for name, base in bases.items()
-        ))
+        _table('stations', ('Base station', 'Channel', 'Sweeps seen', 'Expected', 'Lit voxels', 'Shadow voxels'), app.data.station_rows)
         if not any(base['lit_voxels'] or base['shadow_voxels'] for base in bases.values()):
             imgui.text_disabled('Not enough data to classify any voxels as lit or shadowed.')
         imgui.spacing()
         imgui.separator_text('Inferred blockers')
-        blockers = [(name, blocker) for name, base in bases.items() for blocker in base['blockers']]
-        if blockers:
-            _table('blockers', ('Base', 'Confidence', 'Room position (m)', 'Shadow rays', 'Clear rays'), (
-                (name, b['confidence'], ', '.join(f'{v:.2f}' for v in b['xyz_m']), b['shadow_rays'], b['lit_rays'])
-                for name, b in blockers
-            ))
+        if app.data.blocker_rows:
+            _table('blockers', ('Base', 'Confidence', 'Room position (m)', 'Shadow rays', 'Clear rays'),
+                   app.data.blocker_rows)
         else:
             imgui.text_disabled('No blocker passed the clearance checks.')
     if imgui.button('Open coverage report'):
@@ -295,8 +404,8 @@ def reflections(app):
     layer = app.data.room['reflections'] if app.data is not None else None
     if layer and layer['note'] != 'None found. No reflections JSON supplied.':
         imgui.text_wrapped(layer['note'])
-        _table('reflected', ('Layer', 'Count'), (('Fitted surfaces', len(layer['surfaces'])),
-                                                 ('Sampled hit locations', len(layer['hits']))))
+        _table('reflected', ('Layer', 'Count'), (('Fitted surfaces', layer['surface_count']),
+                                                 ('Sampled hit locations', layer['hit_count'])))
         if imgui.button('Open reflections in 3D view'):
             app.open_report('room3d.html')
     else:
@@ -308,23 +417,30 @@ def activity(app):
     data = app.data.activity
     if imgui.button('Open Timeline report'):
         app.open_report('timeline.html')
-    colors = dict(zip(timeline.CLASSES, (IM_COL32(66, 78, 91, 255), IM_COL32(87, 191, 132, 255),
-                                       IM_COL32(110, 168, 255, 255), IM_COL32(255, 145, 60, 255),
-                                       IM_COL32(160, 160, 160, 255))))
     imgui.text_wrapped('Still (slate), light (green), active (blue), fast (orange), unknown (gray)')
     duration = data['duration_s'] or 1
-    for name, row in data['devices'].items():
+    for index, (name, row) in enumerate(data['devices'].items()):
         imgui.text_unformatted(f"{name} ({row['kind']})")
         start = imgui.get_cursor_screen_pos()
         width = max(1, imgui.get_content_region_avail().x)
         height = imgui.get_font_size() * .8
         imgui.dummy((width, height))
+        if not imgui.is_item_visible():
+            continue
         draw = imgui.get_window_draw_list()
-        for i, b in enumerate(row['bins']):
-            left = start.x + width * i / duration
-            right = start.x + width * min(duration, i + 1) / duration
-            draw.add_rect_filled((left, start.y), (right, start.y + height), colors[b['activity']])
-        if imgui.is_item_hovered():
+        image = app.data.activity_image
+        texture = app.textures.get(image) if app.textures else None
+        if texture:
+            v = (index + .5) / image.height
+            draw.add_image(texture, start, (start.x + width, start.y + height),
+                           (0, v), (duration / image.width, v))
+        else:
+            for i, b in enumerate(row['bins']):
+                left = start.x + width * i / duration
+                right = start.x + width * min(duration, i + 1) / duration
+                draw.add_rect_filled((left, start.y), (right, start.y + height),
+                                     IM_COL32(*ACTIVITY_COLORS[b['activity']]))
+        if imgui.is_item_hovered() and row['bins']:
             t = int((imgui.get_mouse_pos().x - start.x) / width * duration)
             imgui.set_tooltip(f"{t} s, {row['bins'][min(t, len(row['bins'])-1)]['activity']}")
     imgui.text_wrapped('Longest quiet stretches (seconds)')
@@ -339,18 +455,12 @@ def activity(app):
     imgui.text_wrapped('Private ZIPs include extra replay warm-up, starting at 15 s and extending back to '
                        'the recording start if needed. The entire displayed range must pass parity.'
                        if allowed else 'Open the original in private mode to trim.')
-    number = 0
-    for field, title in [('clips', 'Problems'), ('highlights', 'Fast movement')]:
-        events = [e for clip in data[field] for e in clip['evidence']]
-        clips = timeline.suggestions(events, duration, pre, post)
-        if field == 'clips':
-            imgui.text_wrapped(timeline_page.summary(dict(data, clips=clips)))
-        imgui.separator_text(f'{title} ({len(clips)})')
-        for clip in clips:
-            number += 1
-            strongest = max(clip['evidence'], key=lambda e: e['severity'])
-            imgui.text_wrapped(f"#{number}  {clip['start_s']:.2f} to {clip['end_s']:.2f} s. "
-                               + timeline_page.evidence(strongest))
+    for summary, title, clips in app.data.clips(app.clip_roll):
+        if summary:
+            imgui.text_wrapped(summary)
+        imgui.separator_text(title)
+        for number, label, clip in clips:
+            imgui.text_wrapped(label)
             if allowed:
                 imgui.begin_disabled(app.busy or app.dialog is not None)
                 if imgui.button(f'Trim this clip##{number}'):
@@ -371,6 +481,12 @@ def share(app):
             app.open_folder(app.shared_path)
 
 
+def sessions(app):
+    from .sessions import draw
+
+    draw(app)
+
+
 TABS = {
     'Overview': overview,
     'Live overlay': live.draw,
@@ -382,7 +498,7 @@ TABS = {
     'Base stations': base_stations,
     '3D room': view3d.draw,
     'Reflections': reflections,
-    'Sessions': sessions.draw,
+    'Sessions': sessions,
     'Export/Share': share,
 }
 

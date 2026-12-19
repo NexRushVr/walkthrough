@@ -1,0 +1,161 @@
+"""Desktop caches must preserve the original bins, hover data and chart colors."""
+
+from unittest.mock import Mock
+
+import pytest
+
+pytest.importorskip('imgui_bundle')
+
+from walkthrough import timeline
+from walkthrough.app import panels, textures
+
+
+def test_activity_pixels_and_clip_inputs(monkeypatch):
+    colors = [(66, 78, 91), (87, 191, 132), (110, 168, 255), (255, 145, 60), (160, 160, 160)]
+    devices = {key: dict(bins=[dict(activity=c) for c in levels])
+               for key, levels in [('A', timeline.CLASSES), ('B', reversed(timeline.CLASSES))]}
+    activity = dict(devices=devices, duration_s=4.25, clips=[], highlights=[], quiet_pct=0)
+    data = panels.PanelData({}, {}, {}, {}, {}, [], activity, {})
+    image = data.activity_image
+    assert image is data.activity_image
+    assert (image.width, image.height) == (5, 2)
+    assert image.pixels == b''.join(bytes((*rgb, 255)) for rgb in colors + colors[::-1])
+    suggest = Mock(wraps=timeline.suggestions)
+    monkeypatch.setattr(timeline, 'suggestions', suggest)
+    first = data.clips((2, 3))
+    assert first is data.clips((2, 3))
+    assert suggest.call_count == 2
+    data.clips((2, 4))
+    assert suggest.call_count == 4
+    other = panels.PanelData({}, {}, {}, {}, {}, [], activity, {})
+    other.clips((2, 4))
+    assert suggest.call_count == 6
+
+
+def test_one_upload_per_image_released_on_replacement_or_close():
+    gl = Mock()
+    gl.glGetIntegerv.return_value = 2048
+    gl.glGenTextures.side_effect = [11, 12]
+    cache = textures.Textures(gl)
+    image = textures.Image(1, 1, bytes(4))
+    assert cache.get(image) == cache.get(image) == 11
+    gl.glTexImage2D.assert_called_once()
+    cache.collect()
+    gl.glDeleteTextures.assert_not_called()
+    image = textures.Image(2, 1, bytes(8))
+    assert cache.get(image) == 12
+    cache.collect()
+    gl.glDeleteTextures.assert_called_once_with([11])
+    cache.collect(closing=True)
+    gl.glDeleteTextures.assert_called_with([12])
+
+
+def test_upload_failure_is_recoverable(monkeypatch):
+    gl = Mock()
+    gl.glGetIntegerv.return_value = 2048
+    gl.glGenTextures.return_value = 11
+    gl.glTexImage2D.side_effect = RuntimeError()
+    monkeypatch.setattr(textures.safety, 'record', Mock())
+    cache = textures.Textures(gl)
+    image = textures.Image(1, 1, bytes(4))
+    assert cache.get(image) is cache.get(image) is None
+    gl.glTexImage2D.assert_called_once()
+    gl.glDeleteTextures.assert_called_once_with([11])
+
+
+def test_heatmap_rgba_matches_implot_palette_and_hover():
+    from imgui_bundle import imgui, implot
+    from walkthrough.app import radio
+
+    chart = radio.RadioChart.build(dict(
+        frequencies=[100, 200], columns=['00:00', '01:00', '02:00'], days=1,
+        loss=[[None, None, 0], [5, 10, 40]], measured=[[0, 0, 15], [1, 20, 20]], off=[[0, 2, 0], [1, 0, 0]]))
+    context = imgui.create_context()
+    plot = implot.create_context()
+    try:
+        palette = implot.add_colormap('reference', radio._PALETTE)
+        expected = bytearray()
+        for index in (0, 1, radio._shade(0), radio._shade(5, True), radio._shade(10), radio._shade(40)):
+            color = implot.sample_colormap(index / (len(radio._PALETTE) - 1), palette)
+            expected.extend(round(v * 255) for v in color)
+        assert chart.image is chart.image
+        assert (chart.image.width, chart.image.height) == (3, 2)
+        assert chart.image.pixels == expected
+        assert chart.tooltip(1, 0) == '200 MHz, 00:00: 5.0% mean loss, 1 reading, 1 off'
+    finally:
+        implot.destroy_context(plot)
+        imgui.destroy_context(context)
+
+
+@pytest.mark.parametrize('minutes', [None, 1, 5, 10, 30, 60])
+def test_timeline_maps_match_two_pass_reference(monkeypatch, minutes):
+    from datetime import datetime, timedelta
+    from walkthrough import radio_history, radio_page
+
+    start = datetime(2025, 1, 1, 0, 4, 15)
+    events = [dict(type='channels', time=start + timedelta(minutes=n), dongle='A',
+                   loss={'2404': value, '2409': None})
+              for n, value in [(0, 1), (101, 10), (245, None), (245, 5), (245, 9), (780, 7)]]
+    grid = radio_history.channel_grids(events, minutes)['A']
+    step = timedelta(minutes=grid.bin_minutes)
+    columns = [when.isoformat(' ', timespec='minutes') for when in grid.starts]
+    expected = radio_page._map('One', columns, events, lambda when: (when - grid.starts[0]) // step,
+                               bin_minutes=grid.bin_minutes)
+    assert expected['loss'] == grid.loss
+    monkeypatch.setattr(radio_history, '_grid_cells', Mock(side_effect=AssertionError('duplicate aggregation')))
+    assert radio_page.timeline_maps(events, {'A': 'One'}, minutes) == ([expected], set())
+
+
+def test_loaded_snapshot_reuses_role_map_and_releases_room_geometry(tmp_path, monkeypatch):
+    import json
+    from walkthrough import report
+    from walkthrough.anonymize import ROOM_DATA
+    from walkthrough.app.demo import make_result
+
+    result = make_result(tmp_path)
+    original = report.load_optional
+    reads = []
+
+    def read(folder, stem):
+        value = original(folder, stem)
+        if stem == 'role_map':
+            reads.append(value)
+        return value
+
+    monkeypatch.setattr(report, 'load_optional', read)
+    data = panels.PanelData.load(result)
+    assert len(reads) == 1 and data.roles is reads[0]
+    room = json.loads(ROOM_DATA.search((result.out / 'room3d.html').read_text(encoding='utf-8'))[2])
+    assert data.room['path_count'] == len(room['paths'])
+    assert data.room['reflections']['hit_count'] == len(room['reflections']['hits'])
+    assert data.room['reflections']['surface_count'] == len(room['reflections']['surfaces'])
+    assert not {'paths', 'coverage', 'radio'} & data.room.keys()
+    assert data.map_rows is data.map_rows and data.map_checks is data.map_checks
+    assert data.wireless_rows is data.wireless_rows and data.loss_maxima is data.loss_maxima
+    fresh = panels.PanelData.load(result)
+    assert fresh.map_rows == data.map_rows and fresh.map_rows is not data.map_rows
+
+
+def test_activity_draws_only_visible_rows_and_crops_partial_second(monkeypatch):
+    from types import SimpleNamespace
+
+    imgui = Mock()
+    imgui.get_cursor_screen_pos.return_value = SimpleNamespace(x=0, y=0)
+    imgui.get_content_region_avail.return_value.x = 150
+    imgui.get_font_size.return_value = 10
+    imgui.is_item_visible.side_effect = [False, True]
+    imgui.is_item_hovered.return_value = True
+    imgui.get_mouse_pos.return_value.x = 130
+    imgui.slider_float.side_effect = lambda label, value, *args: (False, value)
+    imgui.button.return_value = False
+    monkeypatch.setattr(panels, 'imgui', imgui)
+    devices = {key: dict(kind='sample', bins=[dict(activity='still'), dict(activity='light')])
+               for key in ('A', 'B')}
+    activity = dict(devices=devices, duration_s=1.5, clips=[], highlights=[], quiet=[], quiet_pct=0)
+    data = panels.PanelData({}, {}, {}, {}, {}, [], activity, {})
+    app = SimpleNamespace(data=data, textures=Mock(), result=SimpleNamespace(source=None), clip_roll=(0, 0))
+    app.textures.get.return_value = 11
+    panels.activity(app)
+    imgui.get_window_draw_list.return_value.add_image.assert_called_once_with(
+        11, imgui.get_cursor_screen_pos.return_value, (150, 8), (0, .75), (.75, .75))
+    imgui.set_tooltip.assert_called_once_with('1 s, light')

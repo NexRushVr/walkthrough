@@ -1,6 +1,5 @@
 """Build a set of offline Walkthrough pages from an openhouse capture."""
 
-import argparse
 from contextlib import ExitStack
 from dataclasses import dataclass
 import hashlib
@@ -11,11 +10,14 @@ import shutil
 import sys
 from tempfile import gettempdir
 
+# Avoid reserving a large BLAS worker pool for small matrices. Respect an explicit override.
+os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
 import numpy as np
 
 from . import anonymize as privacy
 from . import (ab, body_roles, catalog, compare, driver_log, extract, inventory, light_planes, loss_map,
                occlusion_map, radio_cli, replay, role_map, room3d, safe_tree, timeline, timeline_page, trim, video)
+from .arguments import argument_parser
 from .findings import PAGES, write_index as _write_index
 from .report import DATA_STEMS, load, lower_priority, run_digest, write_json, write_page, write_report
 
@@ -34,24 +36,6 @@ class RunResult:
     room_note: str | None = None
     anonymized: bool = False
     source: Path | replay.Inputs | None = None
-
-
-def argument_parser(argv, **kwargs):
-    # argparse can echo unrecognized arguments before it returns a namespace.
-    tokens = sys.argv[1:] if argv is None else argv
-    live = kwargs.get('prog') == 'walkthrough' and next(
-        (token for token in tokens if not token.startswith('-')), None) == 'live'
-    if not live and '--anonymize' not in tokens:
-        return argparse.ArgumentParser(**kwargs)
-
-    class AnonymousParser(argparse.ArgumentParser):
-        def error(self, message):
-            if live:
-                super().error('Use live [calibrate] with --layout corner|vertical, --rotate 0|90|180|270, '
-                              '--turn 0 to 359, --knees balanced|smooth|fast, --show-all-stations or --demo.')
-            super().error('Invalid arguments. See --help for usage.')
-
-    return AnonymousParser(**kwargs)
 
 
 def error_message(error, anonymize, *, sharing=False):

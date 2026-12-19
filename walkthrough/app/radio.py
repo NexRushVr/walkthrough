@@ -8,6 +8,7 @@ both when it closes. Handlers are small functions of the app, so tests drive the
 from colorsys import hls_to_rgb
 from dataclasses import dataclass, field
 from datetime import time as clock_time
+from functools import cached_property
 import json
 from pathlib import Path
 from threading import Event, Thread
@@ -18,6 +19,7 @@ import numpy as np
 from walkthrough import radio_cli, radio_history, radio_page, replay
 
 from . import safety, theme
+from .textures import Image
 
 
 BIN_LABELS = ('Automatic', *(f'{minutes} min' for minutes in radio_page.BIN_CHOICES))
@@ -35,6 +37,7 @@ _PALETTE = np.array([
     *((*hls_to_rgb(hue / 360, radio_page.LIGHTNESS / 100, radio_page.SATURATION / 100), alpha)
       for alpha in (1, radio_page.FAINT_OPACITY / 100) for hue in range(_HUES)),
 ], dtype=np.float32)
+_RGBA = np.rint(_PALETTE * 255).astype(np.uint8)
 
 
 def _shade(value, faint=False):
@@ -73,6 +76,26 @@ class RadioChart:
                            'each numbered day.')
             note = ''
         return cls(data, colors, description, note)
+
+    @cached_property
+    def image(self):
+        rows, width = self.colors.shape
+        return Image(width, rows, _RGBA[self.colors.astype(np.intp)].tobytes())
+
+    @cached_property
+    def frequencies(self):
+        return [str(freq) for freq in reversed(self.data['frequencies'])]
+
+    @cached_property
+    def ticks(self):
+        columns = self.data['columns']
+        dated = 'bin_minutes' in self.data
+        width = len(columns)
+        step = max(1, (width + 2) // 4) if dated else max(1, width // 12)
+        labels = [when[5:] if dated else (when[:2] if len(when) == 5 else when) for when in columns[::step]]
+        if len(labels) == 1:
+            labels.append('')  # ImPlot requires two ticks. Place the spare outside the plot.
+        return step, labels
 
     def tooltip(self, row, col):
         data = self.data
@@ -114,6 +137,20 @@ class RadioView:
     split_error: str | None
     settings: dict  # period -> settings JSON with exact serials; empty in anonymous mode
     options: Options = field(default_factory=Options)  # what the charts and the split were built with
+
+    @cached_property
+    def receivers(self):
+        return sorted(self.clock)
+
+    @cached_property
+    def health_rows(self):
+        rows = []
+        for name, row in self.summary['receivers'].items():
+            rate = row['sync_losses_per_hour']
+            rows.append((name, f"{row['day_readings']:,} ({row['days']})",
+                         f"{row['evening_readings']:,} ({row['evenings']})", f"{row['sync_windows']:,}",
+                         f"{row['sync_losses']:,}", '-' if rate is None else f'{rate:.2f}', f"{row['cycle_restarts']:,}"))
+        return rows
 
     @property
     def morning(self):
@@ -475,47 +512,50 @@ def handle(app, event, value):
     return True
 
 
-def _heatmap(chart):
-    data = chart.data
-    columns = data['columns']
-    rows, width = chart.colors.shape
-    dated = 'bin_minutes' in data
-    font = imgui.get_font_size()
-    imgui.text_wrapped(chart.description)
+def _plot_cells(chart, low, high):
+    """Fallback for headless frames and drivers without a usable texture."""
     name = 'Walkthrough channel loss'
     if implot.get_colormap_index(name) == -1:
         implot.add_colormap(name, _PALETTE)
     implot.push_colormap(name)
     try:
-        flags = implot.Flags_.canvas_only | implot.Flags_.no_menus | implot.Flags_.no_box_select
-        # Keep the last date label inside the panel even when its bin is very narrow.
-        implot.push_style_var(implot.StyleVar_.plot_padding, (font * (3.2 if dated else 1), font * .75))
-        try:
-            if implot.begin_plot('##channel-loss', (-1, font * 23), flags):
-                try:
-                    axes = implot.AxisFlags_.no_grid_lines | implot.AxisFlags_.no_tick_marks
-                    implot.setup_axes('', 'MHz', axes, axes)
-                    implot.setup_axes_limits(0, width, 0, rows, implot.Cond_.always)
-                    implot.setup_axis_ticks(implot.ImAxis_.y1, .5, rows - .5, rows,
-                                            [str(freq) for freq in reversed(data['frequencies'])], False)
-                    step = max(1, (width + 2) // 4) if dated else max(1, width // 12)
-                    labels = [when[5:] if dated else (when[:2] if len(when) == 5 else when) for when in columns[::step]]
-                    if len(labels) == 1:
-                        # ImPlot's range overload requires two ticks. Put the spare outside the plot.
-                        labels.append('')
-                    implot.setup_axis_ticks(implot.ImAxis_.x1, .5, .5 + (len(labels) - 1) * step, len(labels), labels, False)
-                    implot.plot_heatmap('##loss', chart.colors, 0, len(_PALETTE) - 1, '',
-                                        implot.Point(0, 0), implot.Point(width, rows))
-                    if implot.is_plot_hovered():
-                        pos = implot.get_plot_mouse_pos()
-                        if 0 <= pos.x < width and 0 <= pos.y < rows:
-                            imgui.set_tooltip(chart.tooltip(rows - 1 - int(pos.y), int(pos.x)))
-                finally:
-                    implot.end_plot()
-        finally:
-            implot.pop_style_var()
+        implot.plot_heatmap('##loss', chart.colors, 0, len(_PALETTE) - 1, '', low, high)
     finally:
         implot.pop_colormap()
+
+
+def _heatmap(chart, textures):
+    data = chart.data
+    rows, width = chart.colors.shape
+    dated = 'bin_minutes' in data
+    font = imgui.get_font_size()
+    imgui.text_wrapped(chart.description)
+    flags = implot.Flags_.canvas_only | implot.Flags_.no_menus | implot.Flags_.no_box_select
+    # Keep the last date label inside the panel even when its bin is very narrow.
+    implot.push_style_var(implot.StyleVar_.plot_padding, (font * (3.2 if dated else 1), font * .75))
+    try:
+        if implot.begin_plot('##channel-loss', (-1, font * 23), flags):
+            try:
+                axes = implot.AxisFlags_.no_grid_lines | implot.AxisFlags_.no_tick_marks
+                implot.setup_axes('', 'MHz', axes, axes)
+                implot.setup_axes_limits(0, width, 0, rows, implot.Cond_.always)
+                implot.setup_axis_ticks(implot.ImAxis_.y1, .5, rows - .5, rows, chart.frequencies, False)
+                step, labels = chart.ticks
+                implot.setup_axis_ticks(implot.ImAxis_.x1, .5, .5 + (len(labels) - 1) * step, len(labels), labels, False)
+                low, high = implot.Point(0, 0), implot.Point(width, rows)
+                texture = textures.get(chart.image) if textures else None
+                if texture:
+                    implot.plot_image('##loss', texture, low, high)
+                else:
+                    _plot_cells(chart, low, high)
+                if implot.is_plot_hovered():
+                    pos = implot.get_plot_mouse_pos()
+                    if 0 <= pos.x < width and 0 <= pos.y < rows:
+                        imgui.set_tooltip(chart.tooltip(rows - 1 - int(pos.y), int(pos.x)))
+            finally:
+                implot.end_plot()
+    finally:
+        implot.pop_style_var()
 
     high = radio_page.MAX_LOSS
     for index, text in ((_shade(0), '0% loss'), (_shade(high / 2), f'{high // 2}%'),
@@ -598,12 +638,7 @@ def _split(app, view):
 
 def _health(view):
     imgui.separator_text('Coverage and sync health')
-    rows = []
-    for name, row in view.summary['receivers'].items():
-        rate = row['sync_losses_per_hour']
-        rows.append((name, f"{row['day_readings']:,} ({row['days']})",
-                     f"{row['evening_readings']:,} ({row['evenings']})", f"{row['sync_windows']:,}",
-                     f"{row['sync_losses']:,}", '-' if rate is None else f'{rate:.2f}', f"{row['cycle_restarts']:,}"))
+    rows = view.health_rows
     if rows:
         _table('radio-health', ('Receiver', 'Day readings (days)', 'Evening readings (evenings)', 'Sync windows',
                                 'Sync losses', 'Per hour', 'Cycle restarts'), rows)
@@ -759,7 +794,7 @@ def draw(app):
     if not view.clock:
         imgui.text_wrapped(radio_page.NO_ROWS + '. ' + radio_page.NO_ROWS_HELP)
     else:
-        names = sorted(view.clock)
+        names = view.receivers
         state.receiver = min(state.receiver, len(names) - 1)
         imgui.set_next_item_width(imgui.get_font_size() * 12)
         _, state.receiver = imgui.combo('Receiver', state.receiver, names)
@@ -771,7 +806,7 @@ def draw(app):
             state.timeline = True
         chart = (view.timeline if state.timeline else view.clock).get(names[state.receiver])
         if chart:
-            _heatmap(chart)
+            _heatmap(chart, app.textures)
         else:
             imgui.text_wrapped('No channel readings in this period.')
     _health(view)

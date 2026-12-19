@@ -17,6 +17,9 @@ class Sessions:
     def __init__(self, folder):
         self.folder = folder
         self.entries = {}
+        self.labels = []
+        self.link_labels = []
+        self.device_labels = {}
         self.selection = 0
         self.states = {}
         self.bindings = {}
@@ -45,19 +48,21 @@ class Sessions:
                 if path and path not in state['unverifiable_reports']:
                     self.bindings[path] = key, item
         self.links = list(self.bindings)
+        self.link_labels = [shown(link) for link in self.links]
+        self.labels = self._labels()
         if self.entries:
             self.select(0)
         if len(self.links) > 1:
             self.reports[1] = 1
             for path in self.links[:2]:
                 replay.check_cancel(cancel)
-                self.devices[path] = self._devices(path)
+                self._cache_devices(path, self._devices(path))
 
     def select(self, index):
         self.selection = index
         self.key = list(self.entries)[index]
 
-    def details(self):
+    def _labels(self):
         labels = []
         for key, entry in self.entries.items():
             label = f"{key[:12]}   {entry['capture_time'] or 'Unknown time'}   {entry['duration_s']:g} s"
@@ -68,7 +73,10 @@ class Sessions:
             if catalog.warning(self.states[key]):
                 label += '   unverifiable links'
             labels.append(shown(label))
-        changed, index = imgui.combo('Recording', self.selection, labels)
+        return labels
+
+    def details(self):
+        changed, index = imgui.combo('Recording', self.selection, self.labels)
         if changed:
             self.select(index)
         entry, state = self.entries[self.key], self.states[self.key]
@@ -97,14 +105,20 @@ class Sessions:
             raise report.OldReport('No devices in this linked report.')
         return {key: compare.role(row) for key, row in rows.items()}
 
+    def _cache_devices(self, path, devices):
+        if self.devices.get(path) is not devices:
+            labels = [shown(f'{name} ({role})') for name, role in devices.items()]
+            self.device_labels[path] = list(devices), labels
+            self.devices[path] = devices
+
     def _select_report(self, side, index, devices):
-        self.devices[self.links[index]] = devices
+        self._cache_devices(self.links[index], devices)
         self.reports[side], self.trackers[side] = index, 0
         self.output = self.notice = None
 
     def choose_device(self, app, side):
         label = 'AB'[side]
-        changed, index = imgui.combo('Report ' + label, self.reports[side], [shown(link) for link in self.links])
+        changed, index = imgui.combo('Report ' + label, self.reports[side], self.link_labels)
         if changed and not app.busy:
             path = self.links[index]
             if path in self.devices:
@@ -119,12 +133,11 @@ class Sessions:
 
                 _start(app, load)
         folder = self.links[self.reports[side]]
-        devices = self.devices[folder]
-        labels = [shown(f'{name} ({role})') for name, role in devices.items()]
+        devices, labels = self.device_labels[folder]
         changed, self.trackers[side] = imgui.combo('Device ' + label, self.trackers[side], labels)
         if changed:
             self.output = None
-        return folder, list(devices)[self.trackers[side]]
+        return folder, devices[self.trackers[side]]
 
     def comparison(self, app):
         imgui.separator()

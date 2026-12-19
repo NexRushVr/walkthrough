@@ -1072,24 +1072,32 @@ def _grid_cells(rows, column, width):
     return loss, counts, off
 
 
+def channel_bins(rows, bin_minutes=None):
+    """Choose starts and resolution for one receiver, without aggregating any values."""
+    if bin_minutes is not None and bin_minutes <= 0:
+        raise ValueError("Bin size must be positive.")
+    first = min(row["time"] for row in rows)
+    last = max(row["time"] for row in rows)
+    sizes = (bin_minutes,) if bin_minutes is not None else (1, 5, 10, 30, 60)
+    for minutes in sizes:
+        start = bucket_start(first, minutes * 60)
+        step = timedelta(minutes=minutes)
+        width = (last - start) // step + 1
+        if width <= 192:
+            break
+    if width > MAX_COLUMNS or last - bucket_start(first, 3600) >= timedelta(hours=MAX_COLUMNS):
+        raise ValueError("Too many columns for this bin size. Use larger bins or narrow the date range.")
+    return [start + i * step for i in range(width)], minutes
+
+
 def channel_grids(events: list[dict], bin_minutes: int | None = None) -> dict[str, ChannelGrid]:
     """Bin each dongle's loss by local time, leaving gaps between readings."""
     if bin_minutes is not None and bin_minutes <= 0:
         raise ValueError("Bin size must be positive.")
     grids = {}
     for dongle, rows in _channel_groups(events).items():
-        first = min(row["time"] for row in rows)
-        last = max(row["time"] for row in rows)
-        sizes = (bin_minutes,) if bin_minutes is not None else (1, 5, 10, 30, 60)
-        for minutes in sizes:
-            start = bucket_start(first, minutes * 60)
-            step = timedelta(minutes=minutes)
-            width = (last - start) // step + 1
-            if width <= 192:
-                break
-        if width > MAX_COLUMNS or last - bucket_start(first, 3600) >= timedelta(hours=MAX_COLUMNS):
-            raise ValueError("Too many columns for this bin size. Use larger bins or narrow the date range.")
-        starts = [start + i * step for i in range(width)]
+        starts, minutes = channel_bins(rows, bin_minutes)
+        start, step, width = starts[0], timedelta(minutes=minutes), len(starts)
         loss, numeric, off = _grid_cells(rows, lambda when: (when - start) // step, width)
         off_only = [[(freq, i) in off and (freq, i) not in numeric
                      for i in range(width)] for freq in FREQUENCIES]

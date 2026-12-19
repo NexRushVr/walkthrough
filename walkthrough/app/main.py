@@ -5,14 +5,14 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
-from queue import Empty, SimpleQueue
+from queue import Empty
 import re
 import stat
 import sys
 from tempfile import gettempdir
 from threading import Event, Thread
 
-from . import safety
+from . import redraw, safety
 
 
 def main(argv=None):
@@ -42,10 +42,13 @@ def main(argv=None):
 
 
 def _launch(argv, hooks):
-    from walkthrough import cli, replay, safe_tree
+    # Match the CLI before the GUI backend or report helpers load NumPy.
+    os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
+    from walkthrough import replay, safe_tree
+    from walkthrough.arguments import argument_parser
     from walkthrough.report import lower_priority
 
-    parser = cli.argument_parser(argv, prog='walkthrough-app', description=__doc__)
+    parser = argument_parser(argv, prog='walkthrough-app', description=__doc__)
     parser.add_argument('--anonymize', action='store_true', help='replace identifiers and hide local paths')
     parser.add_argument('--smoke', action='store_true', help='render each tab offscreen using a synthetic room')
     parser.add_argument('--screenshots', type=Path, metavar='DIR', help='save PNGs of the synthetic tabs with --smoke')
@@ -187,6 +190,7 @@ class App:
         self.tab = 'Overview'
         self.result = None
         self.data = None
+        self.textures = None  # owned by the current window, never by a worker
         self.radio_device = 0
         self.status = 'Ready'
         self.error = False
@@ -194,7 +198,8 @@ class App:
         self.shared_path = None
         self.dialog = None
         self.dialog_action = None
-        self.events = SimpleQueue()
+        self.wake = redraw.Wake()
+        self.events = redraw.EventQueue(self.wake)
         self.note = None
         self.cancel = Event()
         self.worker = None
@@ -206,7 +211,7 @@ class App:
         self._staged_names = None
         self.pending_draw = {}
         self.draw_notice = None
-        self.overlay = Overlay(self.show_error)
+        self.overlay = Overlay(self.show_error, wake=self.wake)
         self._radio = None
         self.previous_failure = None
         self.queued = None  # a drop that waits for the running job
@@ -725,7 +730,6 @@ class App:
     def render(self, title_font):
         from imgui_bundle import imgui
 
-        self.poll()
         viewport = imgui.get_main_viewport()
         imgui.set_next_window_pos(viewport.work_pos)
         imgui.set_next_window_size(viewport.work_size)
@@ -1004,7 +1008,7 @@ def _run_window(app, screenshots=None, *, smoke=False, capture_scale=1, capture_
     import glfw
     from OpenGL import GL
 
-    from . import panels, shell, theme
+    from . import panels, shell, theme, textures
 
     shell.set_app_id()  # before any window, so the taskbar groups Walkthrough under its own icon
     if not glfw.init():
@@ -1032,9 +1036,11 @@ def _run_window(app, screenshots=None, *, smoke=False, capture_scale=1, capture_
         theme.apply(scale)
         title = theme.load_fonts(scale)
         renderer = GlfwRenderer(window)
+        app.textures = textures.Textures(GL)
 
         def drop(_window, paths):
             safety.guard(app, 'drop', app.drop, paths)
+            app.wake()  # draw the new status at once; the redraw hook does not chain drops
 
         glfw.set_drop_callback(window, drop)
 
@@ -1049,6 +1055,7 @@ def _run_window(app, screenshots=None, *, smoke=False, capture_scale=1, capture_
             GL.glClear(GL.GL_COLOR_BUFFER_BIT)
             draw = imgui.get_draw_data()
             renderer.render(draw)
+            app.textures.collect()
             if smoke and draw.total_vtx_count == 0:
                 raise RuntimeError(f'{app.tab} did not produce draw data.')
             if save_to is not None:
@@ -1061,22 +1068,21 @@ def _run_window(app, screenshots=None, *, smoke=False, capture_scale=1, capture_
             for number, tab in enumerate(panels.TABS, 1):
                 app.tab = tab
                 glfw.poll_events()
+                app.poll()
                 for _ in range(2):
                     frame()
                 name = tab.lower().replace('/', '-').replace(' ', '-')
                 frame(screenshots / f'{number:02d}-{name}.png' if screenshots is not None else None)
                 print(f'{tab}: rendered 3 frames')
         else:
-            while not glfw.window_should_close(window):
-                glfw.wait_events_timeout(1 / (30 if app.busy else 60))
-                if glfw.window_should_close(window):
-                    break  # Don't let a final poll start the next queued job.
-                if not glfw.get_window_attrib(window, glfw.ICONIFIED):
-                    frame()
+            redraw.run(glfw, window, app, frame, lambda: imgui.is_any_item_active() or io.want_text_input)
             app.cancel.set()  # Signal before graphics teardown, even for a slow window close.
     finally:
         if smoke and sys.exc_info()[0] is None:
             app.shutdown()
+        if app.textures is not None:
+            app.textures.collect(closing=True)
+            app.textures = None
         if renderer is not None:
             renderer.shutdown()
         if plot_context is not None:

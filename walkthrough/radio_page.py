@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 from statistics import fmean
 
-from . import anonymize, radio_history, replay
+from . import radio_history, replay
 from .report import STYLE
 
 
@@ -74,12 +74,17 @@ LEGEND = f"""<p class="legend"><span class="key low"></span> Green means 0% loss
 def aliases(events) -> dict[str, str]:
     """Receiver A, B, ... sorted by serial, as in the other anonymized pages."""
     serials = sorted({event['dongle'] for event in events})
+    if not serials:
+        return {}
+    from . import anonymize
+
     return {serial: f'Receiver {anonymize._letters(index)}' for index, serial in enumerate(serials, 1)}
 
 
 def names_for(events, anonymous):
-    names = aliases(events)
-    return names if anonymous else {serial: serial for serial in names}
+    if anonymous:
+        return aliases(events)
+    return {serial: serial for serial in sorted({event['dongle'] for event in events})}
 
 
 def _cells(rows, column_of, width):
@@ -147,10 +152,10 @@ def timeline_maps(events, names, bin_minutes=None):
             rows = [row for row in rows if row['time'] >= cutoff]
             size = minutes
             trimmed.add(names[serial])
-        grid = radio_history.channel_grids(rows, size)[serial]
-        start, step = grid.starts[0], timedelta(minutes=grid.bin_minutes)
-        data.append(_map(names[serial], [when.isoformat(' ', timespec='minutes') for when in grid.starts], rows,
-                         lambda when: (when - start) // step, bin_minutes=grid.bin_minutes))
+        starts, size = radio_history.channel_bins(rows, size)
+        start, step = starts[0], timedelta(minutes=size)
+        data.append(_map(names[serial], [when.isoformat(' ', timespec='minutes') for when in starts], rows,
+                         lambda when: (when - start) // step, bin_minutes=size))
     return data, trimmed
 
 
@@ -408,6 +413,8 @@ def span_text(events, anonymous):
 
 def check_anonymous(text, serials):
     """Refuse anonymous output that still holds a serial, a calendar date or a clock time."""
+    from . import anonymize
+
     lowered = text.lower()
     if (anonymize.SERIAL.search(text) or DATE.search(text)
             or any(serial.lower() in lowered for serial in serials if len(serial) >= 3)):

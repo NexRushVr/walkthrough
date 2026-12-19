@@ -1,6 +1,6 @@
 """Control a local overlay independently of the current report."""
 import json
-from queue import Empty, SimpleQueue
+from queue import Empty
 import subprocess
 import sys
 from threading import Thread
@@ -11,11 +11,13 @@ from walkthrough.live.scene import panel
 from walkthrough.live.settings import address, LAYOUTS, PORT_ERROR, ROTATIONS, Settings
 
 from . import safety
+from .redraw import EventQueue
 
 
 class Overlay:
-    def __init__(self, notify=None):
+    def __init__(self, notify=None, *, wake=None):
         self.notify = notify
+        self.wake = wake
         self.notice = ""
         self.options = safety.guard(self, "overlay", Settings.load) or Settings()
         self.child = self.reader = self.diagnostics = self.stopper = None
@@ -53,7 +55,7 @@ class Overlay:
         self.bad_rows = 0
         self.reader = self.diagnostics = None
         try:
-            self.events = SimpleQueue()
+            self.events = EventQueue(self.wake)
             reader = Thread(target=self.read, args=(self.child, self.events), daemon=True)
             reader.start()
             self.reader = reader

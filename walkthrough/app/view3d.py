@@ -11,5 +11,5 @@ def draw(app):
     imgui.separator_text('Room layers')
     data = app.data.room
     imgui.bullet_text(f'Base stations: {len(data["bases"])}')
-    imgui.bullet_text(f'Device paths: {len(data["paths"])}')
-    imgui.bullet_text(f'Fitted reflection surfaces: {len(data["reflections"]["surfaces"])}')
+    imgui.bullet_text(f'Device paths: {data["path_count"]}')
+    imgui.bullet_text(f'Fitted reflection surfaces: {data["reflections"]["surface_count"]}')
