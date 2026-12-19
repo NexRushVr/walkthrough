@@ -30,6 +30,17 @@ OTHER_RUN_ROOM = 'The 3D room page is not from this run. Run the report again.'
 MISSING_PAGE = '{} is missing from the report folder. Run the report again.'
 
 
+def recording_time(seconds, digits=0):
+    """Round the whole instant before splitting it so the seconds never read 60."""
+    if seconds is None:
+        return 'Unknown'
+    unit = 10 ** digits
+    minutes, ticks = divmod(round(abs(seconds) * unit), 60 * unit)
+    whole, fraction = divmod(ticks, unit)
+    suffix = f'.{fraction:0{digits}d}' if digits else ''
+    return f'{"-" if seconds < 0 else ""}{minutes}:{whole:02}{suffix}'
+
+
 class OldReport(InputError):
     def __init__(self, message='Incompatible Walkthrough report. Run the report again.'):
         super().__init__(message)

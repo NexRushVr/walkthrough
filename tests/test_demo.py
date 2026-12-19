@@ -43,7 +43,10 @@ def test_synthetic_reports(reports):
     foot = next(path for path in room['paths'] if path['id'] == 'Tracker 11')
     assert foot['samples'] == 2960 and len(foot['segments']) == 2
     assert {signal['id'] for signal in room['radio']['signals']} == {'samples', 'exchanges'}
+    assert {signal['label'] for signal in room['radio']['signals']} == {
+        'Missing motion samples', 'Failed radio exchanges'}
     assert room['reflections']['hits']
+    assert room['reflections']['aligned'] is True and room['reflections']['complete'] is True
 
 
 def test_planted_loss_and_control(reports):
@@ -62,9 +65,11 @@ def test_planted_loss_and_control(reports):
     assert [(p['device'], p['base'], p['verdict']) for p in planes['pairs']] == [
         ('Tracker 10', 'Base ch 1', 'no_finding'), ('Tracker 11', 'Base ch 1', 'plane_split')]
     html = reports.index.read_text(encoding='utf-8')
-    assert html.index('right foot, confirmed') < html.index('<nav')
-    assert 'Live log +10.000 s' in html and 'Recording 120.000 s' in html and 'left foot, confirmed' in html
-    assert 'Next test' in html and '4.000 s. 451 recorded sweeps in complete bins.' in html
+    assert html.index('Right foot lost tracking for 4 seconds.') < html.index('<nav')
+    assert 'Live log +0:10.00' in html and 'Recording 2:00.00' in html and 'left foot, confirmed' in html
+    assert 'right foot, confirmed' in html and '451 recorded sweeps in complete bins.' in html
+    assert all(text in html for text in ('Problem', 'What this means', 'What to try', 'See last known spot',
+                                          'timeline.html#clip-', '<details><summary>Expert'))
     assert 'expected motion' not in html and 'receiving light' not in html
 
 

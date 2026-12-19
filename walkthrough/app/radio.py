@@ -63,17 +63,17 @@ class RadioChart:
                     faint = clock and data['measured'][row][col] < radio_page.FAINT_BELOW
                     colors[row, col] = _shade(value, faint)
         if clock:
-            description = (f"Average percentage of tracker updates lost by channel over "
+            description = (f"Average percentage of failed radio exchanges by channel over "
                            f"{radio_page.days_label(data['days'])}.")
             note = radio_page.BIAS
         elif 'bin_minutes' in data:
             span = radio_page.days_label(len({when[:10] for when in data['columns']}))
-            description = (f"Percentage of tracker updates lost on each channel over {span}, "
+            description = (f"Percentage of failed radio exchanges on each channel over {span}, "
                            f"{data['bin_minutes']} min per column (local time).")
             note = radio_page.trim_note(data['columns'][0]) if trimmed else ''
         else:
-            description = ('Percentage of tracker updates lost on each channel, a day and an evening column for '
-                           'each numbered day.')
+            description = ('Failed radio exchanges by channel (%). Each day shows daytime on the left '
+                           'and evening on the right.')
             note = ''
         return cls(data, colors, description, note)
 
@@ -91,8 +91,13 @@ class RadioChart:
         columns = self.data['columns']
         dated = 'bin_minutes' in self.data
         width = len(columns)
-        step = max(1, (width + 2) // 4) if dated else max(1, width // 12)
-        labels = [when[5:] if dated else (when[:2] if len(when) == 5 else when) for when in columns[::step]]
+        if self.data.get('periods'):
+            # Day and evening are adjacent bins. Label the pair once, keeping both full names for hover.
+            step = 2
+            labels = [when.rsplit(' ', 1)[0] for when in columns[::step]]
+        else:
+            step = max(1, (width + 2) // 4) if dated else max(1, width // 12)
+            labels = [when[5:] if dated else (when[:2] if len(when) == 5 else when) for when in columns[::step]]
         if len(labels) == 1:
             labels.append('')  # ImPlot requires two ticks. Place the spare outside the plot.
         return step, labels
@@ -105,7 +110,7 @@ class RadioChart:
         if value is None:
             label = 'channel switched off' if off else 'no readings'
         else:
-            label = f"{value:.1f}% mean loss, {count} reading{'s' if count != 1 else ''}"
+            label = f"{value:.1f}% failed radio exchanges, {count} reading{'s' if count != 1 else ''}"
             if off:
                 label += f', {off} off'
         return f"{data['frequencies'][row]} MHz, {data['columns'][col]}: {label}"
@@ -530,6 +535,18 @@ def _heatmap(chart, textures):
     dated = 'bin_minutes' in data
     font = imgui.get_font_size()
     imgui.text_wrapped(chart.description)
+    step, labels = chart.ticks
+    first = .5
+    if data.get('periods'):
+        first = 1.
+        # On a narrow panel skip labels, never readings or tooltip positions.
+        slots = max(1, int((imgui.get_content_region_avail().x / font - 5) / 4))
+        stride = max(1, (width // 2 + slots - 1) // slots)
+        if stride > 1:
+            step *= stride
+            labels = labels[::stride]
+            if len(labels) == 1:
+                labels.append('')
     flags = implot.Flags_.canvas_only | implot.Flags_.no_menus | implot.Flags_.no_box_select
     # Keep the last date label inside the panel even when its bin is very narrow.
     implot.push_style_var(implot.StyleVar_.plot_padding, (font * (3.2 if dated else 1), font * .75))
@@ -540,8 +557,8 @@ def _heatmap(chart, textures):
                 implot.setup_axes('', 'MHz', axes, axes)
                 implot.setup_axes_limits(0, width, 0, rows, implot.Cond_.always)
                 implot.setup_axis_ticks(implot.ImAxis_.y1, .5, rows - .5, rows, chart.frequencies, False)
-                step, labels = chart.ticks
-                implot.setup_axis_ticks(implot.ImAxis_.x1, .5, .5 + (len(labels) - 1) * step, len(labels), labels, False)
+                implot.setup_axis_ticks(implot.ImAxis_.x1, first, first + (len(labels) - 1) * step,
+                                        len(labels), labels, False)
                 low, high = implot.Point(0, 0), implot.Point(width, rows)
                 texture = textures.get(chart.image) if textures else None
                 if texture:
@@ -558,32 +575,20 @@ def _heatmap(chart, textures):
         implot.pop_style_var()
 
     high = radio_page.MAX_LOSS
-    for index, text in ((_shade(0), '0% loss'), (_shade(high / 2), f'{high // 2}%'),
-                        (_shade(high), f'{high}% or more'), (_OFF, 'Channel switched off')):
+    legend = ((_shade(0), '0% failed radio exchanges'), (_shade(high / 2), f'{high // 2}%'),
+              (_shade(high), f'{high}% or more'), (_OFF, 'Channel switched off'))
+    for i, (index, text) in enumerate(legend):
+        if i:
+            theme.continue_row(text, extra=font + imgui.get_style().item_spacing.x)
         imgui.color_button('##' + text, tuple(_PALETTE[index]), imgui.ColorEditFlags_.no_tooltip, (font, font))
         imgui.same_line()
         imgui.text_unformatted(text)
-        imgui.same_line()
-    imgui.new_line()
     imgui.color_button('##missing', tuple(_PALETTE[_MISSING]), imgui.ColorEditFlags_.no_tooltip, (font, font))
     imgui.same_line()
     faint = radio_page.FAINT_NOTE + ' ' if 'days' in data else ''
     imgui.text_wrapped(f'{radio_page.EMPTY_NOTE} {faint}Hover for details.')
     if chart.note:
         imgui.text_wrapped(chart.note)
-
-
-def _table(name, columns, rows):
-    if imgui.begin_table(name, len(columns), theme.TABLE_FLAGS):
-        for column in columns:
-            imgui.table_setup_column(column)
-        imgui.table_headers_row()
-        for row in rows:
-            imgui.table_next_row()
-            for item in row:
-                imgui.table_next_column()
-                imgui.text_unformatted(str(item))
-        imgui.end_table()
 
 
 def _percent(value):
@@ -605,16 +610,16 @@ def _split(app, view):
     morning, evening = view.morning, view.evening
     for period, hours in (('day', f'{morning:%H:%M}-{evening:%H:%M}'), ('evening', f'{evening:%H:%M}-{morning:%H:%M}')):
         imgui.text_colored(theme.ACCENT, f'{period.title()} ({hours} local)')
-        columns = ['Receiver', 'Current (MHz)', 'Estimated loss', 'Observed loss (windows)']
+        columns = ['Receiver', 'Current (MHz)', 'Estimated failed radio exchanges', 'Observed failed radio exchanges (windows)']
         reason = view.split['reasons'][period]
         if reason:
             imgui.text_wrapped(reason)
         else:
-            columns += ['Suggested (MHz)', 'Estimated loss']
+            columns += ['Suggested (MHz)', 'Estimated failed radio exchanges']
             if app.anonymize:
                 imgui.text_wrapped('Settings to paste contain receiver serials, so they are hidden in anonymous mode.')
             else:
-                imgui.same_line()
+                theme.continue_row(f'Copy {period} settings', button=True)
                 if imgui.button(f'Copy {period} settings'):
                     copy_settings(app, period)
                 if imgui.is_item_hovered():
@@ -629,7 +634,7 @@ def _split(app, view):
                           radio_history.estimate_text(row['proposed_pct'], row['proposed_measured'])]
             rows.append(cells)
         if rows:
-            _table(f'split-{period}', columns, rows)
+            theme.table(f'split-{period}', columns, rows)
         for note in radio_page.worse_notes(view.split, period, view.names):
             imgui.push_style_color(imgui.Col_.text, theme.WARN)
             imgui.text_wrapped(note)
@@ -637,11 +642,11 @@ def _split(app, view):
 
 
 def _health(view):
-    imgui.separator_text('Coverage and sync health')
+    imgui.separator_text('Receiver history and timing problems')
     rows = view.health_rows
     if rows:
-        _table('radio-health', ('Receiver', 'Day readings (days)', 'Evening readings (evenings)', 'Sync windows',
-                                'Sync losses', 'Per hour', 'Cycle restarts'), rows)
+        theme.table('radio-health', ('Receiver', 'Day readings (days)', 'Evening readings (evenings)', 'Sync windows',
+                                'Timing interruptions', 'Per monitored hour', 'Cycle restarts'), rows)
     else:
         imgui.text_disabled('No readings yet.')
 
@@ -658,19 +663,18 @@ def _options(app):
     imgui.set_next_item_width(imgui.get_font_size() * 7)
     moved, state.days = imgui.slider_int('Days shown', state.days, 1, radio_history.KEEP_DAYS)
     changed |= _released(moved)
-    imgui.same_line()
     if not app.anonymize:
+        theme.continue_row('Timeline bins', extra=imgui.get_font_size() * 8 + imgui.get_style().item_inner_spacing.x)
         imgui.set_next_item_width(imgui.get_font_size() * 8)
         moved, state.bins = imgui.combo('Timeline bins', state.bins, list(BIN_LABELS))
         changed |= moved
-        imgui.same_line()
     for label, name, low in (('Day starts', 'morning', 0), ('Evening starts', 'evening', 1)):
+        if low:
+            theme.continue_row(label, extra=imgui.get_font_size() * 6 + imgui.get_style().item_inner_spacing.x)
         imgui.set_next_item_width(imgui.get_font_size() * 6)
         moved, value = imgui.slider_int(label, getattr(state, name), low, 23, '%02d:00')
         setattr(state, name, value)
         changed |= _released(moved)
-        imgui.same_line()
-    imgui.new_line()
     return changed
 
 
@@ -682,7 +686,6 @@ def _split_options(app, view):
         return False
     imgui.text_wrapped('Receivers in the split (none ticked: the receivers seen in the last week):')
     for serial, name in sorted(view.names.items(), key=lambda item: item[1]):
-        imgui.same_line()
         ticked = state.receivers is not None and serial in state.receivers
         moved, ticked = imgui.checkbox(f'{name}##receiver', ticked)
         if moved:
@@ -693,7 +696,7 @@ def _split_options(app, view):
     imgui.text_wrapped('Channels to leave out (MHz):')
     for index, freq in enumerate(radio_history.FREQUENCIES):
         if index % 8:
-            imgui.same_line()
+            theme.continue_row(str(freq), extra=imgui.get_frame_height() + imgui.get_style().item_inner_spacing.x)
         moved, ticked = imgui.checkbox(f'{freq}##exclude', freq in state.exclude)
         if moved:
             state.exclude.symmetric_difference_update({freq})
@@ -701,7 +704,7 @@ def _split_options(app, view):
     if imgui.button('Choose channel settings file'):
         pick_settings(app)
     if state.settings is not None:
-        imgui.same_line()
+        theme.continue_row("Use openhouse's settings", button=True)
         if imgui.button("Use openhouse's settings"):
             use_openhouse_settings(app)
         imgui.text_wrapped('Channel rules from a chosen file' if app.anonymize else
@@ -714,15 +717,19 @@ def _split_options(app, view):
 def _watch_options(app):
     state = app.radio
     imgui.begin_disabled(state.watch is not None)
-    imgui.set_next_item_width(imgui.get_font_size() * 6)
-    _, minutes = imgui.input_int('Stop after (min, 0 = when you stop it)', state.watch_minutes, 15, 60)
+    label = 'Stop after (min, 0 = when you stop it)'
+    width = imgui.get_font_size() * 6
+    if width + imgui.calc_text_size(label).x + imgui.get_style().item_inner_spacing.x > imgui.get_content_region_avail().x:
+        imgui.text_wrapped(label)
+        label = '##watch-minutes'
+    imgui.set_next_item_width(width)
+    _, minutes = imgui.input_int(label, state.watch_minutes, 15, 60)
     state.watch_minutes = max(0, min(minutes, 7 * 24 * 60))
-    imgui.same_line()
+    theme.continue_row('Also save a watch file', button=True)
     if imgui.button('Also save a watch file'):
         pick_watch_file(app)
     if state.watch_file is not None:
-        imgui.same_line()
-        imgui.text_unformatted('Watch file chosen' if app.anonymize else str(state.watch_file.name))
+        imgui.text_wrapped('Watch file chosen' if app.anonymize else str(state.watch_file.name))
     imgui.end_disabled()
 
 
@@ -749,17 +756,16 @@ def draw(app):
     imgui.begin_disabled(app.busy or app.dialog is not None or state.loading is not None)
     if imgui.button('Update from openhouse logs'):
         update(app)
-    imgui.same_line()
+    theme.continue_row('Import logs or bug reports', button=True)
     if imgui.button('Import logs or bug reports'):
         pick_import(app)
-    imgui.same_line()
-    if imgui.button('Open radio report') and view is not None:
+    theme.continue_row('Open wireless details', button=True)
+    if imgui.button('Open wireless details') and view is not None:
         open_report(app)
-    imgui.same_line()
+    theme.continue_row('Clear history', button=True)
     if imgui.button('Clear history'):
         request_clear(app)
     imgui.end_disabled()
-    imgui.same_line()
     if imgui.button('Stop watching' if state.watch is not None else 'Watch while playing'):
         toggle_watch(app)
     if imgui.is_item_hovered():
@@ -798,10 +804,12 @@ def draw(app):
         state.receiver = min(state.receiver, len(names) - 1)
         imgui.set_next_item_width(imgui.get_font_size() * 12)
         _, state.receiver = imgui.combo('Receiver', state.receiver, names)
-        imgui.same_line()
-        if imgui.radio_button('Day and evening' if app.anonymize else 'Hour of day', not state.timeline):
+        label = 'Day and evening' if app.anonymize else 'Hour of day'
+        extra = imgui.get_frame_height() + imgui.get_style().item_inner_spacing.x
+        theme.continue_row(label, extra=extra)
+        if imgui.radio_button(label, not state.timeline):
             state.timeline = False
-        imgui.same_line()
+        theme.continue_row('Timeline', extra=extra)
         if imgui.radio_button('Timeline', state.timeline):
             state.timeline = True
         chart = (view.timeline if state.timeline else view.clock).get(names[state.receiver])

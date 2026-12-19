@@ -1,0 +1,154 @@
+"""Display rules use structured report data, never symptom wording or live logs."""
+
+import pytest
+
+from walkthrough import driver_log, verdicts as v
+from walkthrough.report import recording_time
+from walkthrough.room3d import pack_reflections
+
+
+def replay(*events):
+    changes = [(0, d, 'tracking') for d in dict.fromkeys(d for d, _ in events)] or [(0, 'A', 'tracking')]
+    for i, (device, duration) in enumerate(events):
+        start = i * 3 + 1
+        changes.append((start, device, 'lost'))
+        if duration is not None:
+            changes.append((start + duration, device, 'tracking'))
+        elif i + 1 < len(events):
+            changes.extend([(start + 1, device, 'disconnected'), (start + 2, device, 'tracking')])
+    return dict(driver_log.breakdown([], changes), recording_offset_s=1)
+
+
+@pytest.mark.parametrize('events,rating', [
+    ([], v.GOOD), ([('A', .3)], v.CHECK), ([('A', .1), ('B', .2)], v.CHECK),
+    ([('A', 1)], v.PROBLEM), ([('A', .1), ('A', .2)], v.PROBLEM),
+    ([('A', None)], v.CHECK), ([('A', None), ('A', None)], v.PROBLEM),
+])
+def test_tracking(events, rating):
+    section = replay(*events)
+    result = v.tracking(section)
+    assert result.rating == rating
+    if any(t is None for _, t in events):
+        assert 'Recovery time unknown' in result.warning
+        assert result.facts[1][1] == 'Unknown'
+
+
+def test_tracking_needs_timing_and_uses_the_last_known_position():
+    section = replay(('A', .11))
+    body = dict(devices={'A': dict(guess='right elbow')})
+    roles = dict(losses=dict(placed=[dict(device='A', recording_s=2, last_known_s=.2, role='other')]))
+    result = v.tracking(section, body, roles=roles)
+    assert result.placement == 'Possibly your right elbow'
+    assert [item[1] for item in result.facts] == ['0:02.00', '0.11 seconds', '1.8 seconds earlier']
+    assert result.spot == 'other'
+    assert recording_time(420.628, 2) == '7:00.63'
+    assert recording_time(59.999, 2) == '1:00.00'
+    assert recording_time(430.738) == '7:11'
+    assert v.tracking(dict(section, timeline=[])).rating == v.UNKNOWN
+    assert v.tracking(dict(section, recording_offset_s=None)).rating == v.UNKNOWN
+    section['timeline'].append(dict(kind='lost', t=None))
+    assert v.tracking(section).rating == v.UNKNOWN
+    section['losses'][0]['duration_s'] = float('nan')
+    assert v.tracking(dict(section, timeline=replay()['timeline'])).rating == v.UNKNOWN
+
+
+def test_inconsistent_times_and_incomplete_reflections_are_unknown():
+    section = replay(('A', .5))
+    section['losses'][0]['recording_s'] = 3
+    assert v.tracking(section).rating == v.UNKNOWN
+    assert v.reflections(dict(aligned=True, complete=False, hits=[{}], surfaces=[])).rating == v.UNKNOWN
+
+
+def test_overview_facts_and_warning_survive_a_more_severe_event():
+    driver = dict(replay=replay(('A', 4), ('B', None)))
+    result = v.overview({}, driver, {}, {})
+    assert result.device == 'A' and 'Recovery time unknown' in result.warning
+    assert v.overview({}, dict(replay=replay()), {}, {}).facts[-1][1] == '0'
+    assert v.overview({}, {}, {}, {}).facts[-1][1] == 'Unknown'
+
+
+def test_timeline_requires_timed_evidence_and_ignores_highlights():
+    data = dict(clips=[], duration_s=6, highlights=[{}], devices={'A': dict(bins=[dict(activity='fast')])})
+
+    def check(section):
+        return v.timeline(data, section, v.tracking(section, activity=data)).rating
+
+    assert check(replay()) == v.GOOD
+    assert check(None) == v.UNKNOWN
+    event = dict(start_s=2, end_s=3, kind='jump', device='A')
+    data['clips'].append(dict(evidence=[event]))
+    assert check(replay()) == v.CHECK
+    event.update(kind='loss', recovered=True)
+    assert check(replay(('A', 1))) == v.PROBLEM
+    assert v.tracking(replay(('A', 1)), activity=data).clip == 1
+    event['end_s'] = 2.1
+    assert check(replay(('A', .1))) == v.CHECK
+    assert check(replay(('A', .1), ('A', .2))) == v.PROBLEM
+    data['unplaced_problems'] = 1
+    assert check(replay()) == v.UNKNOWN
+
+
+def test_room_limits_and_probable_obstruction():
+    row = dict(adjusted_expected=139, adjusted_seen=44)
+    base = dict(devices=[row], blockers=[])
+    room = dict(bases={'Station': base})
+    assert v.coverage(room, True, True).rating == v.UNKNOWN
+    row.update(adjusted_expected=140)
+    assert v.coverage(room, False, True).rating == v.coverage(room, True, False).rating == v.UNKNOWN
+    assert v.coverage(room, True, True).rating == v.GOOD
+    base['blockers'].append(dict(confidence='probable'))
+    assert v.coverage(room, True, True).rating == v.CHECK
+    base['blockers'].clear()
+    row.update(adjusted_expected=200)
+    assert v.coverage(room, True, True).rating == v.CHECK
+    row.update(adjusted_seen=0)
+    assert v.coverage(room, True, True).rating == v.PROBLEM
+    base['devices'].append(dict(adjusted_seen=180, adjusted_expected=200))
+    assert v.coverage(room, True, True).rating == v.CHECK
+
+
+def test_tracker_assignments_override_guesses():
+    a, b = dict(guess='left elbow'), dict(guess='left elbow')
+    body = dict(devices={'A': a, 'B': b})
+    assert v.trackers(body).rating == v.CHECK
+    b.update(confirmed_role='right foot')
+    assert v.trackers(body).rating == v.GOOD
+    a.update(confirmed_role='right foot')
+    assert v.trackers(body).rating == v.PROBLEM
+    assert v.trackers(dict(devices={'A': dict(guess='static / not worn')})).rating == v.UNKNOWN
+
+
+@pytest.mark.parametrize('pct,rating', [(None, v.UNKNOWN), (0, v.GOOD), (.01, v.CHECK), (19.99, v.CHECK),
+                                        (20, v.PROBLEM), (float('nan'), v.UNKNOWN)])
+def test_motion_gaps_are_never_used_to_rate_wireless(pct, rating):
+    radio = dict(devices={'A': dict(missing_pct=60, radio_exchange=dict(mean_loss_pct=pct))})
+    assert v.wireless(radio).rating == rating
+    radio['devices']['B'] = dict(missing_pct=0)
+    assert v.wireless(radio).rating == (v.UNKNOWN if rating == v.GOOD else rating)
+
+
+def test_reflections_require_alignment_and_a_complete_analysis():
+    bases = {k: dict(position=p) for k, p in [('A', [0, 0, 0]), ('B', [1, 0, 0])]}
+    source = dict(bases=[dict(serial=k, **row) for k, row in bases.items()])
+    assert v.reflections(pack_reflections(source, bases)).rating == v.UNKNOWN
+    source['surfaces'] = []
+    assert v.reflections(pack_reflections(source, {})).rating == v.UNKNOWN
+    layer = pack_reflections(source, bases)
+    assert v.reflections(layer).rating == v.GOOD
+    source['surfaces'].append(dict(points_sample=[[0, 0, 0]]))
+    layer = pack_reflections(source, bases)
+    assert v.reflections(layer).rating == v.CHECK
+    layer['surfaces'].append(dict(hits=3))
+    assert v.reflections(layer).rating == v.PROBLEM
+
+
+@pytest.mark.parametrize('bad', [None, {}, [], 'unknown', {'devices': 7, 'replay': {'timeline': [None]}}])
+def test_empty_checks_and_priority(bad):
+    cards = v.checks(*[bad] * 8)
+    assert list(cards) == list(v.CARDS)
+    assert all(item.rating == v.UNKNOWN and item.meaning and item.attempt for item in cards.values())
+    assert v.first(cards) is None
+    cards['Timeline'] = cards['Tracking'] = v.tracking(replay(('A', .1)))
+    assert v.first(cards) == 'Tracking'
+    cards['Wireless'] = v.tracking(replay(('A', 1)))
+    assert v.first(cards) == 'Wireless'

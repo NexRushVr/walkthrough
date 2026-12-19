@@ -285,7 +285,7 @@ def _controls(overlay):
         imgui.text_unformatted(text)
         if inline:
             imgui.same_line(9*size + imgui.get_style().window_padding.x)
-        imgui.set_next_item_width(width)
+        imgui.set_next_item_width(min(width, imgui.get_content_region_avail().x))
 
     label("Layout")
     _, layout = imgui.combo("##layout", LAYOUTS.index(options.layout),
@@ -333,24 +333,20 @@ def _instructions():
     imgui.text_wrapped("Before you record without it, hide the source or switch scenes.")
 
 
-def _continue_row(text, *, button=False):
-    """Only join the previous item if this whole item fits before the scrollbar."""
+def _compact():
     from imgui_bundle import imgui
 
-    style = imgui.get_style()
-    width = imgui.calc_text_size(text).x + (2*style.frame_padding.x if button else 0)
-    right = imgui.get_cursor_screen_pos().x + imgui.get_content_region_avail().x
-    if imgui.get_item_rect_max().x + style.item_spacing.x + width <= right:
-        imgui.same_line()
+    return imgui.get_main_viewport().work_size.y < 13 * imgui.get_font_size()
 
 
 def _action(label, short, *, join=False):
     from imgui_bundle import imgui
+    from . import theme
 
     width = imgui.calc_text_size(label).x + 2*imgui.get_style().frame_padding.x
-    shown = label if width <= imgui.get_content_region_avail().x else short
+    shown = label if not _compact() and width <= imgui.get_content_region_avail().x else short
     if join:
-        _continue_row(shown, button=True)
+        theme.continue_row(shown, button=True)
     clicked = imgui.button(shown)
     if shown != label and imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled):
         imgui.set_tooltip(label)
@@ -365,7 +361,7 @@ def draw(app):
     intro = "Show your trackers and base stations live over your stream or recording in OBS."
     # Keep the running actions above the fold even when the introduction
     # and status details would each wrap to several lines.
-    compact = imgui.get_content_region_avail().x < 14*imgui.get_font_size()
+    compact = _compact() or imgui.get_content_region_avail().x < 14*imgui.get_font_size()
     if not compact:
         imgui.text_wrapped(intro)
         imgui.spacing()
@@ -385,7 +381,7 @@ def draw(app):
     if state == "LIVE":
         details = f'{overlay.status["trackers"]} trackers, {overlay.status["stations"]} base stations'
         if not compact:
-            _continue_row(details)
+            theme.continue_row(details)
             imgui.text_wrapped(details)
     elif state in ("Waiting for openhouse", "Paused", "Demo"):
         details = {"Waiting for openhouse": "No telemetry yet. Start SteamVR with openhouse.",
@@ -442,7 +438,7 @@ def draw(app):
     dimensions = "1920 x 1080" if overlay.options.layout == "corner" else "1080 x 1920"
     imgui.text_colored(theme.ACCENT, overlay.url)
     details = f"{dimensions}  /  30 FPS"
-    _continue_row(details)
+    theme.continue_row(details)
     imgui.text_unformatted(details)
     imgui.begin_disabled(not overlay.url)
     if _action("Copy OBS address", "Copy address"):
@@ -453,7 +449,7 @@ def draw(app):
         overlay.preview()
     imgui.end_disabled()
     if monotonic() < overlay.copied_until:
-        _continue_row("Copied")
+        theme.continue_row("Copied")
         imgui.text_colored(theme.GOOD, "Copied")
     imgui.spacing()
     if imgui.collapsing_header("Step by step: add it to OBS"):

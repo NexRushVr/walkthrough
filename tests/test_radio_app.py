@@ -307,7 +307,8 @@ def test_tab_draws_charts_health_and_suggestions(tmp_path, app, monkeypatch, ano
     wait(app)
     app.radio.timeline = timeline
     text = _render(app, monkeypatch)
-    assert 'Coverage and sync health' in text and 'Suggested channels' in text and 'Watch while playing' in text
+    assert not app.draw_failures
+    assert 'Receiver history and timing problems' in text and 'Suggested channels' in text and 'Watch while playing' in text
     if anonymous:
         assert not PRIVATE.search(text), PRIVATE.search(text)
         assert 'Receiver A' in text and 'hidden in anonymous mode' in text

@@ -150,6 +150,13 @@ def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, stdo
     return privacy.build_mapping(info, json.loads(loss_path.read_bytes()))
 
 
+def progress_label(stage):
+    """Keep machine-facing progress stages stable while spelling out what the user sees."""
+    if stage == 'Analyzing wireless loss':
+        return 'Checking motion samples and radio exchanges'
+    return stage
+
+
 def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
             lhtool=None, keep_scratch=False, reflections=None, scratch_dir=None, room=None,
             pre_roll=timeline.PRE, post_roll=timeline.POST, remembered_lhtool=False,
@@ -255,7 +262,7 @@ def main(argv=None):
     anonymous = args.command in ('catalog', 'compare', 'radio', 'run') and getattr(args, 'anonymize', False)
 
     def progress(stage, fraction):
-        print(stage, file=sys.stderr, flush=True)
+        print(progress_label(stage), file=sys.stderr, flush=True)
 
     try:
         if args.command == 'ab':

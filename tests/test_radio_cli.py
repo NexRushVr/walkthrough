@@ -132,6 +132,7 @@ def test_suggest_prints_exact_serials_for_pasting(cli, tmp_path, capsys):
     assert output.isascii()
     table, blocks = output.split('The settings below contain your receiver serials. '
                                  'Paste them into your own settings; do not post them.')
+    assert 'Estimated failed radio exchanges' in table
     assert A in table and '5.33%' in table
     assert blocks.count(f'"{A}"') == 2
     for _ in range(2):

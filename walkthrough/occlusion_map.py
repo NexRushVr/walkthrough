@@ -124,7 +124,7 @@ def carve(base, cells, occupied, floor):
 
 
 def radio_impaired(meta, r, m):
-    """Don't treat a complete or severe radio dropout as evidence about light."""
+    """Exclude bins with too few usable motion samples from the light analysis."""
     wire = any(link != 'wired' for link, _, _ in meta['endpoints'])
     return (r < 5) | (m > 2*r) if wire else np.zeros(len(r), bool)
 
@@ -282,12 +282,13 @@ def render(data, *, short_stations=True):
                         + projection(base, station, 0, 2, f, short_stations=short_stations)
                         + '</div><div><h3>Side view along z</h3>'
                         + projection(base, station, 0, 1, f, short_stations=short_stations)
-                        + '</div></div><h3>Inferred blockers</h3>'
+                        + '</div></div><h3>Possible obstructions</h3>'
                         + ('<ul>' + ''.join(listed) + '</ul>' if listed else
                            '<p>No blocker crossed by at least four distinct shadow rays passed the clearance checks.</p>')
                         + '<details><summary>Coverage counts by device</summary>'
-                        + table(['Device', 'Expected', 'Seen', 'Adjusted expected', 'Adjusted seen', 'Body removed',
-                                 'Body unseen removed', 'Radio removed', 'Expected with no head pose'], dev, f'base-{i}')
+                        + table(['Device', 'Expected', 'Laser passes detected', 'Adjusted expected', 'Adjusted seen', 'Body removed',
+                                 'Body unseen removed', 'Removed for too few usable motion samples',
+                                 'Expected with no head pose'], dev, f'base-{i}')
                         + '</details></section>')
     note = '' if any(base['lit_voxels'] or base['shadow_voxels'] for base in data['bases'].values()) else (
         '<p>Not enough data to classify any voxels as lit or shadowed.</p>')
@@ -301,14 +302,14 @@ def render(data, *, short_stations=True):
             f'±{data["base_vfov_deg"]:g}° vertical field of view. Openhouse supplies fresh poses. Sweep timing '
             'within each bin is approximate. Observed sweeps are capped at the number expected in that bin.</p>'
             '<p>The adjusted columns exclude rays crossing the estimated 0.35 m body capsule and bins with '
-            'severely impaired radio. Areas visited with limited support stay gray. '
+            'too few usable motion samples. Areas visited with limited support stay gray. '
             '<span class="key" style="background:var(--lit)"></span> Well-lit '
             '<span class="key" style="background:var(--hot)"></span> Shadowed '
             '<span class="key" style="background:var(--block)"></span> Possible blocker.</p>'
             + table(['Base', 'Ch', 'Expected', 'Seen %', 'Adjusted seen %', 'Unseen body removed',
-                     'Share of raw misses %', 'Shadow voxels', 'Lit voxels', 'Carved voxels'], rows)
+                     'Share of raw misses %', 'Areas with very little detected light', 'Lit voxels', 'Carved voxels'], rows)
             + '<p>Shadows and obstacles are inferred. A single base can constrain a direction more tightly than '
-            'a depth. Sensitive sensor orientations, remaining radio loss and imperfect poses can resemble a shadow. '
+            'a depth. Sensitive sensor orientations, missing motion samples and imperfect poses can resemble a shadow. '
             'Untested space has no coverage estimate.</p></section>' + ''.join(sections))
 
 

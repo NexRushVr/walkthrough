@@ -217,7 +217,7 @@ class App:
                 self.tool_note = ('The remembered lhtool.exe is no longer usable. '
                                   'Walkthrough searches for one until you browse again.')
         self.reflections = None
-        self.tab = 'Overview'
+        self.tab = 'Home'
         self.result = None
         self.data = None
         self.textures = None  # owned by the current window, never by a worker
@@ -235,6 +235,7 @@ class App:
         self.worker = None
         self.checks = []
         self.clip_roll = (15., 10.)
+        self.timeline_focus = None
         self.sessions = None
         self.draw_failures = {}
         self._paused_scrolled = None
@@ -311,6 +312,11 @@ class App:
     def busy(self):
         return self.worker is not None
 
+    def navigate(self, tab):
+        """A route selected during drawing needs another frame for the new page."""
+        self.tab = tab
+        self.wake()
+
     def cleanup_note(self, message):
         from walkthrough import safe_tree
 
@@ -328,13 +334,14 @@ class App:
 
         self.radio_device = 0
         self.shared_path = None
-        self.tab = 'Overview'
+        self.navigate('Home')
         self.result = self.data = None
         if data is None:
             data = PanelData.load(result)
         else:
             check_report(data.radio)
-        self.clip_roll = data.activity['pre_roll_s'], data.activity['post_roll_s']
+        self.timeline_focus = None
+        self.clip_roll = (data.activity or {}).get('pre_roll_s', 15.), (data.activity or {}).get('post_roll_s', 10.)
         self.result, self.data = result, data
         self.status, self.error = 'Reports ready', False
 
@@ -345,7 +352,7 @@ class App:
         self.shared_path = None
         if not sharing and not keep_result:
             # A new analysis owns the whole view, even if it fails or is cancelled.
-            self.tab = 'Overview'
+            self.navigate('Overview')
             self.checks.clear()
             self.result = self.data = None
             self.radio_device = 0
@@ -643,7 +650,7 @@ class App:
             count = len(replay._lhtool_candidates())
             tool = replay.find_lhtool(anonymize=True, driver=driver)
         except FileNotFoundError:
-            info = 'Replay tool: no lhtool.exe found. Browse for lhtool.exe from an openhouse release.'
+            info = 'Replay tool: no lhtool.exe found. Choose a replay tool from an openhouse release.'
             return None, info, replay.driver_note(None, driver, anonymize=not private)
         name = replay.lhtool_build(tool).name(anonymize=not private)
         found = 'found' if count == 1 else f'1 of {count} found'
@@ -756,7 +763,9 @@ class App:
                 continue
             if event == 'progress':
                 if not self.cancel.is_set():
+                    from walkthrough.cli import progress_label
                     stage, self.fraction = value
+                    stage = progress_label(stage)
                     names = self._staged_names
                     if names:
                         stage = stage.replace(*names)
@@ -813,6 +822,12 @@ class App:
         viewport = imgui.get_main_viewport()
         imgui.set_next_window_pos(viewport.work_pos)
         imgui.set_next_window_size(viewport.work_size)
+        # Keep the stop and recovery controls visible in short, high-DPI windows.
+        compact = viewport.work_size.y < 20 * imgui.get_font_size()
+        if compact:
+            style = imgui.get_style()
+            imgui.push_style_var(imgui.StyleVar_.frame_padding, (style.frame_padding.x, 4))
+            imgui.push_style_var(imgui.StyleVar_.item_spacing, (style.item_spacing.x, 6))
         imgui.begin('##walkthrough', flags=(imgui.WindowFlags_.no_decoration | imgui.WindowFlags_.no_move |
                                             imgui.WindowFlags_.no_saved_settings | imgui.WindowFlags_.no_scrollbar))
         try:
@@ -823,6 +838,9 @@ class App:
         else:
             self._recovered('window layout', 'window layout')
             imgui.end()
+        finally:
+            if compact:
+                imgui.pop_style_var(2)
 
     def _layout(self, title_font):
         from imgui_bundle import imgui
@@ -840,14 +858,21 @@ class App:
         imgui.push_font(title_font)
         title_width = imgui.calc_text_size('Walkthrough').x
         imgui.pop_font()
-        sidebar_width = max(imgui.get_font_size() * 15,
+        sidebar_width = max(imgui.get_font_size() * 10.3,
                             mark_size + title_width + style.item_spacing.x + 2 * style.window_padding.x + 4)
-        if self.draw_failures.get('sidebar', 0) >= 2:
-            imgui.set_next_window_scroll((0, 0))
-        imgui.begin_child('sidebar', (sidebar_width, height), imgui.ChildFlags_.border)
-        about = self._region('sidebar', self._sidebar, title_font, mark_size, height)
-        imgui.end_child()
-        imgui.same_line()
+        page_width = (imgui.get_content_region_avail().x - sidebar_width - style.item_spacing.x
+                      - 2 * style.window_padding.x - style.scrollbar_size)
+        if page_width < 16 * imgui.get_font_size() and self.draw_failures.get('sidebar', 0) < 2:
+            # Leave the full width for controls in small windows at high DPI.
+            about = self._region('sidebar', self._sidebar, title_font, mark_size, None)
+            height = imgui.get_content_region_avail().y - imgui.get_frame_height_with_spacing() - 6
+        else:
+            if self.draw_failures.get('sidebar', 0) >= 2:
+                imgui.set_next_window_scroll((0, 0))
+            imgui.begin_child('sidebar', (sidebar_width, height), imgui.ChildFlags_.border)
+            about = self._region('sidebar', self._sidebar, title_font, mark_size, height)
+            imgui.end_child()
+            imgui.same_line()
         flags = imgui.ChildFlags_.always_use_window_padding
         if self.draw_failures.get(self.tab, 0) >= 2:
             flags |= imgui.ChildFlags_.border
@@ -857,7 +882,7 @@ class App:
                 self._paused_scrolled = self.tab
         elif self._paused_scrolled == self.tab:
             self._paused_scrolled = None
-        imgui.begin_child('page', (0, height), flags, imgui.WindowFlags_.no_background)
+        imgui.begin_child('page-' + self.tab, (0, height), flags, imgui.WindowFlags_.no_background)
         self._region('tab', self._page, title_font)
         imgui.end_child()
         self._region('status', self._status)
@@ -943,6 +968,10 @@ class App:
             return pressed
 
         inline = area == 'status'
+        compact = not inline and imgui.get_content_region_avail().y < imgui.get_font_size() * 10
+        if compact:
+            imgui.push_style_var(imgui.StyleVar_.frame_padding, (6, 3))
+            imgui.push_style_var(imgui.StyleVar_.item_spacing, (6, 4))
         narrow = imgui.get_content_region_avail().x < 32 * imgui.get_font_size()
         if inline:
             line('Status paused.')
@@ -976,6 +1005,8 @@ class App:
             imgui.same_line()
         if button('Details', 'Open details folder'):
             self.open_details()
+        if compact:
+            imgui.pop_style_var(2)
         if inline and self.busy and not self.cancel.is_set():
             imgui.same_line()
             if button('Cancel'):
@@ -986,15 +1017,28 @@ class App:
         from . import panels, theme
 
         style = imgui.get_style()
+        if height is None:
+            tabs = list(panels.TABS)
+            labels = [panels.home.LABELS.get(tab, tab) for tab in tabs]
+            space = imgui.calc_text_size('About').x + 2 * style.frame_padding.x + style.item_spacing.x
+            imgui.set_next_item_width(max(1, imgui.get_content_region_avail().x - space))
+            changed, page = imgui.combo('##Page', tabs.index(self.tab), labels)
+            if changed:
+                self.navigate(tabs[page])
+            imgui.same_line()
+            return imgui.button('About')
         theme.mark(mark_size)
         theme.heading('Walkthrough', title_font)
         imgui.spacing()
         imgui.separator()
         imgui.spacing()
-        imgui.push_style_var(imgui.StyleVar_.item_spacing, (style.item_spacing.x, 4))
+        imgui.push_style_var(imgui.StyleVar_.item_spacing, (style.item_spacing.x, 3))
         for tab in panels.TABS:
-            if theme.navigation(tab, self.tab == tab):
-                self.tab = tab
+            if tab in panels.home.GROUPS:
+                imgui.spacing()
+                imgui.text_colored((.64, .71, .82, 1), panels.home.GROUPS[tab])
+            if panels.home.navigate(tab, self.tab == tab):
+                self.navigate(tab)
         imgui.pop_style_var()
         imgui.set_cursor_pos_y(max(imgui.get_cursor_pos_y(), height - imgui.get_frame_height_with_spacing() - 9))
         return imgui.button('About')
@@ -1003,7 +1047,10 @@ class App:
         from imgui_bundle import imgui
         from . import panels, theme
 
-        theme.heading(self.tab, title_font)
+        if self.tab in ('Home', 'Overview'):
+            panels.draw(self)
+            return
+        theme.heading(panels.home.LABELS.get(self.tab, self.tab), title_font)
         imgui.spacing()
         if self.tab not in ('Live overlay', 'Radio over time') and self.result is not None and self.result.synthetic:
             from walkthrough.demo import LABEL
@@ -1027,6 +1074,9 @@ class App:
                 self.cancel.set()
                 self.status = 'Cancelling...'
             imgui.end_disabled()
+        elif self.tab == 'Home' and not self.error and self.status in ('Ready', 'Reports ready'):
+            from .home import footer
+            footer(self)
         else:
             warning = self.result is not None and self.status == self.result.room_note
             color = theme.WARN if warning else theme.GOOD
@@ -1144,7 +1194,16 @@ def _run_window(app, screenshots=None, *, smoke=False, capture_scale=1, capture_
 
         if smoke:
             if screenshots is not None:
+                from .sessions import Sessions
+
                 screenshots.mkdir(parents=True, exist_ok=True)
+                # The empty demo library should not show a local temporary path in screenshots.
+                app.sessions = Sessions(Path('Demo') / 'catalog')
+                result, data, status = app.result, app.data, app.status
+                app.result, app.data, app.status, app.tab = None, None, 'Ready', 'Home'
+                frame()
+                frame(screenshots / '00-home-empty.png')
+                app.result, app.data, app.status = result, data, status
             for number, tab in enumerate(panels.TABS, 1):
                 app.tab = tab
                 glfw.poll_events()

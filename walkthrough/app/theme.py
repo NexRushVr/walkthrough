@@ -1,5 +1,8 @@
 """Shared desktop UI styles for Walkthrough."""
 
+import os
+from pathlib import Path
+
 from imgui_bundle import IM_COL32, imgui
 
 # Palette, sizing, and sidebar selection treatment adapted from openhouse (MIT),
@@ -8,9 +11,43 @@ ACCENT = (110 / 255, 168 / 255, 1, 1)
 GOOD = (0.36, 0.80, 0.45, 1)
 WARN = (1, 0.78, 0.30, 1)
 BAD = (1, 0.42, 0.40, 1)
-TITLE_SIZE = 26
+TITLE_SIZE = 27
+TEXT_SIZE = 21  # Segoe UI's visible text is about 16 px at this atlas height.
 TABLE_FLAGS = (imgui.TableFlags_.row_bg | imgui.TableFlags_.borders_inner_h |
                imgui.TableFlags_.sizing_stretch_prop | imgui.TableFlags_.pad_outer_x)
+
+
+def continue_row(label, *, button=False, extra=0):
+    """Join the last item only when the next control fits before the scrollbar."""
+    style = imgui.get_style()
+    width = imgui.calc_text_size(label).x + (2 * style.frame_padding.x if button else extra)
+    right = imgui.get_cursor_screen_pos().x + imgui.get_content_region_avail().x
+    if imgui.get_item_rect_max().x + style.item_spacing.x + width <= right:
+        imgui.same_line()
+
+
+def table(name, columns, rows, weights=None):
+    """Use wrapped headers as well as wrapped cells so long labels stay legible."""
+    if not imgui.begin_table(name, len(columns), TABLE_FLAGS):
+        return
+    try:
+        for i, column in enumerate(columns):
+            imgui.table_setup_column(column, imgui.TableColumnFlags_.width_stretch, weights[i] if weights else 1.)
+
+        def cells(row):
+            for item in row:
+                imgui.table_next_column()
+                imgui.push_text_wrap_pos(0.)
+                imgui.text_unformatted(str(item))
+                imgui.pop_text_wrap_pos()
+
+        imgui.table_next_row(imgui.TableRowFlags_.headers)
+        cells(columns)
+        for row in rows:
+            imgui.table_next_row()
+            cells(row)
+    finally:
+        imgui.end_table()
 
 
 def apply(scale=1.0):
@@ -63,12 +100,32 @@ def apply(scale=1.0):
 
 def load_fonts(scale=1.0):
     atlas = imgui.get_io().fonts
-    regular = imgui.ImFontConfig()
-    regular.size_pixels = 13 * scale
-    atlas.add_font_default(regular)
-    title = imgui.ImFontConfig()
-    title.size_pixels = TITLE_SIZE * scale
-    return atlas.add_font_default(title)
+    folder = Path(os.environ.get('WINDIR', '')) / 'Fonts'
+
+    def add(size, bold=False):
+        path = folder / ('seguisb.ttf' if bold else 'segoeui.ttf')
+        if path.is_file():
+            try:
+                return atlas.add_font_from_file_ttf(str(path), size * scale)
+            except (OSError, RuntimeError):
+                pass
+        config = imgui.ImFontConfig()
+        config.size_pixels = round(size * scale * .85)
+        return atlas.add_font_default(config)
+
+    add(TEXT_SIZE)
+    add(27, True)
+    add(40, True)
+    return add(TITLE_SIZE, True)
+
+
+def emphasis(large=False):
+    fonts = imgui.get_io().fonts.fonts
+    return fonts[2 if large else 1] if len(fonts) >= 3 else imgui.get_font()
+
+
+def scale():
+    return imgui.get_io().fonts.fonts[0].font_size / TEXT_SIZE
 
 
 def heading(label, font):
@@ -77,12 +134,12 @@ def heading(label, font):
     imgui.pop_font()
 
 
-def navigation(label, selected):
+def navigation(label, selected, icon=None):
     start = imgui.get_cursor_screen_pos()
     font = imgui.get_font_size()
-    height = imgui.get_frame_height() * 1.25
+    height = imgui.get_frame_height()
     width = imgui.get_content_region_avail().x
-    pressed = imgui.invisible_button(label, (width, height))
+    pressed = imgui.invisible_button(label, (max(1, width), height))
     hovered = imgui.is_item_hovered()
     draw = imgui.get_window_draw_list()
     end = (start.x + width, start.y + height)
@@ -95,7 +152,9 @@ def navigation(label, selected):
     if hovered:
         imgui.set_mouse_cursor(imgui.MouseCursor_.hand)
     color = IM_COL32(240, 243, 248, 255) if selected else IM_COL32(190, 195, 205, 255)
-    draw.add_text((start.x + font, start.y + (height - font) / 2), color, label)
+    if icon:
+        icon(draw, start.x + font, start.y + height / 2, font * .84, color)
+    draw.add_text((start.x + font * 2.1, start.y + (height - font) / 2), color, label)
     return pressed
 
 

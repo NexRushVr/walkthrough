@@ -9,6 +9,14 @@ from .report import angle, deg, fmt, good_poses, load, lower_priority, pct, quat
 
 
 TITLE = 'Where each device was worn'
+ROLES = {'head', 'chest', 'waist', *(side + part for side in ('', 'left ', 'right ')
+                                   for part in ('hand', 'foot', 'knee', 'elbow'))}
+
+
+def placement(value):
+    """Only the classifier's vocabulary can describe a body position."""
+    name = value.strip().lower() if isinstance(value, str) else ''
+    return name if name in ROLES else 'unknown'
 
 
 def quant(a, q):
@@ -317,7 +325,7 @@ def render(data):
                      ', '.join(g or '—' for g in item['thirds'])))
         if item['interpretation']:
             interpretations.append(f'<p><strong>{escape(d)}</strong> · {escape(item["interpretation"])} '
-                                   f'Its 95th-percentile position spread was {fmt(e["position_spread_p95_m"], 3)} m.</p>')
+                                   f'The movement range covering 95% of positions was {fmt(e["position_spread_p95_m"], 3)} m.</p>')
         if pair := item.get('paired_side_evidence'):
             interpretations.append(f'<p><strong>{escape(d)}</strong> · Side checked against '
                                    f'{escape(pair["compared_with"])}. Median separation {pair["median_separation_m"]:.2f} m '
@@ -327,8 +335,8 @@ def render(data):
     return (f'<section><h2>Role guesses</h2><p>Inferred floor at room y = {fmt(f["y_m"])} m. '
             f'{escape(f["evidence"])} {escape(data["head_reason"])} '
             f'{escape(data["head_yaw"].get("method", ""))}</p>'
-            + note + table(['Device', 'Hardware', 'Guess', 'Score', 'Pose s', 'Height m', 'Below head m',
-                     'Forward m', 'Right m', 'Swing m', 'Gyro °/s', 'Accel g', 'Step Hz', 'First / middle / last'],
+            + note + table(['Device', 'Hardware', 'Guess', 'Placement confidence', 'Time with a known position (s)', 'Height m', 'Below head m',
+                     'Forward m', 'Right m', 'Swing m', 'Typical rotation speed (°/s)', 'Accel g', 'Step Hz', 'First / middle / last'],
                            rows, 'role')
             + ''.join(interpretations)
             + '</section><section><h2>What the numbers mean</h2><p>The recording supplies IMU motion and hardware '

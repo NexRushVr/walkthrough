@@ -12,7 +12,7 @@ import numpy as np
 
 from .body_roles import frame
 from .gaps import motion_measured
-from .report import angle, deg, fmt, groups, load, lower_priority, map_svg, pct, table, wrap, write_report
+from .report import angle, deg, fmt, groups, load, lower_priority, map_svg, pct, recording_time, table, wrap, write_report
 from .radio_log import DEVICE, LOG_INTERVAL, RESET_DONGLE, dongle_mapping, parse_driver_log, parse_logs
 
 CELL = .25
@@ -20,8 +20,8 @@ SECTORS = 12
 RADIO_WINDOW = LOG_INTERVAL.total_seconds()
 RADIO_PATCH = 1.
 HOST_EPOCH = datetime(2000, 1, 1)
-TITLE = 'Wireless motion gaps and radio-exchange loss'
-UNMEASURED = 'Insufficient evidence. The sample timing could not establish a motion loss rate.'
+TITLE = 'Missing motion samples and failed radio exchanges'
+UNMEASURED = 'We can’t tell from this recording how many motion samples were missing.'
 
 
 def counts(bins, r, m, length):
@@ -406,16 +406,16 @@ def timeline_svg(rows):
     ymax = max((100*m/(m+r) for _, r, m in rows if m+r), default=0)
     scale = 85 / max(.01, ymax)
     rects = ''.join(f'<rect class="loss" x="{43+i*x:.2f}" y="{105-100*m/(m+r)*scale:.2f}" '
-                    f'width="{x:.2f}" height="{100*m/(m+r)*scale:.2f}"><title>Minute {i}: {m:,} missing '
+                    f'width="{x:.2f}" height="{100*m/(m+r)*scale:.2f}"><title>{i}:00, {m:,} missing '
                     f'of {m+r:,} ({pct(m, m+r):.2f}%)</title></rect>' for i, r, m in rows if m+r)
     return (f'<svg class="map" role="img" aria-label="Minute by minute missing sample percentage" viewBox="0 0 610 144">'
             f'<path d="M43,105 h540 M43,105 v-85"/><text x="4" y="24">{ymax:.3g}%</text>'
-            f'<text x="35" y="122">0</text><text x="545" y="122">{len(rows)} min</text>{rects}</svg>')
+            f'<text x="35" y="122">0</text><text x="545" y="122">{len(rows)}:00</text>{rects}</svg>')
 
 
 def radio_timeline(rows, duration, *, rssi=False):
     series = ([('Dongle hears tracker', 0, 'blue'), ('Tracker hears dongle', 1, 'hot')] if rssi
-              else [('Failed exchanges', None, 'blue')])
+              else [('Failed radio exchanges', None, 'blue')])
     values = [value for row in rows for value in (row['rssi_dbm'] if rssi else [row['loss_pct']]) if value is not None]
     if not values:
         return '<p>No signal strength readings were present in these reports.</p>'
@@ -432,13 +432,13 @@ def radio_timeline(rows, duration, *, rssi=False):
             start = 55 + 528 * max(0, row['start_s']) / duration
             end = 55 + 528 * row['end_s'] / duration
             y = 105 - 85 * (value - low) / (high - low)
-            tooltip = escape(f'{name}: {value:g}{unit}, report at {row["end_s"]:.1f} s ({row["receiver_slot"]})')
+            tooltip = escape(f'{name}: {value:g}{unit}, report at {recording_time(row["end_s"], 2)} ({row["receiver_slot"]})')
             lines.append(f'<path d="M{start:.2f},{y:.2f} H{end:.2f}" '
                          f'style="stroke:var(--{color});stroke-width:2"><title>{tooltip}</title></path>')
     return (f'<svg class="map" role="img" aria-label="{label}" viewBox="0 0 620 144">'
             f'<path d="M55,105 h528 M55,105 v-85"/><text x="3" y="24">{high:g}{unit}</text>'
             f'<text x="3" y="108">{low:g}{unit}</text><text x="50" y="124">0</text>'
-            f'<text x="583" y="124" text-anchor="end">{duration / 60:.2f} min</text>' + ''.join(lines) + '</svg>')
+            f'<text x="583" y="124" text-anchor="end">{recording_time(duration)}</text>' + ''.join(lines) + '</svg>')
 
 
 def shown_bearing(fit):
@@ -463,7 +463,7 @@ def render_radio(row, markers, duration):
     radio = row['radio_exchange']
     cap = max(1., radio['mean_loss_pct'] * 2)
     dots = [((x+.5)*CELL, (z+.5)*CELL, CELL, .12 + .88 * min(1., loss/cap),
-             f'({(x+.5)*CELL:.2f}, {(z+.5)*CELL:.2f}) m: {loss:.2f}% window-average loss, '
+             f'({(x+.5)*CELL:.2f}, {(z+.5)*CELL:.2f}) m: {loss:.2f}% failed radio exchanges on average, '
              f'{seconds:.1f} s of poses across {n} reports') for x, z, seconds, loss, n in radio['floor_cells']]
     fits = [(receiver, *radio_fit_row(fit)) for receiver, fit in radio['receiver_directions'].items()]
     windows = radio['windows']
@@ -471,15 +471,15 @@ def render_radio(row, markers, duration):
     cadence_text = (f'Median interval between same-slot reports {cadence:.3f} s.' if cadence is not None else
                     'The capture has no consecutive reports on a slot for a cadence estimate.')
     return ('<h3>Doorman failed radio exchanges</h3>'
-            f'<p>Mean reported loss {radio["mean_loss_pct"]:.2f}% across {len(windows)} slot reports. '
+            f'<p>Mean share of failed radio exchanges {radio["mean_loss_pct"]:.2f}% across {len(windows)} slot reports. '
             f'{cadence_text}</p>'
             '<div class="maps"><div><h3>Floor grid</h3>' +
             (map_svg([('loss', dots)], markers, ['Room x (m)', 'Room z (m)']) if dots else
              '<p>No fresh poses overlapped the assigned radio windows.</p>') +
-            '</div><div><h3>Failed exchanges through the session</h3>' + radio_timeline(windows, duration) +
+            '</div><div><h3>Failed radio exchanges over time</h3>' + radio_timeline(windows, duration) +
             '<h3>Signal strength (dBm)</h3><p><span class="key" style="background:var(--blue)"></span> Dongle hears tracker '
             '<span class="key" style="background:var(--hot)"></span> Tracker hears dongle</p>' +
-            radio_timeline(windows, duration, rssi=True) + '</div></div><h3>Receiver-bearing fits from radio loss</h3>' +
+            radio_timeline(windows, duration, rssi=True) + '</div></div><h3>Receiver directions estimated from failed radio exchanges</h3>' +
             table(['Receiver', *RADIO_FIT_COLUMNS], fits))
 
 
@@ -489,7 +489,7 @@ def render(data, *, short_stations=True):
     markers = [(p[0], p[2], s[-4:] if short_stations else s) for s, p in data['stations'].items()]
     for d, row in data['devices'].items():
         if not row.get('motion_measured', True):
-            summary.append((d, row['receiver'] or '-', f'{row["received"]:,}', '-', 'Insufficient evidence',
+            summary.append((d, row['receiver'] or '-', f'{row["received"]:,}', '-', 'Not measured',
                             '-', '-', '-', '-'))
             parts.append(f'<details><summary>{escape(d)} · {escape(row["model"])}</summary><p>{UNMEASURED}</p>'
                          + render_radio(row, markers, data['duration_s']) + '</details>')
@@ -525,15 +525,15 @@ def render(data, *, short_stations=True):
         parts.append(f'<details><summary>{escape(d)} · {escape(row["model"])}</summary>'
                      '<h3>Missing motion samples</h3><div class="maps"><div><h3>Floor grid</h3>'
                      + map_svg(list(dots.items()), markers, ['Room x (m)', 'Room z (m)'])
-                     + '</div><div><h3>Loss through the session</h3>' + timeline_svg(row['minute_counts'])
+                     + '</div><div><h3>Missing motion samples over time</h3>' + timeline_svg(row['minute_counts'])
                      + f'<p>{row["mapped_missing"]:,} of {row["missing"]:,} missing samples mapped. '
                      f'{row["long_gap_missing"]:,} were in gaps longer than 0.2 s.</p>{cross}</div></div>'
                      f'<h3>Inferred receiver bearing {shown} · {escape(dr["confidence"])}</h3><p>{escape(details)}</p>'
                      '<h3>Bearing counts</h3>'
-                     + table(['Bearing °', 'Room missing', 'Room loss %', 'Body missing', 'Body loss %'], angular)
-                     + '<h3>Areas with higher sample loss</h3>'
-                     + (table(['x m', 'z m', 'Loss %', 'Missing', 'Expected'], hot_rows) if hot_rows else
-                        '<p>No cells passed the excess-loss threshold.</p>')
+                     + table(['Bearing °', 'Room missing', 'Room samples missing (%)', 'Body missing', 'Body samples missing (%)'], angular)
+                     + '<h3>Areas with more missing motion samples</h3>'
+                     + (table(['x m', 'z m', 'Missing motion samples (%)', 'Missing', 'Expected'], hot_rows) if hot_rows else
+                        '<p>No cells passed the threshold for missing samples.</p>')
                      + render_radio(row, markers, data['duration_s']) + '</details>')
     radio_section = ''
     if data['doorman_receivers']:
@@ -555,27 +555,27 @@ def render(data, *, short_stations=True):
         note = '<p>Not enough data to fit a receiver bearing from motion samples.</p>'
     positions = escape(data.get('position_note', 'Position comes from fresh replay poses.'))
     return ('<section><h2>Wireless motion samples</h2>' + note +
-            '<p>Motion loss is missing samples divided by expected samples (received plus missing). '
-            'Radio loss is failed exchanges divided by attempted exchanges in each reported window. '
-            'A failed exchange can still deliver a sample later. Neither percentage measures invalid poses. '
+            '<p>Missing motion samples are counted as a share of expected samples (received plus missing). '
+            'Failed radio exchanges are counted as a share of attempts in each reported window. '
+            'A failed exchange can still deliver a sample later. Neither percentage measures tracking interruptions. '
             'Only gaps up to 0.2 s with a position are mapped. '
             f'{positions} Darker squares show a higher missing share. '
             'Orange squares are inferred candidates above the device’s own median. The counts alone cannot '
             'identify a desk, phone, PC or other source. Time starts at the first recorded report.</p>'
-            + table(['Device', 'Receiver', 'Received', 'Missing', 'Loss %', 'First half %', 'Second half %',
+            + table(['Device', 'Receiver', 'Received', 'Missing', 'Missing motion samples (%)', 'First half %', 'Second half %',
                      'Fit bearing', 'Fit confidence'], summary)
             + '</section>' + radio_section + '<section><h2>How to read the bearings</h2><p>Both bearings point from the head '
             'toward the device. Room 0° is −z and 90° is +x. Body 0° is forward and 90° is to the player’s right. '
-            'The fit searches for lower loss when the device is on the receiver-facing side of the player. '
+            'The fit looks for fewer missing samples when the device is on the receiver-facing side of the player. '
             'It compares similar places and times, then resamples minute blocks and compares session halves. '
-            'Weak fits give tentative angles with little placement evidence.</p></section>' + ''.join(parts))
+            'Weak estimates are too uncertain to recommend moving a receiver.</p></section>' + ''.join(parts))
 
 
 def main(*, priority=lower_priority):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('cache', type=Path)
     ap.add_argument('--reference', type=Path, help='Existing session_report .data.json for counts and receiver labels')
-    ap.add_argument('--driver-sidecar', type=Path, help='Recording .driver.jsonl.gz for radio loss and signal strength')
+    ap.add_argument('--driver-sidecar', type=Path, help='Recording .driver.jsonl.gz for failed radio exchanges and signal strength')
     ap.add_argument('--receiver-log', type=Path, help='Optional later vrserver.txt to corroborate receiver and slot')
     ap.add_argument('--out', type=Path, required=True)
     args = ap.parse_args()

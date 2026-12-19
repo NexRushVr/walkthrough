@@ -74,7 +74,7 @@ function fillSelect(select, options, initialLabel) {
 function setUpLegend() {
   const seconds = Math.round(data.duration);
   const minutes = Math.floor(seconds / 60);
-  const time = minutes ? `${minutes} min ${seconds % 60} s` : `${seconds} s`;
+  const time = `${minutes}:${String(seconds % 60).padStart(2, "0")}`;
   byId('recording').textContent = `${data.recording}  ·  ${time}  ·  ${baseEntries.length} base stations`;
   byId('floor').textContent = `Y up · Floor ${floor.toFixed(2)} m · Grid 0.5 m`;
   byId('floor-note').textContent = data.floorNote;
@@ -329,7 +329,7 @@ function buildRadio() {
   const max = byId('loss-max');
   if (!signal) {
     max.textContent = 'No scale';
-    note.textContent = data.missing.includes('Radio loss') ? 'No loss map JSON available.' : 'No radio cells with mapped observations.';
+    note.textContent = data.missing.includes('Radio loss') ? 'No wireless map available.' : 'No radio cells with mapped observations.';
     return;
   }
   const size = data.radio.size;

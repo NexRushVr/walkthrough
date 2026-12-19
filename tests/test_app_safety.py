@@ -231,12 +231,12 @@ def test_tab_recovers_nested_stacks_pauses_and_retries(app, monkeypatch):
         render()
         press(render, 'Details')
         assert opened == [safety.folder()]
-        assert calls == ['Overview', 'Overview']
-        assert SECRET in details() and 'Overview' in details()
+        assert calls == ['Home', 'Home']
+        assert SECRET in details() and 'Home' in details()
         app.tab = 'Live overlay'
         render()
-        assert app.draw_failures == {'Overview': 2}
-        app.tab = 'Overview'
+        assert app.draw_failures == {'Home': 2}
+        app.tab = 'Home'
         monkeypatch.setitem(panels.TABS, app.tab, original)
         press(render, 'Retry')
         render()
@@ -420,7 +420,7 @@ def test_catalog_and_clipboard_actions_are_retryable(app, monkeypatch):
         app.tab = 'Sessions'
         with monkeypatch.context() as patch:
             patch.setattr(catalog, 'read', broken)
-            press(render, 'Load or refresh catalog')
+            press(render, 'Open or update recording library')
             wait(app)
             assert app.status == safety.MESSAGES['sessions'] and not app.draw_failures
         app.tab = 'Live overlay'
@@ -444,7 +444,7 @@ def test_popup_failure_does_not_block_navigation(app, monkeypatch):
         assert not len(imgui.get_current_context().open_popup_stack)
         app.tab = 'Sessions'
         render()
-        assert app.draw_failures == {'Overview': 1} and app.sessions
+        assert app.draw_failures == {'Home': 1} and app.sessions
 
 
 def test_cleanup_and_progress_keep_paths_out_of_status(app):
@@ -1127,8 +1127,8 @@ def test_recovery_does_not_require_regular_buttons(app, monkeypatch):
         for _ in range(7):
             render()
     assert {'Retry', 'Details'} <= set(seen)
-    assert details().count('| Overview |') == 1
-    assert app.draw_failures == {'Overview': 2, 'sidebar': 2}
+    assert details().count('| Home |') == 1
+    assert app.draw_failures == {'Home': 2, 'sidebar': 2}
 
 
 def test_interrupted_disabled_scope_allows_interpreter_exit(app):
@@ -1144,7 +1144,7 @@ with frames(controller) as render:
     for _ in range(7):
         render()
     assert imgui.get_current_context().disabled_stack_size == 0
-    assert controller.draw_failures == {'Overview': 2, 'sidebar': 2}
+    assert controller.draw_failures == {'Home': 2, 'sidebar': 2}
 '''
     result = subprocess.run([sys.executable, '-B', '-c', program, str(Path(__file__).resolve().parent)],
                             capture_output=True, text=True, timeout=15, creationflags=replay.NO_WINDOW)
@@ -1172,7 +1172,7 @@ def test_paused_page_scroll_resets_once_so_details_stay_reachable(app, monkeypat
     with frames(app, (820, 500), 2) as render:
         for _ in range(6):
             render()
-    assert app.draw_failures == {'Overview': 2} and resets == [(0, 0)]
+    assert app.draw_failures == {'Home': 2} and resets == [(0, 0)]
 
 
 def test_fatal_fallback_tail_is_valid_utf8(app):

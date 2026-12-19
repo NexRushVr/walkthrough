@@ -260,7 +260,7 @@ Reports can include device serials and your room layout. Add `--anonymize` to re
 
 On Windows, `run`, `trim`, `video` and `compare` accept `--replay-priority`.
 Comparisons replay only the recordings that lack a linked report. The desktop app remembers
-**Overview > Advanced > Replay speed** in `settings.json` for reports and trims.
+**Overview > Expert > Replay speed** in `settings.json` for reports and trims.
 
 | Replay speed | Windows priority | When to use it |
 |---|---|---|
@@ -282,7 +282,7 @@ pip install ".[app]"
 walkthrough-app
 ```
 
-Choose **Try the demo**, or open a recording or bug-report zip. The app needs OpenGL 3.3 and uses Microsoft Edge to open reports and create optional PNGs. **Overview** shows which lhtool and version the next replay will use, and, with an openhouse SteamVR driver, the driver's version and whether the tool is from that build. Without a selected tool, it shows the tool the search picks for a recording without a version, and it checks again when you open a recording and when a job ends. A bug-report zip prefers an exact build match, then the newest unmodified and then the newest modified tool at least as new as its recording, then a tool of unknown version, and stops only if every found tool is older. Choose **Browse for lhtool.exe** to select one. Walkthrough remembers a browsed `lhtool.exe` in `%LOCALAPPDATA%\Walkthrough\settings.json` and checks it again at each start. Choose **Search for lhtool automatically** to go back to the search. With `--anonymize`, the app shows versions but not paths. **Advanced** lets you choose a scratch folder or supply a reflections file. After replay, check **Overview** or select **Open index**.
+Choose **Try the demo**, or open a recording or bug-report zip. The app needs OpenGL 3.3 and uses Microsoft Edge to open reports and create optional PNGs. **Overview** shows which lhtool and version the next replay will use, and, with an openhouse SteamVR driver, the driver's version and whether the tool is from that build. Without a selected tool, it shows the tool the search picks for a recording without a version, and it checks again when you open a recording and when a job ends. A bug-report zip prefers an exact build match, then the newest unmodified and then the newest modified tool at least as new as its recording, then a tool of unknown version, and stops only if every found tool is older. Choose **Browse for lhtool.exe** to select one. Walkthrough remembers a browsed `lhtool.exe` in `%LOCALAPPDATA%\Walkthrough\settings.json` and checks it again at each start. Choose **Search for lhtool automatically** to go back to the search. With `--anonymize`, the app shows versions but not paths. **Expert** lets you choose a scratch folder or supply a reflections file. After replay, check **Overview** or select **Open index**.
 
 On Windows, the window and taskbar button use Walkthrough's own icon. To pin it with that icon, choose **About** > **Create Start menu shortcut** and confirm. The shortcut starts the app without a console window. Walkthrough never replaces an existing `Walkthrough.lnk` and never writes through a linked folder; delete an old shortcut first to make a new one. To rebuild the icon from its source, run `python -m walkthrough.app.make_icon` (needs Pillow).
 

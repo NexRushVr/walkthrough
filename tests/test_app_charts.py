@@ -81,10 +81,23 @@ def test_heatmap_rgba_matches_implot_palette_and_hover():
         assert chart.image is chart.image
         assert (chart.image.width, chart.image.height) == (3, 2)
         assert chart.image.pixels == expected
-        assert chart.tooltip(1, 0) == '200 MHz, 00:00: 5.0% mean loss, 1 reading, 1 off'
+        assert chart.tooltip(1, 0) == '200 MHz, 00:00: 5.0% failed radio exchanges, 1 reading, 1 off'
     finally:
         implot.destroy_context(plot)
         imgui.destroy_context(context)
+
+
+def test_anonymous_timeline_labels_each_day_once_and_keeps_both_hover_periods():
+    from walkthrough.app import radio
+
+    columns = [f'Day {day} {period}' for day in range(3, 10) for period in ('day', 'evening')]
+    chart = radio.RadioChart.build(dict(
+        frequencies=[2404], columns=columns, periods=True,
+        loss=[[2] * 14], measured=[[1] * 14], off=[[0] * 14]))
+    assert chart.ticks == (2, [f'Day {day}' for day in range(3, 10)])
+    assert chart.image.width == 14
+    assert 'Day 3 day' in chart.tooltip(0, 0)
+    assert 'Day 3 evening' in chart.tooltip(0, 1)
 
 
 @pytest.mark.parametrize('minutes', [None, 1, 5, 10, 30, 60])
@@ -158,4 +171,4 @@ def test_activity_draws_only_visible_rows_and_crops_partial_second(monkeypatch):
     panels.activity(app)
     imgui.get_window_draw_list.return_value.add_image.assert_called_once_with(
         11, imgui.get_cursor_screen_pos.return_value, (150, 8), (0, .75), (.75, .75))
-    imgui.set_tooltip.assert_called_once_with('1 s, light')
+    imgui.set_tooltip.assert_called_once_with('0:01, light')

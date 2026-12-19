@@ -12,12 +12,11 @@ import sys
 import numpy as np
 
 from . import anonymize, catalog, extract, inventory, replay, report, saved
+from .body_roles import ROLES
 from .safe_tree import TemporaryFolder, make_dir
 
 
 MIN_POSE_S = 60
-ROLES = {'head', 'chest', 'waist', *(side + part for side in ('', 'left ', 'right ')
-                                   for part in ('hand', 'foot', 'knee', 'elbow'))}
 
 
 def role(row):
@@ -258,14 +257,18 @@ def render(data):
         return 'unknown' if n is None else f'{n:g}'
 
     def rows(metrics):
-        return [[key.replace('_', ' '), *(value(metric[k]) for k in ('a', 'b', 'delta'))]
+        labels = {'losses': 'Tracking interruptions', 'loss_seconds': 'Tracking interrupted (seconds)',
+                  'losses_per_pose_minute': 'Interruptions per tracked minute',
+                  'loss_seconds_per_pose_minute': 'Seconds interrupted per tracked minute',
+                  'missing_samples': 'Missing motion samples', 'missing_pct': 'Missing motion samples (%)'}
+        return [[labels.get(key, key.replace('_', ' ')), *(value(metric[k]) for k in ('a', 'b', 'delta'))]
                 for key, metric in metrics.items()]
 
     parts = [f"<h2>{escape(data['verdict'].title())}</h2>"]
     parts.extend(f'<p>{escape(line)}</p>' for line in data['room_notes'])
     parts.extend(f'<p class="warn">{escape(line)}</p>' for line in data['warnings'] + data['reasons'])
     parts.append('<p>B minus A, in confirmed pair order. Percent changes are percentage points. '
-                 'Each row covers the full session. Replay losses and rejection runs use the recording clock. '
+                 'Each row covers the full session. Replay tracking interruptions and rejection runs use the recording clock. '
                  'Unknown means evidence was unavailable or insufficient. A difference alone cannot establish cause.</p>')
     head = ['Metric', 'A', 'B', 'Change']
     if data['role_minutes']:

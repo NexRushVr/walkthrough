@@ -320,6 +320,7 @@ def test_preflight_success_order_and_explicit_room(run_cli, tmp_path, capsys, mo
     for field in ('SteamVR is closed', 'selected with recording', '3.10.0 (abcdef0)', 'Recording duration',
                   'GB free', 'replay copies'):
         assert field in before
+    assert 'Checking motion samples and radio exchanges' in after
     assert 'Summarizing symptoms' in after and 'Open index' in output.out
 
 

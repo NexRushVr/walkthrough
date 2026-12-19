@@ -1,4 +1,4 @@
-"""Top-down dwell, weak base-station coverage and tracking-loss starts for each body role."""
+"""Top-down dwell, weak base-station coverage and tracking interruptions for each body role."""
 from html import escape
 import json
 import math
@@ -6,11 +6,11 @@ from pathlib import Path
 
 import numpy as np
 
-from .body_roles import known_poses
+from .body_roles import known_poses, placement
 from .light_planes import LH2_REQUIRED
 from .loss_map import CELL
 from .occlusion_map import radio_impaired
-from .report import fmt, groups, load, map_svg, table, write_report
+from .report import fmt, groups, load, map_svg, recording_time, table, write_report
 
 TITLE = 'Where each body part spent time'
 ROLES = ('head', 'hands', 'hips', 'feet', 'other')
@@ -20,7 +20,7 @@ GROUPS = {'head': 'head', 'hand': 'hands', 'hands': 'hands', 'waist': 'hips', 'h
 MIN_BASES = 2  # fewer contributing bases than this counts as weak coverage
 POSE_SLACK_S = .03  # a bin's pose may come from up to this long after the bin centre
 MIN_RATE_S = 6.  # a rate per occupied device-minute needs at least this much time in the cell or role
-# Cell columns: x index, z index, dwell bins, bins with measurable coverage, weak-coverage bins, loss starts.
+# Cell columns: x index, z index, dwell bins, bins with measurable coverage, weak-coverage bins, tracking interruptions.
 DWELL, MEASURED, WEAK, STARTS = 2, 3, 4, 5
 
 
@@ -64,7 +64,7 @@ def analyze(info, a, body, driver):
     device_role = {}
     for i, (device, meta) in enumerate(zip(devices, info['metadata'])):
         row = body['devices'].get(device) or {}
-        label = row.get('confirmed_role') or row.get('guess') or 'unknown'
+        label = placement(row.get('confirmed_role') or row.get('guess'))
         role = device_role[device] = role_group(label)
         group = roles[role]
         group['devices'][device] = label
@@ -73,7 +73,7 @@ def analyze(info, a, body, driver):
         group['body_roles_pose_s'] = round(group['body_roles_pose_s'] + ((row.get('evidence') or {}).get('pose_s') or 0.), 3)
         if not keep.any():
             continue
-        # Coverage is unknown without any recorded light, and during a severe radio dropout (as on coverage).
+        # Coverage is unknown without recorded light or with too few usable motion samples.
         measurable = keep & light[i] & ~radio_impaired(meta, a['received'][:, i], a['missing'][:, i])
         weak = measurable & (contributing[:, i] < MIN_BASES)
         index = np.floor(a['pos'][keep, i][:, [0, 2]] / CELL).astype(int)
@@ -108,6 +108,26 @@ def rate(starts, seconds, minimum):
     return starts / (seconds / 60) if seconds >= minimum and seconds > 0 else None
 
 
+def usable(data):
+    """A partial optional map cannot supply positions, totals or links to a role."""
+    if not isinstance(data, dict) or not isinstance(data.get('roles'), dict):
+        return False
+    losses = data.get('losses')
+    if (not isinstance(losses, dict) or not isinstance(losses.get('placed'), list)
+            or not isinstance(losses.get('unplaced'), list) or type(losses.get('total')) is not int
+            or type(data.get('base_count')) is not int or type(data.get('coverage_measured')) is not bool
+            or not all(type(data.get(k)) in (int, float) and 0 < data[k] < 1e15 for k in ('bin_s', 'min_rate_s'))):
+        return False
+    for name in ROLES:
+        row = data['roles'].get(name)
+        if (not isinstance(row, dict) or not isinstance(row.get('devices'), dict)
+                or type(row.get('known_bins')) is not int or not isinstance(row.get('cells'), list)
+                or any(not isinstance(c, list) or len(c) <= STARTS
+                       or any(type(n) is not int for n in c) for c in row['cells'])):
+            return False
+    return True
+
+
 def totals(data, role):
     row = data['roles'][role]
     step = data['bin_s']
@@ -129,8 +149,8 @@ def reconcile(data):
 def summary(data):
     in_cells, unplaced, total, ok = reconcile(data)
     if not total:
-        return 'Body-part map: no replay tracking losses to place.'
-    text = f'Body-part map: {in_cells} of {total} replay tracking loss starts placed by last known position'
+        return 'Body-part map: no replay tracking interruptions to place.'
+    text = f'Body-part map: {in_cells} of {total} replay tracking interruptions placed by last known position'
     text += f', {unplaced} unplaced.' if unplaced else '.'
     return text if ok else text + ' The totals do not reconcile.'
 
@@ -153,8 +173,8 @@ def checks(data):
         lines.append(f'{ROLE_TITLES[role]}: cells sum to {fmt(t["dwell_s"], 1)} s; known-position time '
                      f'{fmt(t["known_s"], 1)} s. {verdict}')
     in_cells, unplaced, total, ok = reconcile(data)
-    lines.append(f'Loss starts: {in_cells} placed in cells + {unplaced} unplaced = {in_cells + unplaced}; '
-                 f'driver_log.json lists {total} replay tracking loss{"" if total == 1 else "es"}. '
+    lines.append(f'Tracking interruptions: {in_cells} placed in cells + {unplaced} unplaced = {in_cells + unplaced}; '
+                 f'driver_log.json lists {total} replay tracking interruption{"" if total == 1 else "s"}. '
                  + ('Matches.' if ok else '<strong>Does not match.</strong>'))
     return lines
 
@@ -182,7 +202,7 @@ def maps(data, role, markers):
     for c in cells:
         seconds = c[DWELL] * step
         per = rate(c[STARTS], seconds, data['min_rate_s'])
-        text = (f'{c[STARTS]} loss start{"s" if c[STARTS] != 1 else ""} in {seconds:.1f} s'
+        text = (f'{c[STARTS]} tracking interruption{"s" if c[STARTS] != 1 else ""} in {seconds:.1f} s'
                 + (f' ({per:.2f} per occupied device-minute)' if per is not None else ''))
         if c[STARTS]:
             starts['loss'].append(_square(c, cell_m, .35 + .65 * c[STARTS] / peak, text))
@@ -195,9 +215,9 @@ def maps(data, role, markers):
             + '<p><span class="key" style="background:var(--hot)"></span> Weak share '
             '<span class="key" style="background:var(--lit)"></span> Never weak '
             '<span class="key" style="background:var(--visited)"></span> Not measured</p>'
-            '</div><div><h3>Tracking-loss starts</h3>'
+            '</div><div><h3>Tracking interruptions</h3>'
             + map_svg([(style, pts) for style, pts in starts.items()], markers, axes)
-            + '<p><span class="key" style="background:var(--blue)"></span> Loss starts '
+            + '<p><span class="key" style="background:var(--blue)"></span> Tracking interruptions '
             '<span class="key" style="background:var(--visited)"></span> Visited, none</p></div></div>')
 
 
@@ -219,10 +239,10 @@ def role_section(data, role, markers):
             fmt(c[WEAK] * step, 1) if c[MEASURED] else 'Not measured', fmt(c[MEASURED] * step, 1), c[STARTS],
             fmt(rate(c[STARTS], c[DWELL] * step, data['min_rate_s']), 2)) for c in ranked[:12]]
     return (head + f'<p>{names}.</p><p>{fmt(t["dwell_s"], 1)} s with a known position across {t["cells"]} cells. '
-            f'{weak} {t["starts"]} tracking-loss start{"s" if t["starts"] != 1 else ""} placed.{per}</p>'
+            f'{weak} {t["starts"]} tracking interruption{"s" if t["starts"] != 1 else ""} placed.{per}</p>'
             + maps(data, role, markers)
-            + '<details><summary>Cells with the most loss starts and weak coverage</summary>'
-            + table(['x m', 'z m', 'Dwell s', 'Weak s', 'Measured s', 'Loss starts', 'Per occupied device-minute'],
+            + '<details><summary>Cells with the most tracking interruptions and weak coverage</summary>'
+            + table(['x m', 'z m', 'Time spent here (seconds)', 'Weak s', 'Measured s', 'Tracking interruptions', 'Interruptions per tracked minute'],
                     top, f'cells-{role}') + '</details></section>')
 
 
@@ -236,32 +256,33 @@ def render(data, *, short_stations=True):
                      'than two bases, so every visited cell shows weak coverage.</p>')
     losses = data['losses']
     if not losses['total']:
-        notes.append('<p>No replay tracking losses in the driver log, so no loss starts are placed.</p>')
-    unplaced = [(row['device'] or '-', fmt(row['start_s'], 3), row['reason']) for row in losses['unplaced']]
-    placed = [(row['device'], ROLE_TITLES.get(row['role'], row['role']), fmt(row['recording_s'], 3),
-               fmt(row['last_known_s'], 2), fmt(row['recording_s'] - row['last_known_s'], 1),
+        notes.append('<p>No replay tracking interruptions to place on the map.</p>')
+    unplaced = [(row['device'] or '-', recording_time(row['start_s'], 3), row['reason'].replace('before the loss', 'before the tracking interruption'))
+                for row in losses['unplaced']]
+    placed = [(row['device'], ROLE_TITLES.get(row['role'], row['role']), recording_time(row['recording_s'], 3),
+               recording_time(row['last_known_s'], 2), fmt(row['recording_s'] - row['last_known_s'], 1),
                f'{(row["cell"][0] + .5) * data["cell_m"]:.2f}, '
                f'{(row["cell"][1] + .5) * data["cell_m"]:.2f}') for row in losses['placed']]
     step = data['bin_s']
     return ('<section><h2>Body parts in the room</h2>' + ''.join(notes)
-            + f'<p>Each square is a {data["cell_m"]:g} m floor cell in the room frame of Wireless loss, seen from '
+            + f'<p>Each square is a {data["cell_m"]:g} m floor cell in the room frame of Wireless details, seen from '
             f'above. Dwell counts {step:g} s bins with a known position, the fresh poses that Body roles uses. '
             f'Weak coverage counts those bins with fewer than {data["min_bases"]} base stations contributing a seen '
             'sweep, that is two or more sensors lit as on Base-station coverage. A device with no recorded light, '
-            'or a bin with a severe radio dropout, has no coverage measurement. Loss starts are the replay tracking '
-            'losses from the driver log, placed at the device’s last known position before each loss. The placed '
+            'or a bin with too few usable motion samples, has no coverage measurement. Tracking interruptions from the '
+            'replay are placed at the device’s last known position before each interruption. The placed '
             'list shows how old that position was, to the nearest 0.1 s. Times for a role add up over all of its '
             'devices, so two hand trackers can show twice the session length, and rates are per occupied '
             'device-minute. Rates need at least '
             f'{data["min_rate_s"]:g} s in a cell. Blank cells were never visited: they are unknown, not zero. '
             'Roles are guesses unless confirmed. Check them on Body roles.</p>'
-            + table(['Role', 'Devices', 'Dwell s', 'Cells', 'Weak s of measured', 'Loss starts', 'Per occupied device-minute'],
+            + table(['Role', 'Devices', 'Time spent here (seconds)', 'Cells', 'Time with limited coverage', 'Tracking interruptions', 'Interruptions per tracked minute'],
                     role_rows(data))
             + '<h3>Totals check</h3><ul>' + ''.join(f'<li>{line}</li>' for line in checks(data)) + '</ul>'
-            + ('<h3>Unplaced loss starts</h3>' + table(['Device', 'Replay time (s)', 'Reason'], unplaced, 'unplaced')
+            + ('<h3>Unplaced tracking interruptions</h3>' + table(['Device', 'Replay time', 'Reason'], unplaced, 'unplaced')
                if unplaced else '')
-            + ('<details><summary>Placed loss starts</summary>'
-               + table(['Device', 'Role', 'Recording time (s)', 'Last known pose (s, bin centre)', 'Position age (s)',
+            + ('<details><summary>Placed tracking interruptions</summary>'
+               + table(['Device', 'Role', 'Recording time', 'Last known position (bin centre)', 'Position age (s)',
                         'Cell centre x, z (m)'], placed, 'placed')
                + '</details>' if placed else '')
             + '</section>' + ''.join(role_section(data, role, markers) for role in ROLES))

@@ -72,8 +72,10 @@ def problems(section, duration):
         start = row['start_s'] + offset
         end = row['end_s'] if row['end_s'] is not None else row.get('disconnected_s')
         stop = end + offset if end is not None else duration
+        # build() clips the display interval to the recording, even if recovery came later.
+        recovery = round(end - row['start_s'], 6) if row['end_s'] is not None else None
         yield dict(kind='loss', device=row['device'], start_s=start, end_s=stop,
-                   recovered=row['end_s'] is not None, severity=100 + max(0, stop - start))
+                   recovered=recovery is not None, duration_s=recovery, severity=100 + max(0, stop - start))
     for group in section['rejections']['groups']:
         for run in group['runs']:
             if run['t'] is not None:
@@ -86,10 +88,12 @@ def unplaced(section):
     """Problems the driver log reports without a time on the recording clock."""
     if not section:
         return 0
-    runs = [run for group in section['rejections']['groups'] for run in group['runs']]
+    rejections = section['rejections']
+    runs = [run for group in rejections['groups'] for run in group['runs']]
+    unparsed = max(0, rejections.get('raw', len(runs)) - len(runs))
     if section.get('recording_offset_s') is None:
-        return len(section['losses']) + len(runs)
-    return sum(row['start_s'] is None for row in section['losses']) + sum(run['t'] is None for run in runs)
+        return unparsed + len(section['losses']) + len(runs)
+    return unparsed + sum(row['start_s'] is None for row in section['losses']) + sum(run['t'] is None for run in runs)
 
 
 def split_activity(pairs):

@@ -194,12 +194,12 @@ def radio_signals(data):
     signals = []
     note = data.get('position_note')
     if sample_cells:
-        signals.append({'id': 'samples', 'label': 'Motion-sample gaps', 'devices': sample_cells,
+        signals.append({'id': 'samples', 'label': 'Missing motion samples', 'devices': sample_cells,
                         'note': 'Missing / (received + missing) motion samples with a position and gaps up to 0.2 s.'})
     if exchange_cells:
         interval = f'{next(iter(windows)):g} s' if len(windows) == 1 else 'rolling'
         weight = 'time on the simulated route' if note else 'fresh pose time'
-        signals.append({'id': 'exchanges', 'label': 'Doorman failed exchanges', 'devices': exchange_cells,
+        signals.append({'id': 'exchanges', 'label': 'Failed radio exchanges', 'devices': exchange_cells,
                         'note': f'Failed / attempted exchanges, averaged over {interval} windows by {weight}.'})
     if note:
         for signal in signals:
@@ -227,7 +227,7 @@ def reflection_transform(data, bases):
             bearings.append((facing, -np.asarray(other['rotation'])[:, 2]))
     if not source:
         note = 'Station alignment could not be verified. Reflection coordinates are shown as supplied.'
-        return np.eye(3), np.zeros(3), note
+        return np.eye(3), np.zeros(3), note, False
     a, b = np.asarray(source), np.asarray(target)
     aa, bb = a - a.mean(axis=0), b - b.mean(axis=0)
     if bearings:
@@ -237,7 +237,7 @@ def reflection_transform(data, bases):
     cross = aa[:, 0] @ bb[:, 2] - aa[:, 2] @ bb[:, 0]
     if math.hypot(dot, cross) < 1e-8:
         note = 'Too few station constraints to verify alignment. Reflection coordinates are shown as supplied.'
-        return np.eye(3), np.zeros(3), note
+        return np.eye(3), np.zeros(3), note, False
     yaw = math.atan2(cross, dot)
     c, s = math.cos(yaw), math.sin(yaw)
     rotation = np.array([[c, 0, -s], [0, 1, 0], [s, 0, c]])
@@ -245,8 +245,8 @@ def reflection_transform(data, bases):
     error = np.linalg.norm(a @ rotation.T + offset - b, axis=1).max()
     bad_bearing = any(np.linalg.norm(rotation @ x - y) > .28 for x, y in bearings)
     if error > .15 or bad_bearing:
-        return None, None, 'Reflection overlay unavailable because the station frames disagree.'
-    return rotation, offset, f'Aligned using {len(a)} shared stations (max residual {error * 100:.1f} cm).'
+        return None, None, 'Reflection overlay unavailable because the station frames disagree.', False
+    return rotation, offset, f'Aligned using {len(a)} shared stations (max residual {error * 100:.1f} cm).', True
 
 
 def surface_outline(row):
@@ -261,10 +261,44 @@ def surface_outline(row):
     return [c + eu[i] * u + ev[j] * v for i, j in ((0, 0), (1, 0), (1, 1), (0, 1))]
 
 
+def _complete_analysis(data):
+    """Check the unsampled results, including groups the viewer may not draw."""
+    if data.get('complete', True) is not True or not isinstance(data.get('surfaces'), list):
+        return False
+    for key in ('surfaces', 'horizontal', 'contact', 'marks', 'trouble'):
+        group = data.get(key, [])
+        if not isinstance(group, list):
+            return False
+        for row in group:
+            if not isinstance(row, dict):
+                return False
+            if key in ('marks', 'trouble'):
+                count = row.get('reflected_hits' if key == 'marks' else 'reflection_hits')
+                if type(count) is not int or count < 0 or vector(row.get('place')) is None:
+                    return False
+                continue
+            samples = row.get('points_sample' if key == 'surfaces' else 'hits_sample_world', [])
+            if not isinstance(samples, list) or any(vector(p) is None for p in samples):
+                return False
+            if key == 'surfaces':
+                if 'hits' in row and (type(row['hits']) is not int or row['hits'] < 0):
+                    return False
+                hull = row.get('hull_world', [])
+                if not isinstance(hull, list) or any(vector(p) is None for p in hull):
+                    return False
+                if surface_outline(row):
+                    continue
+            if not samples:
+                return False
+    return True
+
+
 def pack_reflections(data, bases):
     if data is None:
         return {'surfaces': [], 'hits': [], 'note': 'None found. No reflections JSON supplied.'}
-    rotation, offset, note = reflection_transform(data, bases)
+    data = obj(data)
+    complete = _complete_analysis(data)
+    rotation, offset, note, aligned = reflection_transform(data, bases)
     surfaces, hits = [], []
     if rotation is None:
         return {'surfaces': surfaces, 'hits': hits, 'note': note}
@@ -298,11 +332,13 @@ def pack_reflections(data, bases):
         if marks:
             break  # Both tables can describe the same events.
     hits.extend(marks[i] for i in sample_indices(len(marks), REFLECTION_POINTS_PER_GROUP))
-    if not surfaces and not hits:
-        note = 'None found in the supplied reflections JSON.'
+    if not complete:
+        note = 'Incomplete reflection data. ' + note
+    elif not surfaces and not hits:
+        note = 'No reflection candidates. ' + note
     elif not surfaces:
         note = f'No confirmed surface. Candidate locations are shown. {note}'
-    return {'surfaces': surfaces, 'hits': hits, 'note': note}
+    return {'surfaces': surfaces, 'hits': hits, 'note': note, 'aligned': aligned, 'complete': complete}
 
 
 def room_payload(info, arrays, roles, optical, loss, reflections):

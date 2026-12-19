@@ -2,16 +2,12 @@
 
 from html import escape
 
-from .report import table
+from .report import recording_time as clock, table
 from .timeline import CLASSES
+from .verdicts import seconds
 
 TITLE = 'Timeline'
-COLORS = dict(zip(CLASSES, ('var(--line)', 'var(--lit)', 'var(--blue)', 'var(--hot)', 'var(--visited)')))
-
-
-def clock(seconds):
-    minutes, remainder = divmod(round(seconds), 60)
-    return f'{minutes}:{remainder:02}'
+COLORS = dict(zip(CLASSES, ('var(--line)', 'var(--lit)', 'var(--blue)', 'var(--block)', 'var(--visited)')))
 
 
 def unplaced_warning(count):
@@ -28,23 +24,33 @@ def unplaced_note(data):
             'clock, so a quiet stretch may still contain one. Check Overview before skipping.</strong>')
 
 
+def clip_times(start, end):
+    digits = 2 if end - start < 1 else 0
+    while start < end and digits < 6 and clock(start, digits) == clock(end, digits):
+        digits += 1
+    return clock(start, digits), clock(end, digits)
+
+
 def summary(data):
     clips = data['clips']
     total = sum(c['end_s'] - c['start_s'] for c in clips)
     unit = 'clip' if len(clips) == 1 else 'clips'
     count = data.get('unplaced_problems', 0)
     unplaced = f' {count} problem event{"s" if count != 1 else ""} could not be placed in time.' if count else ''
-    return (f'{data["quiet_pct"]:.0f}% of this session was quiet; '
-            f'{len(clips)} suggested {unit}, total {clock(total)}.{unplaced}')
+    return (f'{data["quiet_pct"]:.0f}% of this session was quiet. '
+            f'{len(clips)} suggested {unit}, total {clip_times(0, total)[1]}.{unplaced}')
 
 
 def evidence(row):
     kind = row['kind']
     if kind == 'loss':
-        detail = f'{row["end_s"] - row["start_s"]:.2f} s' + ('' if row['recovered'] else ' until disconnect or end')
+        kind = 'tracking interruption'
+        duration = row.get('duration_s')
+        detail = seconds(duration) if row['recovered'] and duration is not None else 'recovery time unknown'
     elif kind == 'jump':
         detail = f'{row["distance_m"]:.2f} m'
     elif kind == 'sample gap':
+        kind = 'missing motion samples'
         detail = f'{row["missing"]} of {row["expected"]} missing'
     elif kind == 'rejection':
         detail = f'{row["frames"]} frames, {row["base"]}'
@@ -53,7 +59,7 @@ def evidence(row):
                   f'in minute {row["minute"] + 1}')
     else:
         detail = f'{row["severity"]:.2f} times fast threshold'
-    return f'{row["device"]} at {row["start_s"]:.2f} s, {kind} ({detail})'
+    return f'{row["device"]} at {clock(row["start_s"], 2)}, {kind} ({detail})'
 
 
 def _bands(data):
@@ -75,7 +81,7 @@ def _bands(data):
                      '<svg viewBox="0 0 1000 24" preserveAspectRatio="none">')
         for i, b in enumerate(device['bins']):
             level = b['activity']
-            details = [f'{i} s, {level}']
+            details = [f'{clock(i)}, {level}']
             for field, unit in (('accel_g', 'g'), ('gyro_dps', 'deg/s gyro'),
                                 ('speed_mps', 'm/s'), ('angular_dps', 'deg/s replay')):
                 if b[field] is not None:
@@ -90,10 +96,11 @@ def _clips(data, clips, first):
     parts = []
     for number, clip in enumerate(clips, first):
         start, end = clip['start_s'], clip['end_s']
+        first_time, last_time = clip_times(start, end)
         rows = sorted(clip['evidence'], key=lambda e: -e['severity'])
         command = (f'walkthrough trim report.zip --clip {number} --pre-roll {data["pre_roll_s"]} '
                    f'--post-roll {data["post_roll_s"]} --out clip-{number}.zip')
-        parts.append(f'<article id="clip-{number}"><h3>#{number} &nbsp; {start:.3f} to {end:.3f} s</h3>'
+        parts.append(f'<article id="clip-{number}"><h3 title="{start:.3f} to {end:.3f} s">#{number} &nbsp; {first_time} to {last_time}</h3>'
                      f'<p>{escape(evidence(rows[0]))}</p><code>{escape(command)}</code>')
         if len(rows) > 1:
             items = ''.join(f'<li>{escape(evidence(e))}</li>' for e in rows[1:])
@@ -108,23 +115,23 @@ def render(data):
     shares = table(['Device', *(x.title() + ' %' for x in CLASSES)],
                    ([name, *['-' if row['share_pct'][x] is None else f'{row["share_pct"][x]:.1f}'
                              for x in CLASSES]] for name, row in data['devices'].items()))
-    fastest = table(['Device', 'Start (s)', 'End (s)', 'Times fast threshold'],
-                    ([r['device'], r['start_s'], f'{r["end_s"]:.2f}', f'{r["score"]:.2f}']
+    fastest = table(['Device', 'Start', 'End', 'Times fast threshold'],
+                    ([r['device'], clock(r['start_s'], 2), clock(r['end_s'], 2), f'{r["score"]:.2f}']
                      for r in data['fastest']))
-    quiet = table(['Skip from (s)', 'To (s)', 'Length'],
-                  ([a, f'{b:.3f}', clock(b-a)] for a, b in data['quiet']))
+    quiet = table(['Skip from', 'To', 'Length'],
+                  ([clock(a), clock(b), clock(b-a)] for a, b in data['quiet']))
     return f"""<style>
 .tracks{{display:grid;grid-template-columns:minmax(7em,18%) 1fr;align-items:center;gap:6px 12px;
 font-size:.86rem;overflow-wrap:anywhere}}.tracks svg,.lane{{width:100%;height:24px}}
 .ticks{{display:flex;justify-content:space-between;font-variant-numeric:tabular-nums}}
 .lane{{position:relative;background:var(--bg)}}.lane a{{position:absolute;height:100%;min-width:4px;
-background:var(--block);border-radius:3px}}.lane a:hover,.lane a:focus{{outline:2px solid var(--ink)}}
+background:var(--hot);border-radius:3px}}.lane a:hover,.lane a:focus{{outline:2px solid var(--ink)}}
 article{{padding:10px 0;border-top:1px solid var(--line)}}code{{display:block;user-select:all;
 overflow-wrap:anywhere;background:var(--bg);padding:10px}}a{{color:var(--blue)}}
 </style><p><strong>{summary(data)}</strong> <a href="#suggestions">Problems</a> &middot;
 <a href="#fast">Fast movement</a> &middot; <a href="#quiet">Skip quiet stretches</a></p>
 <section><h2>Motion by second</h2><p>{key}</p>{_bands(data)}
-<p class="sub">Hover for sensor and replay measurements. Select a purple marker to see its clip.
+<p class="sub">Hover for sensor and replay measurements. Select an orange marker to see its clip.
 Only events on the recording clock appear here. Split markers show peak doubled sweeps in a minute
 on a pair flagged by Laser planes.</p>
 <details><summary>Time in each class</summary>{shares}</details></section>

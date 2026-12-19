@@ -56,7 +56,7 @@ def test_dwell_and_loss_starts_reconcile(tmp_path):
     assert role_map.reconcile(data) == (2, 0, 2, True)
     assert data['roles']['feet']['cells'] == [] and 'No device was assigned this role' in html
     assert html.count('Matches.') == 6
-    assert role_map.summary(data) == 'Body-part map: 2 of 2 replay tracking loss starts placed by last known position.'
+    assert role_map.summary(data) == 'Body-part map: 2 of 2 replay tracking interruptions placed by last known position.'
     t = role_map.totals(data, 'hands')
     assert t['weak_s'] == pytest.approx(2.) and t['rate'] == pytest.approx(6.)
 
@@ -87,8 +87,8 @@ def test_unknown_coverage_is_not_weak(tmp_path):
     data, html = build(tmp_path, info, a, body, replay())
     assert data['roles']['feet']['cells'] == [[4, 4, 100, 0, 0, 0]]
     assert data['roles']['hands']['cells'] == [[4, 4, 100, 60, 60, 0]]
-    assert 'coverage not measured' in html and 'No replay tracking losses' in html
-    assert role_map.summary(data) == 'Body-part map: no replay tracking losses to place.'
+    assert 'coverage not measured' in html and 'No replay tracking interruptions' in html
+    assert role_map.summary(data) == 'Body-part map: no replay tracking interruptions to place.'
 
 
 def test_unplaced_losses_are_counted_once(tmp_path):
@@ -100,7 +100,7 @@ def test_unplaced_losses_are_counted_once(tmp_path):
     assert reasons == ['No known position before the loss.', 'Device not in the recording.',
                        'Outside the recording.', 'Outside the recording.']
     assert role_map.reconcile(data) == (1, 4, 5, True)
-    assert 'Unplaced loss starts' in html
+    assert 'Unplaced tracking interruptions' in html
 
 
 def test_untimed_losses_and_no_replay(tmp_path):

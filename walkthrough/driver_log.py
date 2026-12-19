@@ -9,9 +9,9 @@ import re
 import numpy as np
 
 from .replay import open_text
-from .report import fmt, table, write_report
+from .report import fmt, recording_time, table, write_report
 
-TITLE = 'Driver log and tracking losses'
+TITLE = 'Driver log and tracking interruptions'
 DEVICE = re.compile(r'\bLHR-[A-Z0-9_-]+', re.I)
 BASE = r'(?:LHB-)?([0-9a-fA-F]{1,8})\b'
 NUMBER = r'\d+(?:\.\d+)?'
@@ -290,8 +290,8 @@ def correction_detail(run):
 
 
 def render(data):
-    sections = ['<p>Tracking loss measures seconds from a lost pose until tracking returns on that device. '
-                'It counts time without a tracked pose, independent of motion sample or radio exchange counts. '
+    sections = ['<p>A tracking interruption lasts from the moment tracking stops until the device is tracked again. '
+                'It counts time without a tracked pose, separately from missing motion samples and failed radio exchanges. '
                 'Logs can cover more time than the recording. Log seconds start at the first '
                 'logged minute. Replay seconds start with the first trace sample. Compare devices '
                 'within each section.</p>']
@@ -300,7 +300,7 @@ def render(data):
     for key, title in [('replay', 'Replay'), ('current', 'Current session'), ('previous', 'Previous session')]:
         section = data[key]
         if not section:
-            sections.append(f'<section id="{key}"><h2>{title}</h2><p>Insufficient evidence. '
+            sections.append(f'<section id="{key}"><h2>{title}</h2><p>We can’t tell from this recording. '
                             'Use a report zip with the recording and its driver logs.</p></section>')
             continue
         r = section['rejections']
@@ -317,13 +317,13 @@ def render(data):
                 'use wall time and cannot be aligned to recording time, so frame totals are omitted.' if replay else
                 FRAME_TOTALS_NOTE + ' We count a window only if it ends by recovery and subtracting '
                 'its printed span plus one second puts its start at or after the loss began.')
-            sections.append('<h3>Tracking losses</h3>'
+            sections.append('<h3>Tracking interruptions</h3>'
                             f'<p>{explanation} A restart is shown if logged within one second before the loss. '
                             'A disconnect interrupts the loss without a measured recovery. A dash means unknown.</p>')
-            extra = ['Lost in recording (s)'] if replay else []
+            extra = ['Time in recording'] if replay else []
             sections.append(table(['Device', *extra, 'Lost (s)', 'Tracking (s)', 'Duration (s)', 'Announced restart base',
                                    'Reacquired base', 'Recorded sweeps' if replay else 'Estimated used / frames'],
-                                  [[loss['device'], *([fmt(loss.get('recording_s'), 3)] if replay else []),
+                                  [[loss['device'], *([recording_time(loss.get('recording_s'), 3)] if replay else []),
                                     fmt(loss['start_s'], 3),
                                     'Disconnected' if 'disconnected_s' in loss else fmt(loss['end_s'], 3),
                                     fmt(loss['duration_s'], 3), (loss['trigger'] or {}).get('base', '-'),
@@ -344,7 +344,7 @@ def render(data):
                [[g['device'], g['base'], g['reason'], g['count'], fmt(g['runs'][0]['t'], 3),
                  ', '.join(correction_detail(x) for x in g['runs'])]
                 for g in r['groups']], f'{key}-reject')
-        detail('Events per minute', ['Minute', 'Rejections, losses, resets, restart warnings and no matching light'],
+        detail('Events per minute', ['Minute', 'Rejections, tracking interruptions, resets, restart warnings and no matching light'],
                [[m['minute'], m['events']] for m in section['events_per_minute']])
         detail('Tracking timeline', ['Time (s)', 'Device', 'State or event', 'Base', 'Prior primary', 'Attempt'],
                [[fmt(e['t'], 3), e['device'], e['kind'], e.get('base', ''), e.get('primary', ''), e.get('attempt') or '']

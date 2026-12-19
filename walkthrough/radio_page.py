@@ -30,7 +30,7 @@ FAINT_NOTE = f'Faint means fewer than {FAINT_BELOW} readings.'
 EMPTY_NOTE = 'Empty squares mean no reading.'
 LIMIT_NOTE = f'Showing the newest {radio_history.VIEW_DAYS} days.'
 NO_ROWS = 'No Doorman channel rows in these logs'
-NO_ROWS_HELP = ('Channel rows need Doorman receivers, an openhouse version that logs channel loss, and trackers '
+NO_ROWS_HELP = ('Channel rows need Doorman receivers, an openhouse version that logs failed radio exchanges per channel, and trackers '
                 'that were switched on. Older and stock openhouse logs have none.')
 SETTINGS_UNREADABLE = "openhouse's channel settings could not be read, so there is no suggestion."
 DATE = re.compile(r'\b\d{4}-\d\d-\d\d\b|\b\d\d:\d\d:\d\d\b')
@@ -65,7 +65,7 @@ HEAT_STYLE = """
 .legend .key:first-child{margin-left:0}
 """ % dict(tone=f'{SATURATION}% {LIGHTNESS}%', opacity=FAINT_OPACITY, low=GREEN_HUE, mid=GREEN_HUE // 2)
 
-LEGEND = f"""<p class="legend"><span class="key low"></span> Green means 0% loss.
+LEGEND = f"""<p class="legend"><span class="key low"></span> Green means 0% failed radio exchanges.
 <span class="key mid"></span> Yellow means about {MAX_LOSS // 2}%. <span class="key high"></span> Red means {MAX_LOSS}% or more.
 <span class="key missing"></span> {EMPTY_NOTE}
 <span class="key off"></span> Stripes mean channel switched off. {{faint}}Hover for details.</p>"""
@@ -223,7 +223,7 @@ def heatmap(data, *, trimmed=False):
                 classes = 'measured faint' if clock and count < FAINT_BELOW else 'measured'
                 style = f'class="{classes}" style="--hue:{hue}"'
                 unit = 'reading' if count == 1 else 'readings'
-                reading = f'{value:.1f}% loss, {count} {unit}, {off} off'
+                reading = f'{value:.1f}% failed radio exchanges, {count} {unit}, {off} off'
                 if not dated or width <= ticks:
                     text = f'{value:g}%' if value.is_integer() else f'{value:.1f}%'
             elif off:
@@ -373,9 +373,9 @@ def split_section(details, error, morning, evening):
         body.append(f'<h3>{period.title()} ({hours} local)</h3>')
         if part['reason']:
             body.append(f"<p>{escape(part['reason'])}</p>")
-        headings = ['Receiver', 'Current MHz', 'Estimated loss', 'Observed loss (windows)']
+        headings = ['Receiver', 'Current MHz', 'Estimated failed radio exchanges', 'Observed failed radio exchanges (windows)']
         if not part['reason']:
-            headings += ['Suggested MHz', 'Estimated loss']
+            headings += ['Suggested MHz', 'Estimated failed radio exchanges']
         rows = []
         for name, row in part['receivers'].items():
             observed = '-' if row['observed_pct'] is None else f"{row['observed_pct']:.2f}%"
@@ -441,7 +441,7 @@ def _report(events, bin_minutes, anonymous, timeline_days, limited, notes, morni
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Radio history</title><style>{STYLE}{HEAT_STYLE}</style></head>
 <body><main><h1>Radio history</h1><p class="sub">{escape(span)}</p>
-<p>The numbers show how many tracker updates got lost on each channel. Lost updates can be a sign of radio interference. These logs cannot identify the cause.</p>"""]
+<p>The percentages show failed radio exchanges on each channel. Radio interference is one possible explanation. These logs cannot identify the cause.</p>"""]
     body.extend(f'<p>{escape(note)}</p>' for note in notes)
     if limited:
         body.append(f'<p>{LIMIT_NOTE}</p>')
@@ -467,14 +467,14 @@ def _report(events, bin_minutes, anonymous, timeline_days, limited, notes, morni
         body.append(f'<p>{NO_ROWS}.</p><p>{NO_ROWS_HELP}</p>')
     if details is not None or split_error:
         body.append(split_section(details, split_error, morning, evening))
-    body.extend(['<section><h2>Coverage and sync health</h2>',
+    body.extend(['<section><h2>Receiver history and timing problems</h2>',
                  table(('Receiver', 'Day readings', 'Days', 'Evening readings', 'Evenings', 'Sync windows',
-                        'Sync losses', 'Sync losses per hour', 'Cycle restarts'), coverage),
+                        'Timing interruptions', 'Timing interruptions per monitored hour', 'Cycle restarts'), coverage),
                  '</section><section><h2>Tracker links</h2>',
-                 table(('Receiver', 'Slot', 'Windows', 'Mean loss', 'Peak loss', 'Signal at receiver / tracker (dBm)',
+                 table(('Receiver', 'Slot', 'Windows', 'Mean failed radio exchanges', 'Peak failed radio exchanges', 'Signal at receiver / tracker (dBm)',
                         'Mean repeater share (windows)'), links),
                  '</section><section><h2>Sync and repeaters</h2>',
-                 table(('Receiver', 'Sync windows', 'Sync losses', 'Cycle restarts', 'Repeater events',
+                 table(('Receiver', 'Sync windows', 'Timing interruptions', 'Cycle restarts', 'Repeater events',
                         'Repeater masks'), sync), '</section></main></body></html>'])
     contents = '\n'.join(body), json.dumps(data, allow_nan=False)
     if anonymous:

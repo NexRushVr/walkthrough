@@ -187,7 +187,7 @@ def test_unscorable_wireless_stream(check):
     assert not row['floor_cells'] and not row['time_counts']
     assert not row['room_bearing_counts'] and not row['body_bearing_counts']
     assert row['hotspot_threshold_pct'] is None
-    assert 'Insufficient evidence' in loss_map.render(radio)
+    assert 'Not measured' in loss_map.render(radio)
 
 
 @pytest.mark.parametrize('missing', [0, 10])
@@ -605,7 +605,9 @@ def test_cached_verdict_below_the_evidence_limits_is_withheld(tmp_path, sweeps, 
     report = light_planes.run(cache, tmp_path, 'Synthetic')
     row, = json.loads(report.read_bytes())['pairs']
     assert row['verdict'] is None and row['pair_verdict'] is None
-    assert 'Insufficient evidence' in report.with_suffix('.html').read_text(encoding='utf-8')
+    page = report.with_suffix('.html').read_text(encoding='utf-8')
+    assert f'Not enough data (need {light_planes.MIN_SWEEPS} sweeps and {light_planes.MIN_PAIRS} timed pairs)' in page
+    assert 'For 1, the result was inconclusive.' in page
     fresh = pair()
     np.savez(cache, light_planes=json.dumps([fresh]))
     (tmp_path / 'fresh').mkdir()

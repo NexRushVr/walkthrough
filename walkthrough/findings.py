@@ -2,16 +2,17 @@
 from dataclasses import dataclass, replace
 from html import escape
 
+from . import role_map, verdicts as v
+from .body_roles import placement
 from .light_planes import LH2_REQUIRED, MIN_PAIRS, MIN_SWEEPS, base_name
 from .occlusion_map import MIN_EXPECTED, SHADOW_MAX
-from .report import SCHEMA_TAG, STYLE, load_optional, load_report_set, load_reports, write_page
-from .role_map import summary as role_map_summary
+from .report import SCHEMA_TAG, STYLE, load_optional, load_report_set, load_reports, recording_time, write_page
 from .timeline_page import summary as timeline_summary
 
 
-PAGES = (('body_roles.html', 'Body roles'), ('loss_map.html', 'Wireless loss'),
+PAGES = (('body_roles.html', 'Tracker placement'), ('loss_map.html', 'Wireless details'),
          ('occlusion_map.html', 'Base-station coverage'), ('room3d.html', '3D room viewer'),
-         ('light_planes.html', 'Laser planes'), ('driver_log.html', 'Driver log and tracking losses'),
+         ('light_planes.html', 'Laser planes'), ('driver_log.html', 'Driver log and tracking interruptions'),
          ('timeline.html', 'Timeline'), ('role_map.html', 'Body-part map'))
 
 FINDING = 'Finding'
@@ -36,29 +37,38 @@ def role(body, device):
     row = body['devices'].get(device)
     if not row:
         return f'{device} (role unknown)', None
-    if confirmed := row.get('confirmed_role'):
-        label = f'{confirmed}, confirmed'
-    elif row['guess'] == 'unknown':
+    confirmed = row.get('confirmed_role')
+    name = placement(confirmed or row.get('guess'))
+    if name == 'unknown':
         label = 'role unknown'
     else:
-        label = f"{row['guess']}, guessed"
+        label = f"{name}, {'confirmed' if confirmed else 'guessed'}"
     index = list(body['devices']).index(device)
     return f'{device} ({label})', f'body_roles.html#role-{index}'
 
 
-def recovery_text(loss):
+def recovery_text(loss, plain=False):
     text = ''
-    if trigger := loss['trigger']:
+    if trigger := loss.get('trigger'):
         text = f" The driver announced a restart on {trigger['base']}"
-        if trigger.get('contradicting') == trigger['base']:
+        if trigger.get('contradicting') == trigger['base'] and trigger.get('primary'):
             text += f", the contradicting base, after it disagreed with {trigger['primary']}"
         text += '.'
     if station := loss.get('reacquired_base'):
-        text += f" The device reacquired tracking on {station}."
+        if plain:
+            station = station.replace('Base ch ', 'base station ').replace('Base ', 'base station ')
+            text += f' Tracking returned using {station}.'
+        else:
+            text += f" The device reacquired tracking on {station}."
     return text
 
 
-def clock(key, section, t):
+def clock(key, section, t, plain=False):
+    if plain and t is not None:
+        if key == 'replay' and section.get('recording_offset_s') is not None:
+            return f"Recording {recording_time(section['recording_offset_s'] + t, 2)} (replay)"
+        source = {'current': 'Live log', 'previous': 'Previous log', 'replay': 'Replay'}[key]
+        return f'{source} +{recording_time(t, 2)}'
     if key == 'replay':
         offset = section.get('recording_offset_s')
         if offset is None:
@@ -68,12 +78,16 @@ def clock(key, section, t):
     return name if t is None else f'{name} +{t:.3f} s'
 
 
-def tracking(key, section):
+def tracking(key, section, plain=False):
     target = f'driver_log.html#{key}'
     replay = key == 'replay'
     if not section:
         return Finding('Replay' if replay else 'Live log', 'No trace.' if replay else 'No logs/openhouse.txt.',
                        'Save a report with a recording and driver log just after the symptom.', target, state=UNKNOWN)
+    if (not isinstance(section.get('losses'), list) or not all(map(v.valid_loss, section['losses']))
+            or (plain and replay and v.tracking(section).rating == v.UNKNOWN)):
+        return Finding(clock(key, section, None), 'Not enough data to verify the tracking intervals.',
+                       'Check the original driver events and repeat the recording.', target, state=UNKNOWN)
     if not section['losses']:
         if not any(e['kind'] == 'tracking' for e in section['timeline']):
             return Finding(clock(key, section, None), 'No confirmed tracking interval in this stream.',
@@ -82,11 +96,12 @@ def tracking(key, section):
             return Finding(clock(key, section, None), 'Tracking losses appear without timestamps. '
                            'Insufficient timing evidence to measure them.',
                            'Save a report whose driver log has timestamps.', target, state=UNKNOWN)
-        return Finding(clock(key, section, None), 'No timed transition from tracking into loss.',
+        return Finding(clock(key, section, None), 'No tracking interruptions were detected.' if plain else
+                       'No timed transition from tracking into loss.',
                        'Check the recording covers the symptom and the device was connected.', target, state=CLEAR)
 
     i, loss = max(enumerate(section['losses']), key=lambda item: item[1]['duration_s'] or 0)
-    source = clock(key, section, loss['start_s'])
+    source = clock(key, section, loss.get('start_s'), plain)
     target += f'-loss-{i}'
     device = loss['device']
     if loss['duration_s'] is None:
@@ -96,6 +111,9 @@ def tracking(key, section):
                        'disconnect as a necessary condition.', target, device)
 
     text = f"Tracking was lost for {loss['duration_s']:.3f} s."
+    if plain:
+        brief = ' briefly' if loss['duration_s'] < 1 else ''
+        text = f"Tracking stopped{brief} and returned after {v.seconds(loss['duration_s'])}."
     test = ('Repeat the same motion facing another way, then return to the first direction. '
             'A similar loss in both directions weakens a viewing-angle explanation.')
     if replay:
@@ -107,10 +125,10 @@ def tracking(key, section):
             text += f' {sweeps:,} recorded {unit} in complete bins.'
     elif loss.get('full_windows'):
         text += f" The driver used about {loss['used']:,} of {loss['frames']:,} frames in fully contained windows."
-    return Finding(source, text + recovery_text(loss), test, target, device)
+    return Finding(source, text + recovery_text(loss, plain), test, target, device)
 
 
-def light_use(key, section):
+def light_use(key, section, plain=False):
     if not section:
         return
     target = f'driver_log.html#{key}'
@@ -121,7 +139,7 @@ def light_use(key, section):
     elif r['groups']:
         base = max(r['bases'], key=r['bases'].get)
         i, group = next((i, g) for i, g in enumerate(r['groups']) if g['base'] == base)
-        yield Finding(clock(key, section, group['runs'][0]['t']),
+        yield Finding(clock(key, section, group['runs'][0]['t'], plain),
                       f"{base} accounts for {r['bases'][base]} of {r['parsed']} rejected-light runs. "
                       f"This device had {group['count']} for {group['reason']} on that base.",
                       'Compare the same turn on a second tracker. If rejections follow one tracker across bases, '
@@ -129,7 +147,7 @@ def light_use(key, section):
     flags = [(i, w) for i, w in enumerate(section['light_windows']) if w['most_light_unused']]
     if flags:
         i, w = max(flags, key=lambda pair: pair[1]['unused_otherwise'])
-        yield Finding(clock(key, section, w['t']),
+        yield Finding(clock(key, section, w['t'], plain),
                       f"The driver marked {w['unused_otherwise']:,} of {w['frames']:,} frames unused otherwise "
                       f"in the {w['seconds']:g} s window ending here.",
                       'Compare a healthy hold. A similar unused share during stable tracking weakens this lead.',
@@ -172,7 +190,7 @@ def plane_findings(planes):
 
 def coverage(optical, *, has_sweeps=True):
     rows = [(i, j, name, d) for i, (name, base) in enumerate(optical['bases'].items())
-            for j, d in enumerate(base['devices']) if d['adjusted_expected'] >= MIN_EXPECTED]
+            for j, d in enumerate(base['devices']) if v.measured_passes(d)]
     source = 'Coverage, whole recording'
     if not rows:
         if not has_sweeps:
@@ -183,6 +201,10 @@ def coverage(optical, *, has_sweeps=True):
     i, j, name, row = min(rows, key=lambda x: x[3]['adjusted_seen']/x[3]['adjusted_expected'])
     seen, expected = row['adjusted_seen'], row['adjusted_expected']
     weak = seen / expected <= SHADOW_MAX
+    if not weak and any(not base['devices'] or not all(map(v.measured_passes, base['devices']))
+                        for base in optical['bases'].values()):
+        return Finding(source, 'Not enough data to verify coverage at every station.',
+                       'Record more movement in view of the stations.', 'occlusion_map.html', state=UNKNOWN)
     label = 'Low coverage' if weak else 'Lowest sampled coverage'
     return Finding(source, f'{label} on {name}. {seen:,} sweeps seen out of {expected:,} expected after adjustments. '
                    'Expected counts depend on poses and the room model.',
@@ -190,12 +212,12 @@ def coverage(optical, *, has_sweeps=True):
                    f'occlusion_map.html#base-{i}-{j}', row['device'], FINDING if weak else CLEAR)
 
 
-def summarize(body, radio, optical, planes, driver):
+def summarize(body, radio, optical, planes, driver, *, plain=False):
     """Keep source clocks independent. Never assign a whole-session pattern to a timed loss."""
-    rows = [tracking('replay', driver['replay']), tracking('current', driver['current']),
+    rows = [tracking('replay', driver['replay'], plain), tracking('current', driver['current'], plain),
             *plane_findings(planes), coverage(optical, has_sweeps=bool(planes['pairs']))]
     for key in ('replay', 'current'):
-        rows.extend(light_use(key, driver[key]))
+        rows.extend(light_use(key, driver[key], plain))
     previous = driver['previous']
     if previous and not previous['rejections']['counts_match']:
         rows.append(Finding('Previous log', 'The previous rejection count is incomplete.',
@@ -213,6 +235,12 @@ def summarize(body, radio, optical, planes, driver):
                        'as a control. Compare both feet on Laser planes.')
             rows[0] = replace(rows[0], observation=message)
     rows.sort(key=lambda f: (FINDING, UNKNOWN, CLEAR).index(f.state))
+    if plain:
+        labels = {FINDING: 'Worth checking', UNKNOWN: "Can't tell from this recording", CLEAR: 'No issue detected'}
+        rows = [replace(row, state=labels[row.state], observation=row.observation
+                        .replace('Tracking losses', 'Tracking interruptions')
+                        .replace('Insufficient evidence to count light', 'Too little data to count light')
+                        .replace('sweeps seen', 'laser passes detected')) for row in rows]
     return [(row, *role(body, row.device)) if row.device else (row, '', None) for row in rows]
 
 
@@ -228,31 +256,86 @@ def index_header(body):
             '<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>Walkthrough</title>')
 
 
+def notices(driver, planes, optical, roles):
+    warnings = []
+    if not driver.get('current'):
+        warnings.append('No live driver log was included. Only replay tracking is shown.')
+    if not planes.get('pairs'):
+        warnings.append(LH2_REQUIRED)
+    elif len(optical.get('bases', {})) == 1:
+        warnings.append('With one base station, all measured time counts as limited coverage.')
+    if any((driver.get(k) or {}).get('rejections', {}).get('counts_match') is False
+           for k in ('current', 'previous', 'replay')):
+        warnings.append('Some driver events could not be counted. See the driver log.')
+    if roles is not None:
+        if not role_map.usable(roles):
+            warnings.append('Not enough data to show the body map.')
+        elif any('Does not match' in line for line in role_map.checks(roles)):
+            warnings.append('The body map totals disagree. Check the map before using these positions.')
+    return warnings
+
+
+def _intro(result, timeline):
+    symbol, color = {v.GOOD: ('&#10003;', 'var(--lit)'), v.CHECK: ('&#9888;', 'var(--hot)'),
+                     v.PROBLEM: ('&#10006;', '#e34545'), v.UNKNOWN: ('&minus;', 'var(--muted)')}[result.rating]
+    facts = ''.join(f'<div><dt>{escape(key)}</dt><dd>{escape(value)}</dd></div>' for key, value in result.facts)
+    who = (f'<p><strong>{escape(result.device)}</strong> &middot; {escape(result.placement)} '
+           '<a href="body_roles.html">Check tracker placement</a></p>') if result.device else ''
+    actions = []
+    if timeline:
+        link = f'#clip-{result.clip}' if result.clip else ''
+        actions.append(f'<a href="timeline.html{link}">Show on timeline</a>')
+    if result.spot:
+        actions.append(f'<a href="role_map.html#role-{escape(result.spot)}">See last known spot</a>')
+    warning = f'<p class="warn">{escape(result.warning)}</p>' if result.warning else ''
+    return f"""<section class="answer">
+<span class="badge" style="color:{color}">{symbol} {result.rating}</span> &nbsp; Replay tracking
+<h1>{escape(result.headline)}</h1>{who}<dl>{facts}</dl>{warning}
+<h2>What this means</h2><p>{escape(result.meaning)}</p>
+<h2>What to try</h2><p>{escape(result.attempt)}</p><div class="actions">{''.join(actions)}</div></section>"""
+
+
 def write_index(path, recording, note=None):
     reports, timeline = load_report_set(path.parent)
     layer = load_optional(path.parent, 'role_map')
+    body, radio, optical, planes, driver = reports
+    usable = layer if role_map.usable(layer) else None
+    result = v.overview(body, driver, timeline, usable)
     line = f'<p>{timeline_summary(timeline)}</p>' if timeline else ''
-    if layer:
-        line += f'<p>{escape(role_map_summary(layer))}</p>'
+    if usable:
+        line += f'<p>{escape(role_map.summary(usable))}</p>'
     absent = {'timeline.html': timeline is None, 'role_map.html': layer is None}
     links = ''.join(f'<li><a href="{name}">{title}</a></li>' for name, title in PAGES if not absent.get(name))
     warning = f'<p class="warn">{escape(note)}</p>\n' if note else ''
+    warning += ''.join(f'<p class="warn">{escape(w)}</p>' for w in notices(driver, planes, optical, layer))
     rows = []
-    for finding, device, role_link in summarize(*reports):
+    for finding, device, role_link in summarize(*reports, plain=True):
         who = f'<a href="{role_link}">{escape(device)}</a>' if role_link else escape(device)
         heading = f'{who} &middot; ' if who else ''
         rows.append(f'<article><strong>{heading}{escape(finding.source)}</strong>'
-                    f'<p>{escape(finding.observation)} <a href="{finding.target}">See evidence</a></p>'
-                    f'<p class="sub"><b>Next test</b> &middot; {escape(finding.test)}</p>'
-                    f'<p class="status">{finding.state}</p></article>')
+                    f'<p>{escape(finding.observation)} <a href="{finding.target}">Show what happened</a></p>'
+                    f'<p class="sub"><b>What to try</b> &middot; {escape(finding.test)}</p>'
+                    f'<p class="status">{escape(finding.state)}</p></article>')
     page = f'''{index_header(reports[0])}<style>{STYLE}
 a{{color:var(--blue)}}nav ul{{display:flex;flex-wrap:wrap;gap:8px 24px;padding:0;list-style:none}}
 article{{display:flex;flex-direction:column;gap:6px;border-top:1px solid var(--line);padding:16px 0}}
 article p{{margin:0}}.status{{order:-1;font-weight:650;color:var(--muted);font-size:.9rem}}
-article:first-child .status,.warn{{color:var(--hot)}}strong{{font-size:1.13rem}}
-</style></head><body><main><header><h1>What went wrong?</h1><p class="sub">{escape(recording)}</p></header>
-{warning}<p>{CLOCKS} Check guessed roles against what you wore.</p>
-<section>{rows[0]}</section>{line}<nav aria-label="Analysis pages"><ul>{links}</ul></nav>
-<h2>Other checks</h2>{''.join(rows[1:])}</main></body></html>
+.warn{{color:var(--hot)}}strong{{font-size:1.13rem}}
+.answer{{padding:clamp(16px,4vw,36px)}}h1{{font-size:clamp(26px,4vw,36px)}}h2{{font-size:1.2rem;margin-bottom:0}}
+.answer p{{margin:6px 0 19px}}.badge,.actions a{{display:inline-block;font-weight:bold;border-radius:10px;
+border:1px solid;padding:7px 14px}}.actions{{display:flex;gap:12px;flex-wrap:wrap}}.actions a{{text-decoration:none}}
+.actions a:first-child{{background:var(--blue);color:var(--card)}}dl{{display:grid;gap:18px;background:var(--bg);
+grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));padding:18px;border-radius:12px}}
+dt{{color:var(--muted)}}dd{{font-size:1.4rem;font-weight:600;margin:0}}main{{overflow-wrap:anywhere}}
+</style></head><body><main><header><p class="sub">{escape(recording)}</p></header>
+{_intro(result, timeline)}{warning}
+<nav aria-label="Analysis pages"><ul>{links}</ul></nav>
+<details><summary>Details &middot; Other checks and recording information</summary>
+{line}<p>Missing motion samples are gaps in movement data. Failed radio exchanges are reported by the receiver.
+Neither count measures tracking interruptions.</p>{''.join(rows)}</details>
+<details><summary>Expert &middot; Driver events and laser timing</summary>
+<p>{CLOCKS} Check guessed placements against what you wore.</p>
+<p><a href="driver_log.html">Driver log and precise times</a> &middot;
+<a href="light_planes.html">Laser timing by device</a></p></details></main></body></html>
 '''
     write_page(path, page, reports[0].get('session_id', ''))

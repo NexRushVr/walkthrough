@@ -65,7 +65,7 @@ class Sessions:
     def _labels(self):
         labels = []
         for key, entry in self.entries.items():
-            label = f"{key[:12]}   {entry['capture_time'] or 'Unknown time'}   {entry['duration_s']:g} s"
+            label = f"{key[:12]}   {entry['capture_time'] or 'Unknown time'}   {report.recording_time(entry['duration_s'])}"
             if entry['map_mismatch']:
                 label += '   Map mismatch'
             if catalog.invalid_map(entry):
@@ -91,7 +91,10 @@ class Sessions:
             imgui.text_unformatted(shown(f"Map: {item['map_source']}   Build: {item['build'] or 'unknown'}"))
             if item.get('report') not in state['unverifiable_reports']:
                 for row in item.get('worst_intervals', []):
-                    imgui.text_unformatted(shown(f"{row['device']}   {row['metric']}   {row.get('start_s')} s"))
+                    label = {'tracking loss': 'Tracking interruption',
+                             'missing samples': 'Missing motion samples'}.get(row['metric'], row['metric'])
+                    when = report.recording_time(row.get('start_s'), 2)
+                    imgui.text_wrapped(shown(f"{row['device']}   {label}   {when}"))
 
     def load_link(self, path):
         reports = catalog.linked_report(*self.bindings[path])
@@ -238,12 +241,12 @@ def draw(app):
     if app.sessions is None:
         app.sessions = Sessions(app.reports / 'catalog')
     panel = app.sessions
-    imgui.text_wrapped('Read a local catalog created with catalog add. Refresh to check the linked files again.')
-    imgui.text_unformatted(shown(panel.folder))
+    imgui.text_wrapped('Open a local recording library created with catalog add. Update it to check the linked files again.')
+    imgui.text_wrapped(shown(panel.folder))
     imgui.begin_disabled(app.busy or app.dialog is not None)
     try:
         compact = imgui.get_content_region_avail().x < 29 * imgui.get_font_size()
-        if imgui.button('Refresh' if compact else 'Load or refresh catalog'):
+        if imgui.button('Refresh' if compact else 'Open or update recording library'):
             _refresh(app)
         if not compact:
             imgui.same_line()

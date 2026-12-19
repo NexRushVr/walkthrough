@@ -280,6 +280,8 @@ def test_edited_room_text_never_reaches_a_shared_room(run_cli, tmp_path):
         room['missing'] = [private]
         room['radio']['signals'].append({'id': 'samples', 'label': private, 'devices': {}, 'note': private})
         room['reflections']['note'] = private
+        room['reflections']['aligned'] = private
+        room['reflections']['complete'] = 1
         room['reflections']['hits'].append({'position': [0, 1, 0], 'label': private, 'device': None})
 
     restamp_room(out, edit)
@@ -288,6 +290,7 @@ def test_edited_room_text_never_reaches_a_shared_room(run_cli, tmp_path):
     assert 'zqprivate' not in (out / 'room3d.html').read_text(encoding='utf-8')
     assert 'notes' not in room and room['paths'][0]['role'] == 'Unassigned'
     assert room['floorNote'] in anonymize.FLOOR_NOTES
+    assert room['reflections']['aligned'] is False and room['reflections']['complete'] is False
 
 
 def test_hardware_model_with_a_path_is_not_shared(run_cli, tmp_path, monkeypatch):

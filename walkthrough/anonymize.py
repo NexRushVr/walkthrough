@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 
 from . import body_roles, driver_log, findings, light_planes, loss_map, occlusion_map, role_map, room3d, timeline_page
+from .verdicts import restore_recoveries
 from .report import OTHER_RUN_ROOM, OldReport, html_page, run_digest, verifies, write_json, write_page
 
 SERIAL = re.compile(r'LH[RB]-[0-9A-Z_-]+|OHDG-[0-9A-Z_-]*', re.IGNORECASE)
@@ -23,7 +24,7 @@ RECEIVER_MAPS = {'doorman_receivers', 'receiver_curve_checks', 'receiver_directi
 MODEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9 ._+()-]{0,47}')
 UNKNOWN_MODEL = 'Unknown model'
 # Fixed wording a shared 3D room may carry. Everything else in it is rebuilt from typed values.
-ROOM_ROLE = re.compile(r'(?:(?:left|right) )?(?:foot|knee|elbow|hand)|waist|chest|head|unknown|static / not worn')
+ROOM_ROLES = body_roles.ROLES | {'unknown', 'static / not worn'}
 NO_PATH = ' Not enough data to display a replay path.'
 FLOOR_FALLBACK = 'Floor source not kept in this shared report.'
 FLOOR_NOTES = frozenset(note + suffix for suffix in ('', NO_PATH) for note in (
@@ -32,9 +33,9 @@ FLOOR_NOTES = frozenset(note + suffix for suffix in ('', NO_PATH) for note in (
     'Floor could not be estimated.', 'Body-role floor unavailable. Display floor estimated from scene extents.',
     FLOOR_FALLBACK))
 SIGNALS = {
-    'samples': ('Motion-sample gaps',
+    'samples': ('Missing motion samples',
                 'Missing / (received + missing) motion samples with a position and gaps up to 0.2 s.'),
-    'exchanges': ('Doorman failed exchanges', 'Failed / attempted exchanges.'),
+    'exchanges': ('Failed radio exchanges', 'Failed / attempted exchanges.'),
 }
 SIGNAL_NOTE = re.compile(
     r'(?:Missing / \(received \+ missing\) motion samples with a position and gaps up to 0\.2 s\.'
@@ -42,7 +43,8 @@ SIGNAL_NOTE = re.compile(
     r'(?:time on the simulated route|fresh pose time)\.)'
     r'(?: The demo maps wireless data along the simulated route, including the replay gap\.)?')
 REFLECTION_NOTE = re.compile(
-    r'(?:No confirmed surface\. Candidate locations are shown\. )?(?:None found\. No reflections JSON supplied\.'
+    r'(?:No confirmed surface\. Candidate locations are shown\. |No reflection candidates\. '
+    r'|Incomplete reflection data\. )?(?:None found\. No reflections JSON supplied\.'
     r'|None found in the supplied reflections JSON\.'
     r'|Station alignment could not be verified\. Reflection coordinates are shown as supplied\.'
     r'|Too few station constraints to verify alignment\. Reflection coordinates are shown as supplied\.'
@@ -195,9 +197,32 @@ def apply(out_dir, mapping, *, shared_recording=None, data=None):
         return ' / '.join(parts)
 
     def redact(value, field=None):
+        if field == 'role':
+            if value in (*role_map.ROLES, 'unknown role'):
+                return value
+            return body_roles.placement(value)
+        if field in ('guess', 'confirmed_role'):
+            if field == 'confirmed_role' and value is None:
+                return None
+            return value if value == 'static / not worn' else body_roles.placement(value)
+        if field == 'thirds':
+            return [redact(item, 'guess') if item is not None else None for item in room3d.rows(value)]
+        if field == 'alternatives':
+            return [[body_roles.placement(pair[0]), room3d.number(pair[1])]
+                    for pair in room3d.rows(value) if isinstance(pair, (list, tuple)) and len(pair) == 2]
         if isinstance(value, dict):
+            if field == 'roles':
+                return {key: redact(row, 'role_group') for key, row in value.items() if key in role_map.ROLES}
+            if field == 'role_group':
+                # Here the device map contains placement labels, not measurement records.
+                return {key: redact(item, 'placements' if key == 'devices' else key) for key, item in value.items()}
+            if field == 'placements':
+                return {label_name(key, 'Tracker'): redact(label, 'guess') for key, label in value.items()}
             if field in NAME_MAPS:
                 return {label_name(key, NAME_MAPS[field]): redact(item) for key, item in value.items()}
+            # An invalid assignment must not silently turn into a guessed placement.
+            if value.get('confirmed_role') is not None and body_roles.placement(value['confirmed_role']) == 'unknown':
+                value = dict(value, confirmed_role=None, guess='unknown')
             return {receiver(key) if field in RECEIVER_MAPS else key: redact(item, key) for key, item in value.items()}
         if isinstance(value, list):
             if field == 'others':
@@ -242,7 +267,7 @@ def apply(out_dir, mapping, *, shared_recording=None, data=None):
         for row in map(obj, rows(room.get('paths'))):
             role = row.get('role')
             paths.append({'id': label_name(str(row.get('id', '')), 'Tracker'),
-                          'role': role if isinstance(role, str) and ROOM_ROLE.fullmatch(role) else 'Unassigned',
+                          'role': role if isinstance(role, str) and role in ROOM_ROLES else 'Unassigned',
                           'confidence': number(row.get('confidence')), 'samples': count_of(row.get('samples')),
                           'segments': [[number(value, 0.) for value in rows(segment)]
                                        for segment in rows(row.get('segments'))]})
@@ -316,6 +341,9 @@ def apply(out_dir, mapping, *, shared_recording=None, data=None):
                 'coverage': {'size': number(coverage.get('size'), .2), 'bases': shaded},
                 'radio': {'size': number(radio.get('size'), .25), 'signals': signals},
                 'reflections': {'surfaces': surfaces, 'hits': hits,
+                                'aligned': layer.get('aligned') is True,
+                                'complete': layer.get('complete') is True and isinstance(layer.get('hits'), list)
+                                and isinstance(layer.get('surfaces'), list) and len(hits) == len(layer['hits']),
                                 'note': reflection_note if isinstance(reflection_note, str)
                                 and REFLECTION_NOTE.fullmatch(reflection_note) else REFLECTION_FALLBACK},
                 'missing': [name for name in MISSING_LAYERS if name in rows(room.get('missing'))],
@@ -333,6 +361,7 @@ def apply(out_dir, mapping, *, shared_recording=None, data=None):
         data = report_data(data)
         data['anonymized'] = True
         documents[path] = data
+    restore_recoveries(documents.get(out / 'timeline.json'), documents.get(out / 'driver_log.json', {}).get('replay'))
     if len(runs) == 1 and None not in runs:
         # Recomputed from the redacted files, so the shared digest never depends on a replaced name.
         # Files from several runs keep their own digests, and the report set check still refuses them.

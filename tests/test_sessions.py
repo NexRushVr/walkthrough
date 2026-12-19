@@ -1273,7 +1273,7 @@ def test_sessions_stale_third_link_and_responsive_jobs(run_cli, tmp_path, monkey
                 wait(app)
                 assert not app.draw_failures
 
-        refresh = 'Load or refresh catalog'
+        refresh = 'Open or update recording library'
         compare_pair = 'Confirm pair and compare'
         during(catalog, 'status', refresh)
         panel = app.sessions

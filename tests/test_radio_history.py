@@ -309,7 +309,7 @@ def test_radio_report_skips_broken_link_before_good_reading(tmp_path, via_histor
         watch = history
     events = radio_history.read_sources([watch])
     html = radio_page.write(events, tmp_path / 'out').read_text(encoding='utf-8')
-    assert events == [good] and '7.0% loss' in html
+    assert events == [good] and '7.0% failed radio exchanges' in html
 
 
 def test_radio_reader_checks_link_sync_and_repeater_fields(tmp_path):
@@ -907,7 +907,7 @@ def test_anonymous_report_has_aliases_and_numbered_days_only(tmp_path, watched):
     path = radio_page.write(events, tmp_path / 'out', anonymous=True)
     assert path == tmp_path / 'out' / 'radio_history.html'
     html = path.read_text(encoding='utf-8')
-    assert (html.index('Day and evening') < html.index('Timeline') < html.index('Coverage and sync health')
+    assert (html.index('Day and evening') < html.index('Timeline') < html.index('Receiver history and timing problems')
             < html.index('Tracker links') < html.index('Sync and repeaters'))
     assert '1 day with readings' not in html and '2 days with readings' in html
     assert 'Day 1 evening' in html and 'Day (06:00-20:00)' in html and '8.90%' in html and '0x3' in html
@@ -943,7 +943,7 @@ def test_half_open_import_and_escaped_report(tmp_path, watched):
     assert '&lt;high&gt;' in html and '<high>' not in html
     assert B in path.with_suffix('.json').read_text(encoding='utf-8')
     for section in html.split('Timeline'):
-        assert 'off in 1 logged window' in section and '0.0% loss, 1 reading' in section
+        assert 'off in 1 logged window' in section and '0.0% failed radio exchanges, 1 reading' in section
         assert 'no data' in section and 'no reading' in section and 'channel switched off' in section
 
 
@@ -953,7 +953,7 @@ def test_radio_missing_off_and_zero_have_distinct_classes(tmp_path):
     html = radio_page.write([radio_history.parse_line(LINES[4])], tmp_path / 'out').read_text(encoding='utf-8')
     for section in html.split('Timeline'):
         assert '<span class="key missing"></span> Empty squares mean no reading.' in section
-        for state, title in [('missing', 'no data'), ('off', 'off in 1 logged window'), ('measured', '0.0% loss')]:
+        for state, title in [('missing', 'no data'), ('off', 'off in 1 logged window'), ('measured', '0.0% failed radio exchanges')]:
             assert re.search(fr'<td class="{state}\b[^"]*"[^>]*title="[^"]*{re.escape(title)}', section)
 
 
@@ -964,7 +964,7 @@ def test_radio_faint_only_for_small_hourly_counts(tmp_path):
     events = [dict(row, time=datetime(2026, 1, 5, hour) + timedelta(seconds=i), loss={'2404': 0})
               for hour, count in enumerate((1, 9, 10, 120)) for i in range(count)]
     clock, timeline = radio_page.write(events, tmp_path / 'out').read_text(encoding='utf-8').split('Timeline')
-    assert re.findall(r'<td class="(measured[^"]*)"[^>]*title="[^"]*loss, ([^,]+),', clock) == [
+    assert re.findall(r'<td class="(measured[^"]*)"[^>]*title="[^"]*failed radio exchanges, ([^,]+),', clock) == [
         ('measured faint', '1 reading'), ('measured faint', '9 readings'),
         ('measured', '10 readings'), ('measured', '120 readings'),
     ]
@@ -976,8 +976,8 @@ def test_radio_page_explains_loss_and_switched_off_bias(tmp_path):
     from walkthrough import radio_page
 
     html = radio_page.write([radio_history.parse_line(LINES[1])], tmp_path / 'out').read_text(encoding='utf-8')
-    assert ('The numbers show how many tracker updates got lost on each channel. '
-            'Lost updates can be a sign of radio interference. These logs cannot identify the cause.') in html
+    assert ('The percentages show failed radio exchanges on each channel. '
+            'Radio interference is one possible explanation. These logs cannot identify the cause.') in html
     assert 'suggested split' not in html
     assert ('openhouse switches channels off when they get bad, so a channel that is often switched off '
             'can look better here than it really is.') in html.split('Timeline')[0]
@@ -1020,8 +1020,8 @@ def test_radio_timeline_limit_keeps_full_clock_and_tables(tmp_path):
     events.append(dict(events[1], time=datetime(2026, 1, 10, 19), loss={'2404': 3}))
     html = radio_page.write(events, tmp_path / 'out').read_text(encoding='utf-8')
     clock, timeline = html.split('Timeline')
-    assert '5.0% loss, 2 readings' in clock
-    assert '2026-01-05' not in timeline and '3.0% loss, 1 reading' in timeline
+    assert '5.0% failed radio exchanges, 2 readings' in clock
+    assert '2026-01-05' not in timeline and '3.0% failed radio exchanges, 1 reading' in timeline
     assert '8.90%' in timeline and '0x3' in timeline
     full = radio_page.write(events, tmp_path / 'full', timeline_days=None).read_text(encoding='utf-8')
     assert '2026-01-05' in full.split('Timeline')[1]
@@ -1033,7 +1033,7 @@ def test_radio_timeline_explains_gap_after_last_channel_row(tmp_path):
     events = [radio_history.parse_line(LINES[1]),
               dict(radio_history.parse_line(LINES[0]), time=datetime(2026, 1, 10))]
     html = radio_page.write(events, tmp_path / 'out').read_text(encoding='utf-8')
-    assert '7.0% loss, 1 reading' in html
+    assert '7.0% failed radio exchanges, 1 reading' in html
     assert 'No channel readings in this period.' in html.split('Timeline')[1]
 
 

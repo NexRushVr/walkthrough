@@ -143,8 +143,8 @@ def suggestion_lines(split, names, morning, evening):
         reason = split['reasons'][period]
         if reason:
             lines.append(reason + (' This is your current split, not a tested suggestion.' if split[period] else ''))
-        lines.append('Receiver | Current MHz | Estimated loss | Observed loss (windows)'
-                     + ('' if reason else ' | Proposed MHz | Estimated loss'))
+        lines.append('Receiver | Current MHz | Estimated failed radio exchanges | Observed failures (windows)'
+                     + ('' if reason else ' | Proposed MHz | Estimated failed radio exchanges'))
         for serial, row in radio_history.period_rows(split, period).items():
             line = (f"{shown[serial]} | {row['current']} | "
                     f"{radio_history.estimate_text(row['current_pct'], row['current_measured'])} | "
