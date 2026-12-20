@@ -221,6 +221,9 @@ class App:
         self.reflections = None
         self.tab = 'Home'
         self.advanced = False
+        self.expanded = set()  # pages with More detail open
+        self.brief = False  # the page is drawn below its card
+        self.guide = None  # a repeat test to show unfolded
         self.capturing = False
         self.reset_scroll = False
         self.search = ''
@@ -359,6 +362,11 @@ class App:
         self.wake()
 
     def show_moment(self, device, moment, *, evidence=None, group='clips'):
+        lead = self.data.cards.get('Tracking') if self.data else None
+        if lead is None or (device or None, moment) != (lead.device or None, lead.moment if lead.clip else None):
+            self.expanded.add('Timeline')  # The card only shows the main interruption.
+        elif moment is not None and self.data.cards['Timeline'].rating == 'Not enough data':
+            self.expanded.add('Timeline')  # No card for this moment, but its clip is still listed.
         self.timeline_focus = self.focus_time = moment
         self.focus_device = device
         self.focus_evidence, self.focus_group = evidence, group
@@ -372,6 +380,7 @@ class App:
 
     def show_placement(self, device):
         self.placement_device = device
+        self.expanded.add('Body')
         self.navigate('Body')
 
     def cleanup_note(self, message):
@@ -398,6 +407,7 @@ class App:
         else:
             check_report(data.radio)
         self.timeline_focus = None
+        self.expanded.clear()
         self.placement_device = None
         lead = data.cards.get('Tracking')
         self.focus_device = self.map_device = lead.device if lead and lead.device else None
@@ -1219,10 +1229,10 @@ class App:
 
         if self.tab not in ('Home', 'Overview'):
             theme.heading(panels.home.title(self.tab), title_font)
-            imgui.spacing()
             if self.tab not in ('Live overlay', 'Radio over time') and self.result is not None and self.result.synthetic:
+                theme.continue_row('Demo recording')
                 imgui.text_colored(theme.ACCENT, 'Demo recording')
-                imgui.spacing()
+            imgui.spacing()
         panels.draw(self)
         if self.anonymize and self.tab in ('Home', 'Sessions'):
             from walkthrough.findings import ANONYMOUS_COMPARISON

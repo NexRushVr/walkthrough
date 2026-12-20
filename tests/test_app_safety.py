@@ -21,7 +21,7 @@ from imgui_bundle import imgui, implot
 from fixtures.make_synthetic import replay_inputs
 from test_lhtool_pick import settle_tool
 from walkthrough import demo, replay
-from walkthrough.app import main as desktop, panels, radio, safety, theme
+from walkthrough.app import finding, main as desktop, panels, radio, safety, theme
 from walkthrough.app.main import App
 
 
@@ -57,7 +57,8 @@ _button = imgui.button  # tests replace imgui.button
 
 
 @contextmanager
-def frames(app, size=(1200, 735), scale=1):
+def frames(app, size=(1200, 735), scale=1, *, details=True):
+    """Open More detail unless a test is about the cards themselves."""
     context = imgui.create_context()
     plots = implot.create_context()
     try:
@@ -70,6 +71,8 @@ def frames(app, size=(1200, 735), scale=1):
 
         def render():
             app.poll()
+            if details:
+                app.expanded.update(finding.PAGES)
             imgui.new_frame()
             app.render(title)
             imgui.render()

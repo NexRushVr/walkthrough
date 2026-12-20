@@ -10,7 +10,7 @@ import numpy as np
 from walkthrough import loss_map, replay
 from walkthrough.report import check_report, pct, recording_time, validated_reports
 
-from . import home, live, radio as radio_over_time, theme, tips, tracker_map, view3d
+from . import finding, home, live, radio as radio_over_time, theme, tips, tracker_map, view3d
 from .textures import Image
 
 
@@ -69,12 +69,24 @@ class PanelData:
     roles: dict
     cards: dict = field(default_factory=dict)
     warnings: list = field(default_factory=list)
+    replay: dict = field(default_factory=dict)
+    hits: list = field(default_factory=list)
     _roll: tuple | None = None
     _clips: tuple = ()
 
     @cached_property
     def activity_image(self):
         return activity_image(self.activity['devices'])
+
+    @cached_property
+    def losses(self):
+        """Interruptions with a usable time, once the Tracking card has accepted the replay."""
+        from walkthrough import verdicts
+
+        if not self.cards or self.cards['Tracking'].rating == verdicts.UNKNOWN:
+            return []
+        return [row for row in self.replay.get('losses') or [] if verdicts.valid_loss(row)
+                and verdicts._valid(verdicts._time(row, self.replay))]
 
     def clips(self, roll):
         if roll != self._roll:
@@ -218,7 +230,9 @@ class PanelData:
             warnings.append('Not enough data to show the timeline.')
         verdicts.restore_recoveries(activity, driver.get('replay'))
         cards = verdicts.checks(*reports, activity, roles, layer, paired=not result.room_note)
-        return cls(body, radio, coverage, room, timelines, summary, activity, roles, cards, warnings)
+        hits = [(hit['position'][0], hit['position'][2]) for hit in layer['hits']]
+        return cls(body, radio, coverage, room, timelines, summary, activity, roles, cards, warnings,
+                   driver.get('replay') or {}, hits)
 
 
 def _number(value, unit='', digits=1):
@@ -249,6 +263,9 @@ def _facts(facts):
 def _guide(app, name):
     from walkthrough.verdicts import TESTS
 
+    if name in TESTS and app.guide == name:
+        imgui.set_next_item_open(True)
+        app.guide = None
     if name in TESTS and tips.header('Try this test'):
         for step, line in enumerate(TESTS[name], 1):
             tips.text(f'{step}. {line}')
@@ -257,20 +274,21 @@ def _guide(app, name):
             app.navigate('Sessions')
 
 
-def _answer(app, result):
+def _answer(app, result, *, brief=False):
     from walkthrough import role_map
 
     k = theme.scale()
-    draw = imgui.get_window_draw_list()
-    x, y = imgui.get_cursor_screen_pos()
-    width = home.badge(draw, result.rating, x, y+21*k)
-    imgui.dummy((width, 42*k))
-    imgui.same_line()
-    imgui.align_text_to_frame_padding()
-    tips.colored(theme.ACCENT, 'Replay tracking')
-    imgui.push_font(theme.emphasis(True))
-    tips.text(result.headline)
-    imgui.pop_font()
+    if not brief:
+        draw = imgui.get_window_draw_list()
+        x, y = imgui.get_cursor_screen_pos()
+        width = home.badge(draw, result.rating, x, y+21*k)
+        imgui.dummy((width, 42*k))
+        imgui.same_line()
+        imgui.align_text_to_frame_padding()
+        tips.colored(theme.ACCENT, 'Replay tracking')
+        imgui.push_font(theme.emphasis(True))
+        tips.text(result.headline)
+        imgui.pop_font()
     if result.device:
         imgui.align_text_to_frame_padding()
         tips.text(f'{result.device}     {result.placement}')
@@ -285,7 +303,7 @@ def _answer(app, result):
         tips.text(text)
     imgui.spacing()
     wide = imgui.get_content_region_avail().x >= 650*k
-    if app.data.activity:
+    if app.data.activity and not brief:
         imgui.push_style_color(imgui.Col_.button, (.53, .74, 1., 1.))
         imgui.push_style_color(imgui.Col_.text, (.04, .08, .14, 1.))
         if tips.button('Show on timeline', (194*k, 40*k)):
@@ -405,6 +423,9 @@ def _header(label, short):
 def overview(app):
     from .sessions import pending_placements, rebuild_placements
 
+    if app.brief:
+        _overview_details(app)
+        return
     data = app.data
     k = theme.scale()
     width = imgui.get_content_region_avail().x
@@ -430,20 +451,29 @@ def overview(app):
         rebuild_placements(app)
         return
     if data:
-        result = data.cards['Tracking']
-        _answer(app, result)
+        _answer(app, data.cards['Tracking'])
+    overview_notes(app)
+    _overview_rest(app)
+
+
+def overview_notes(app, *, brief=False):
+    """Warnings and job messages. A brief list leaves the report's standing notices to More detail."""
+    data = app.data
+    if data:
         # The full clip warning is already pinned below the page.
         room_note = None if app.result.room_note == replay.CLIP_ROOM_NOTE else app.result.room_note
-        for note in (result.warning, room_note, *data.warnings):
+        for note in (data.cards['Tracking'].warning, room_note, *(() if brief else data.warnings)):
             if note:
-                imgui.push_style_color(imgui.Col_.text, theme.WARN)
-                tips.text(note)
-                imgui.pop_style_color()
+                tips.colored(theme.WARN, note)
     _replay_warnings(app)
     if app.error or app.busy:
         imgui.push_style_color(imgui.Col_.text, theme.BAD if app.error else theme.ACCENT)
         tips.text(app.status)
         imgui.pop_style_color()
+
+
+def _overview_rest(app):
+    data = app.data
     if data:
         imgui.spacing()
         if tips.button('Driver events'):
@@ -488,6 +518,7 @@ def _details(app):
             theme.continue_row('Check wireless', button=True)
             if tips.button('Check wireless'):
                 app.radio_device = data.wireless_names.index(row.device)
+                app.expanded.add('Wireless loss')
                 app.navigate('Wireless loss')
         if role_link:
             if imgui.get_content_region_avail().x >= 440*theme.scale():
@@ -965,7 +996,8 @@ TABS = {
 
 def _check_summary(app, name):
     check = home.timeline_check(app) if name == 'Timeline' else app.data.cards[name]
-    tips.text(f'{check.rating}   /   {check.headline}')
+    if not app.brief or name == 'Timeline' and check is not app.data.cards[name]:
+        tips.text(f'{check.rating}   /   {check.headline}')
     if name == 'Timeline' and check is not app.data.cards[name]:
         saved = len(app.data.activity['clips'])
         unit = 'clip' if saved == 1 else 'clips'
@@ -976,9 +1008,39 @@ def _check_summary(app, name):
     _guide(app, name)
 
 
+def _overview_details(app):
+    imgui.begin_disabled(app.busy or app.dialog is not None)
+    if tips.button('Open recording'):
+        app.pick_recording()
+        app.wake()
+    imgui.end_disabled()
+    for note in app.data.warnings:
+        tips.colored(theme.WARN, note)
+    _answer(app, app.data.cards['Tracking'], brief=True)
+    _overview_rest(app)
+
+
 def draw(app):
+    found = finding.find(app)
+    if found is None:
+        page(app)
+        return
+    if app.tab == 'Overview':
+        name = 'Demo recording' if app.result.synthetic else str(app.data.body.get('recording') or 'Recording')
+        theme.heading('Overview', theme.emphasis())
+        if imgui.calc_text_size(name).x > imgui.get_content_region_avail().x - 170*theme.scale():
+            name = 'Recording'
+        theme.continue_row(name)
+        tips.colored(theme.ACCENT, name)
+        imgui.spacing()
+    finding.draw(app, found, lambda: page(app, brief=True))
+
+
+def page(app, *, brief=False):
+    """The full page. A brief one leaves out the answer that its card already shows."""
     from .sessions import pending_placements, rebuild_placements
 
+    app.brief = brief
     tab = app.tab
     for index, (target, label) in enumerate(home.VIEWS.get(tab, {}).items()):
         if index:

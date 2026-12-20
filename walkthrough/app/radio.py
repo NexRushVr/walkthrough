@@ -90,6 +90,37 @@ class RadioChart:
         return cls(data, colors, description, note)
 
     @cached_property
+    def trace(self):
+        """One line for the card: the strongest rise, the median level of its channels and its time labels."""
+        from datetime import datetime, timedelta
+        from statistics import median
+
+        data = self.data
+        supported, _, rise = radio_ambient.strongest_rise(data)
+        rows = [values for freq, values in zip(data['frequencies'], data['delta_db'])
+                if rise is None or rise[2] <= freq <= rise[3]]
+        values = [None if column[0] is None else median(column) for column in zip(*rows)]
+        columns, ends = data['columns'], len(data['columns'])
+        if data.get('periods'):
+            def clock(i):
+                return columns[min(i, ends-1)]
+            span = rise and (f'on {clock(rise[0])}' if rise[1] - rise[0] == 1 else f'from {clock(rise[0])} to {clock(rise[1]-1)}')
+        else:
+            starts = [datetime.fromisoformat(text) for text in columns]
+            starts.append(starts[-1] + timedelta(minutes=data['bin_minutes']))
+            dated = starts[0].date() != (starts[-1] - timedelta(microseconds=1)).date()
+
+            def clock(i):
+                return starts[i].strftime('%m-%d %H:%M' if dated else '%H:%M')
+            span = rise and f'from {clock(rise[0])} to {clock(rise[1])}'
+        picks = [*(rise[:2] if rise else ()), 0, ends]
+        # Thinly scanned columns are left out of the rise, but the line still shows them.
+        spike = rise is None and any(
+            value is not None and value >= radio_ambient.RISE_DB and count < radio_ambient.MIN_SCANS
+            for row in data['delta_db'] for value, count in zip(row, data['measured']))
+        return supported, rise, values, [(i, clock(i)) for i in dict.fromkeys(picks)], span, spike
+
+    @cached_property
     def image(self):
         rows, width = self.colors.shape
         return Image(width, rows, _RGBA[self.colors.astype(np.intp)].tobytes())

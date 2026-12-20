@@ -263,7 +263,7 @@ def tracking(section, body=None, activity=None, roles=None):
     device, duration = lead['device'], lead['duration_s']
     role, confirmed = _role(_dict(_dict(body).get('devices')).get(device))
     placement = f'Confirmed {role}' if confirmed else f'Possibly your {role}' if role else 'Placement unknown'
-    subject = role.capitalize() if confirmed else device
+    subject = f'Your {role}' if confirmed else device
     moment = _time(lead, section)
     age, spot = _position(roles, device, moment)
     clip = next((i for i, c in enumerate(_clips(activity), 1)

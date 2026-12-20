@@ -7,7 +7,7 @@ Select an orange marker to jump to its problem clip. The longest quiet
 stretches appear at the bottom. Fast highlights have their own ranking after the
 problem list. The index count and total cover problem clips alone.
 
-In the desktop app, open **Timeline** and expand **Details / Clip length and replay checks**
+In the desktop app, open **Timeline > More detail** and expand **Details / Clip length and replay checks**
 (**Details / Clips** in a narrow window). Adjust **Seconds to include before**
 and **Seconds to include after**.
 The list updates as overlapping windows join or separate. Choose **Trim this clip**

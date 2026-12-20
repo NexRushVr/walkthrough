@@ -29,6 +29,7 @@ def app(tmp_path, monkeypatch):
     (tmp_path / 'scratch').mkdir()
     app = App(tmp_path / 'reports', tmp_path / 'scratch')
     app.tab = 'Radio over time'
+    app.expanded.add(app.tab)  # these tests read the full page
     yield app
     from walkthrough.app import radio
 

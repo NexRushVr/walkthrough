@@ -43,7 +43,7 @@ def test_home_actions_and_routes(tmp_path, monkeypatch):
         app.load(make_result(tmp_path / 'example'))
         assert app.tab == 'Home'
         assert app.wake.take()
-        assert app.data.cards['Tracking'].headline == 'Right foot lost tracking for 4 seconds.'
+        assert app.data.cards['Tracking'].headline == 'Your right foot lost tracking for 4 seconds.'
         assert app.data.cards['Tracking'].clip
         assert app.data.cards['Reflections'].rating == verdicts.CHECK
         app.tab = 'Overview'

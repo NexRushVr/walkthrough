@@ -65,7 +65,7 @@ def test_planted_loss_and_control(reports):
     assert [(p['device'], p['base'], p['verdict']) for p in planes['pairs']] == [
         ('Tracker 10', 'Base ch 1', 'no_finding'), ('Tracker 11', 'Base ch 1', 'plane_split')]
     html = reports.index.read_text(encoding='utf-8')
-    assert html.index('Right foot lost tracking for 4 seconds.') < html.index('<nav')
+    assert html.index('Your right foot lost tracking for 4 seconds.') < html.index('<nav')
     assert 'Live log +0:10.00' in html and 'Recording 2:00.00' in html and 'left foot, confirmed' in html
     assert 'right foot, confirmed' in html and '451 recorded sweeps in complete bins.' in html
     assert all(text in html for text in ('Problem', 'What this means', 'What to try', 'See last known spot',

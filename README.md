@@ -105,7 +105,7 @@ Use **Motion** to adjust the delay while the overlay runs. **Balanced** (the def
 
 Which Doorman receiver channels lose tracker updates, and at what time of day? openhouse keeps only its last two driver logs, so Walkthrough saves every Doorman channel, link, sync and repeater reading it sees into its own history, `%LOCALAPPDATA%\Walkthrough\radio\history.jsonl`. The desktop app does this each time it starts. Open Walkthrough at least every other SteamVR session, or turn on **Watch while playing**, to keep the history complete.
 
-In the [desktop app](#desktop-app-optional), open **Advanced > Radio history** or **Wireless > History**. Check channel loss by hour and compare day and evening coverage for each receiver. With enough data, Walkthrough suggests a channel split for each period.
+In the [desktop app](#desktop-app-optional), open **Advanced > Radio history** or **Wireless > More detail > History**. Check channel loss by hour and compare day and evening coverage for each receiver. With enough data, Walkthrough suggests a channel split for each period.
 
 Choose **Import logs, scans or bug reports** to add saved `openhouse.txt` logs, bug-report zips, watch files or all-channel scan JSONL files. A reading seen twice counts once. You can set the days shown, timeline bins, day and evening start times, receivers, excluded channels, settings file and watch options. The startup update runs in the background.
 
@@ -165,7 +165,8 @@ Walkthrough always bypasses saved analyses and pairs devices privately in tempor
 ## Trim to the interesting part
 
 Open **Timeline** to find tracking losses, fast movement and long stretches you can skip. In the
-desktop app, expand **Details** to adjust **Seconds to include before** and **Seconds to include after**.
+desktop app, open **More detail** and expand **Details** to adjust **Seconds to include before** and
+**Seconds to include after**.
 Choose **Trim this clip**. Or use the clip number
 from the report or a range in seconds from the start of the recording.
 
@@ -321,7 +322,12 @@ For Python 3.10 or 3.11, replace `-3.12` in both commands with your version. If 
 
 1. Choose **Home > Open recording** for your zip. **Try the demo** is beside it and needs no headset or replay tool.
 2. After replay, read the main finding at the top of **Home**. The opening buttons get smaller so you can see your results.
-3. Choose **Overview > Open full report** to see all the pages. The app needs OpenGL 3.3 and uses Microsoft Edge to open reports and create optional PNGs.
+3. Choose a card to see one answer, one picture and one next step. Open **More detail** for every measurement and setting.
+4. Choose **Overview > More detail > Open full report** to see all the pages. The app needs OpenGL 3.3 and uses Microsoft Edge to open reports and create optional PNGs.
+
+![The Overview page for the demo. Your right foot lost tracking for 4 seconds, with the foot marked on a figure](docs/images/app-overview.png)
+
+*Built-in demo.*
 
 To pick a tool, go to **Advanced > Replay settings > Choose replay tool...** and select `apps\lhtool.exe`. Walkthrough remembers it in `%LOCALAPPDATA%\Walkthrough\settings.json`. To go back to automatic selection, choose **Search for lhtool automatically**.
 
@@ -343,8 +349,9 @@ Check the status line in the desktop app. On a paused tab, choose **Retry** or *
 | **[Base-station coverage](docs/images/base-station-coverage.png)** | **[3D room viewer](docs/images/room-3d.png)** |
 | ![Base-station coverage for the synthetic session](docs/images/base-station-coverage.png) | ![3D paths, optical shadows and radio loss in the synthetic room](docs/images/room-3d.png) |
 
-## Changes since beta 5
+## Beta 6 (0.2.0b6)
 
+- Each page opens with one answer, one picture and one next step: the body part that lost tracking, the gap on a timeline or the base station to check. All measurements and settings are under **More detail**.
 - **Home** shows the main finding first, with a rating for each part of your tracking. **Try the demo** needs no headset, and **Help & glossary** explains the terms.
 - **Did my change help?** compares a recording from before and after a change. It only says better or worse when the two recordings can be compared fairly.
 - Save which tracker you wore where, privately on your PC, and rebuild the report with it.
@@ -353,6 +360,7 @@ Check the status line in the desktop app. On a paused tab, choose **Retry** or *
 - The live overlay can recognize where you wear your trackers after you swap them.
 - Choose the motion delay in **Live overlay** and use less CPU and local traffic when the OBS picture stays still.
 - The app starts quickly with a long radio history, stays responsive during analysis and uses less CPU when idle.
+- Recordings with first-generation base stations set to B and C now open.
 - A tracker that disconnects during a recording is no longer rated Good, and Wireless opens on the tracker its message is about.
 - Privacy fix: full anonymized report folders could keep the date and time when a tracker connected to its receiver, and unusual device names. They are now removed, and an anonymous report needs a new or empty folder. If you shared a full folder made with an earlier beta, this affects that copy. Pages made with **Save a copy** did not keep the connection times.
 

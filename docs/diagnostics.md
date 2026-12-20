@@ -17,7 +17,7 @@ Start with the headline in `index.html` or **Overview** in the app. Both give pr
 to repeated interruptions on the same device or one lasting at least one second.
 Among those, the longest comes first. Choose **Show on timeline** to find it.
 
-Choose **Details > Show what happened**. The replay row shows the
+Choose **Details > Show what happened** (in the app, open **More detail** first). The replay row shows the
 longest completed interruption, which can be on another tracker. For example,
 two quarter-second drops on one foot can lead the overview while a single
 three-quarter-second drop on the other foot appears in Details.

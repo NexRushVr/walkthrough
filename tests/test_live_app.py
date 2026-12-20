@@ -247,6 +247,7 @@ def live_window(tmp_path, width=1200, height=735, scale=1):
         io.fonts.get_tex_data_as_rgba32()
 
         def render():
+            app.expanded.add("Live overlay")
             imgui.new_frame()
             app.render(title)
             imgui.render()

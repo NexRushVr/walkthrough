@@ -9,7 +9,7 @@ Open the [Walkthrough desktop app](../README.md#desktop-app-optional) and choose
 ## Step by step: add it to OBS
 
 1. Start SteamVR with openhouse. Turn on your trackers. For a demo, skip this step.
-2. In **Live overlay**, press **Start (live)** or **Start demo**. Wait for **LIVE** or **Demo**. Pick your layout and press **Copy OBS address**. Leave Walkthrough running.
+2. In **Live overlay**, press **Start (live)** or **Start demo**. Wait for **LIVE** or **Demo**. Pick your layout under **More detail** and press **Copy OBS address**. Leave Walkthrough running.
 3. In an OBS test scene, choose **Sources > + > Browser > Create new**. Name it **Room tracking**.
 4. Untick **Local file**. Paste the copied address into **URL**.
 5. Set **Width** and **Height** to match the layout.
@@ -28,11 +28,13 @@ Open the [Walkthrough desktop app](../README.md#desktop-app-optional) and choose
 
 ## Check your tracker names
 
-**Find body parts from how trackers are worn** starts on. The overlay uses SteamVR roles until it recognizes a part. It can keep the last name through a brief interruption.
+Under **More detail**, **Find body parts from how trackers are worn** starts on. The overlay uses SteamVR roles until it recognizes a part. It can keep the last name through a brief interruption.
 
 Face forward, uncross your feet and hold a controller out to each side. Move your head slightly. If a name looks wrong, turn the option off and back on to retry. Lift each foot to check. Walkthrough saves your choice. Leaving it off relies on correct SteamVR roles.
 
 ## Match your camera
+
+Open **More detail** for these settings.
 
 - **Layout** places the panel at the bottom right for Corner or across the bottom for Vertical. If you change layouts, update the Browser source dimensions in OBS too.
 - **Rotate panel** turns everything, including text. For a sideways phone camera in a landscape scene, keep Corner at 1920 x 1080. Try 90 or 270 degrees. The panel stays in the corner. Leave OBS rotation at zero.
@@ -52,7 +54,7 @@ The leg lines estimate joint positions. After you move a strap, press **Recalibr
 - **Blank page.** Start the overlay first, then refresh the Browser source once. Check the URL, source visibility and source order.
 - **OFFLINE or Waiting for openhouse.** Check that SteamVR is running with openhouse and its local telemetry is enabled. Walkthrough retries automatically. **Paused** means the data stopped after tracking had started.
 - **Port busy.** Only one overlay can use the address. Check for another app or command window already serving the page. Stop your previous copy before starting a new one.
-- **Moved your setup or changed the floor?** Use **Forget saved floor**. While tracking live, press this button (**Forget floor** in a narrow window) to delete the old fit. Then stand still with both feet flat on the new floor.
+- **Moved your setup or changed the floor?** Open **More detail** and use **Forget saved floor**. While tracking live, press this button (**Forget floor** in a narrow window) to delete the old fit. Then stand still with both feet flat on the new floor.
 - **Numbered trackers or a standing prompt that stays up.** Check your SteamVR tracker assignments. Restart the overlay after changing them. The floor fit needs the head, waist, both knees and both feet tracking steadily. Unassigned devices can still appear as Tracker 1, Tracker 2 and so on.
 - **Timing.** Record a short test with a knee lift or a kick. Play it back beside the game capture. Check the start of the movement and when your foot lands before you stream. The fast knee mode below reduces smoothing delay. Smooth adds delay to steady the lines.
 

@@ -394,6 +394,12 @@ def _action(label, short, *, join=False):
 
 
 def draw(app):
+    if app.brief or _status(app):  # The card already shows the state with its buttons.
+        _setup(app)
+
+
+def _status(app):
+    """State, start and stop. Returns whether the settings below still match that state."""
     from imgui_bundle import imgui
     from . import theme
 
@@ -431,11 +437,11 @@ def draw(app):
             imgui.same_line()
             imgui.text_wrapped(details)
     if overlay.stopper is not None:
-        return
+        return False
     if overlay.child:
         if imgui.button("Stop"):
             overlay.request_stop()
-            return
+            return False
         imgui.begin_disabled(not ready)
         if _action("Recalibrate floor", "Recalibrate", join=True):
             overlay.recalibrate()
@@ -452,7 +458,7 @@ def draw(app):
             overlay.start(demo=True)
         imgui.end_disabled()
     if overlay.status["state"] != state:
-        return
+        return False
     if compact and details:
         imgui.text_wrapped(details)
     if overlay.notice:
@@ -470,6 +476,21 @@ def draw(app):
             imgui.text_wrapped("Floor fitted. Lift a knee to check the preview.")
     if compact:
         imgui.text_wrapped(intro)
+    return True
+
+
+def _setup(app):
+    from imgui_bundle import imgui
+    from . import theme
+
+    overlay = app.overlay
+    state = overlay.status["state"]
+    ready = state in ("LIVE", "Demo", "Waiting for openhouse", "Paused")
+    if app.brief and overlay.child and overlay.stopper is None:
+        imgui.begin_disabled(not ready or state == "Demo")
+        if _action("Forget saved floor", "Forget floor"):
+            overlay.forget_floor()
+        imgui.end_disabled()
     imgui.spacing()
     imgui.separator_text("Panel settings")
     _controls(overlay)

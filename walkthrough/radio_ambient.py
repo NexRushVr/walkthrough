@@ -153,9 +153,9 @@ def _intervals(events, minutes, anonymous, morning, evening):
     return columns, lambda when: (when - starts[0]) // step, dict(bin_minutes=size, trimmed=trimmed)
 
 
-def _highlight(chart):
+def strongest_rise(chart):
     """Prefer sustained changes supported by several scans. Never bridge a blank column."""
-    columns, runs = chart['columns'], defaultdict(list)
+    runs = defaultdict(list)
     peak = None
     counts = chart['measured']
     supported = any(count >= MIN_SCANS for count in counts)
@@ -172,6 +172,21 @@ def _highlight(chart):
             elif start is not None:
                 runs[start, i].append(freq)
                 start = None
+    if not runs:
+        return supported, peak, None
+    start, end = max(runs, key=lambda pair: (pair[1] - pair[0], len(runs[pair])))
+    freqs = runs[start, end]
+    low = high = freqs[0]
+    for freq in freqs[1:]:
+        if freq != high + 5:
+            break
+        high = freq
+    return supported, peak, (start, end, low, high)
+
+
+def _highlight(chart):
+    columns, counts = chart['columns'], chart['measured']
+    supported, peak, rise = strongest_rise(chart)
     if peak is None:
         return 'No scan readings for this receiver in the displayed period.'
     note = ''
@@ -180,19 +195,13 @@ def _highlight(chart):
     elif any(0 < count < MIN_SCANS for count in counts):
         note = (f' Columns with fewer than {MIN_SCANS} scans still contribute to the baseline. '
                 'Only highlight selection excludes them.')
-    if not runs:
+    if rise is None:
         value, freq, col = peak
         if value <= 0:
             return 'No rise above the channel baseline stood out.' + note
         return (f'The largest rise was {value:+.1f} dB at {freq} MHz ({columns[col]}). '
                 f'No rise reached +{RISE_DB} dB.' + note)
-    start, end = max(runs, key=lambda pair: (pair[1] - pair[0], len(runs[pair])))
-    freqs = runs[start, end]
-    low = high = freqs[0]
-    for freq in freqs[1:]:
-        if freq != high + 5:
-            break
-        high = freq
+    start, end, low, high = rise
     band = f'Channel {low} MHz was' if low == high else f'Channels {low}-{high} MHz were'
     if chart.get('periods'):
         span = columns[start] if start == end - 1 else f'{columns[start]} through {columns[end - 1]}'

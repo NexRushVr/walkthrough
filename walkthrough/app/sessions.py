@@ -641,10 +641,11 @@ def draw(app):
         tips.text('Private sessions are hidden in anonymous mode.')
         return
     panel = _panel(app)
-    theme.heading('Did my change help?', theme.emphasis(True))
+    if not app.brief:
+        theme.heading('Did my change help?', theme.emphasis(True))
     imgui.begin_disabled(app.busy or app.dialog is not None)
     try:
-        if len(panel.links) < 2:
+        if len(panel.links) < 2 and not app.brief:
             tips.text('Record the same routine twice for at least a minute each. Change one thing between recordings.')
             tips.text('Open each recording, then come back here to add it. Or open a library you already have.')
         if _can_save(app):
@@ -652,6 +653,7 @@ def draw(app):
                 save_open(app)
             theme.continue_row('Check placements', button=True)
             if tips.button('Check placements'):
+                app.expanded.add('Body')
                 app.navigate('Body')
             theme.continue_row('Open another recording', button=True)
             if tips.button('Open another recording'):

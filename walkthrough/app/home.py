@@ -29,7 +29,8 @@ def parent(tab):
 
 
 def title(tab):
-    root = parent(tab)
+    # These two answer their own question, with the neighbouring views under More detail.
+    root = tab if tab in ('Reflections', 'Radio over time') else parent(tab)
     return LABELS.get(root, root)
 
 
@@ -102,11 +103,16 @@ def _width(text, font):
     return width
 
 
-def badge(draw, rating, x, y, *, right=False, small=False):
+def badge_width(rating, label='', *, small=False):
+    font = imgui.get_font() if small or rating == v.UNKNOWN else theme.emphasis()
+    return _width(label or rating, font) + (26 if small else 50) * theme.scale()
+
+
+def badge(draw, rating, x, y, *, right=False, small=False, label=''):
     k = theme.scale()
     font = imgui.get_font() if small or rating == v.UNKNOWN else theme.emphasis()
     color = IM_COL32(*RATINGS[rating], 255)
-    width = _width(rating, font) + (26 if small else 50) * k
+    width = badge_width(rating, label, small=small)
     if right:
         x -= width
     r = (7 if small else 10) * k
@@ -129,7 +135,7 @@ def badge(draw, rating, x, y, *, right=False, small=False):
             draw.add_polyline([(x-r*.6, y), (x-r*.18, y+r*.45), (x+r*.58, y-r*.45)], dark, 0, 2*k)
         else:
             draw.add_line((x-r*.5, y), (x+r*.5, y), dark, 2*k)
-    draw.add_text(font, font.font_size, (x+r+7*k, y-font.font_size/2), INK if small else color, rating)
+    draw.add_text(font, font.font_size, (x+r+7*k, y-font.font_size/2), INK if small else color, label or rating)
     return width
 
 
