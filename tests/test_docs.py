@@ -22,11 +22,11 @@ def test_documented_app_controls():
     for source in (ROOT / 'walkthrough/app').glob('*.py'):
         controls = re.findall(r"(?:button|combo|header)\(f?'([^'#]+)", source.read_text(encoding='utf-8'))
         labels.update(name.split('   /   ')[0] for name in controls)
+    reports = (ROOT / 'docs/reports.md').read_text(encoding='utf-8')
+    for _, title in findings.PAGES:
+        assert f'| {title} |' in reports
     for doc in (ROOT / 'README.md', *(ROOT / 'docs').glob('*.md')):
         text = doc.read_text(encoding='utf-8')
-        if doc.name == 'README.md':
-            for _, title in findings.PAGES:
-                assert f'| {title} |' in text
         for path in re.findall(r'\*\*([^*\n]+ > [^*\n]+)\*\*', text):
             first, *rest = path.split(' > ')
             if first in labels:

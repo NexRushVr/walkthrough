@@ -85,14 +85,16 @@ def test_extra_needed_only_for_mcp(monkeypatch, capsys):
     monkeypatch.setitem(sys.modules, 'walkthrough.mcp_server', None)
     assert cli.main(['mcp']) == 1
     base = Path(__file__).parents[1]
-    docs = [(base / name).read_text(encoding='utf8') for name in ('README.md', 'docs/mcp.md', 'docs/ai-prompts.md')]
-    for text in [capsys.readouterr().err, *docs]:
+    docs = [(base / name).read_text(encoding='utf8') for name in ('docs/mcp.md', 'docs/ai-prompts.md')]
+    message = capsys.readouterr().err
+    for text in [message, *docs]:
         assert 'python -m pip install ".[mcp]"' in text
+    # The package called walkthrough on PyPI is unrelated, so no page may suggest installing it by name.
+    for text in [message, *(page.read_text(encoding='utf8')
+                                 for page in (base / 'README.md', *(base / 'docs').glob('*.md')))]:
         assert not re.search(r'pip install [\'"]?walkthrough(?:\[mcp\])?(?![\w\[]| @ git\+)', text)
-    assert re.search(r'python -m pip install "walkthrough\[mcp\] @ git\+https://github\.com/[^/"]+/walkthrough"', docs[1])
-    for text in docs[:2]:
-        assert not re.search(r'(?i)bookmark|\bnotes?\b|include_notes|add_note', text.split('## Connect an AI')[-1]
-                             .split('## Keep and compare')[0])
+    assert re.search(r'python -m pip install "walkthrough\[mcp\] @ git\+https://github\.com/[^/"]+/walkthrough"', docs[0])
+    assert not re.search(r'(?i)bookmark|\bnotes?\b|include_notes|add_note', docs[0])
 
 
 def test_trim_exposes_actual_bounds_and_parity(timeline_recording, tmp_path):

@@ -1,6 +1,6 @@
 # Prompts for AI tools
 
-Use the [Walkthrough index](../README.md#run-one-report) first. For a bad moment, start with **P09**. Use **P10** if the laser timing looks unusual or **P06** before sharing anything. Each prompt covers a question that still needs interpretation or extra inputs. As Walkthrough takes over a check, use its page for the calculation.
+Use the [Walkthrough index](command-line.md#run-one-report) first. For a bad moment, start with **P09**. Use **P10** if the laser timing looks unusual or **P06** before sharing anything. Each prompt covers a question that still needs interpretation or extra inputs. As Walkthrough takes over a check, use its page for the calculation.
 
 - [Library and sharing](#library-and-sharing) covers P01 through P08.
 - [Diagnosis and next experiments](#diagnosis-and-next-experiments) covers P09 through P15.
@@ -84,7 +84,7 @@ Which suggested clip best matches what I saw? Point to the evidence, flag any ti
 
 - **Inputs** — Proposed file list, reviewed HTML, JSON, screenshots and media transcripts.
 - **Expected output** — Possible leak locations, unreviewed material and a minimal issue draft.
-- **Status** — partly: see [Before you share a report](../README.md#before-you-share-a-report)
+- **Status** — partly: see [Before you share a report](reports.md#before-you-share-a-report)
 
 ```text
 Inspect the proposed share folder manifest, anonymized pages, embedded data, JSON, screenshots and any media transcripts. Report file and field locations of possible ID, path, room, voice, motion or timestamp leaks without repeating them. List uninspected items, exclude raw data and scratch, and draft a minimal text issue for my review.
@@ -104,7 +104,7 @@ Using the supplied inventory of sizes, hashes, file types, links, pins and verif
 
 - **Inputs** — Closed-file list, completed report hashes, errors and a space budget.
 - **Expected output** — A resumable queue, peak space estimate and exception summary.
-- **Status** — [`catalog list` and `catalog disk`](sessions.md) identify linked reports and copies. [Run one report](../README.md#run-one-report) checks space. Queue planning remains manual.
+- **Status** — [`catalog list` and `catalog disk`](sessions.md) identify linked reports and copies. [Run one report](command-line.md#run-one-report) checks space. Queue planning remains manual.
 
 ```text
 Given a closed-file manifest, report hashes, run errors and free-space budget, plan a resumable report queue. Skip growing, already processed or unpaired inputs. Return estimated peak disk use, failures needing attention and a nightly summary of comparable losses by role. Do not start jobs.
@@ -146,7 +146,7 @@ Given matched still and movement pose CSVs with repeat labels, compare valid tim
 
 - **Inputs** — Confirmed roles, coverage, aligned paths and grids, allowed mounts.
 - **Expected output** — A well-sampled weak area, two options and a rollback test.
-- **Status** — partly: see [Base-station coverage and 3D room](../README.md#what-the-pages-show)
+- **Status** — partly: see [Base-station coverage and 3D room](reports.md#what-the-pages-show)
 
 ```text
 From confirmed roles, coverage, paths, aligned grid data and allowed mount sketches, find the best sampled weak area by dwell and station count. Separate measured from modeled sight lines and unknown cells. Rank one re-aim and one alternate mount, note load trade-offs and give a baseline/change/rollback test. No invented gains or exact coordinates in the summary.
@@ -156,7 +156,7 @@ From confirmed roles, coverage, paths, aligned grid data and allowed mount sketc
 
 - **Inputs** — Loss bins, wired and wireless host gaps, link logs, boundaries and activity markers.
 - **Expected output** — An exception timeline with overlaps and limits on the host-stall claim.
-- **Status** — partly: see [Wireless details](../README.md#what-the-pages-show)
+- **Status** — partly: see [Wireless details](reports.md#what-the-pages-show)
 
 ```text
 Given loss bins, wired and wireless host gaps, sync/link/repeater logs, part boundaries and activity marks, test common stalls against one weak link. Compare matched time, place, load and heading. Return a timeline of exceptions with overlap counts. Do not diagnose a host stall from wireless data alone.
@@ -176,7 +176,7 @@ From the group sidecar, role mapping and marked log, compare member, carrier and
 
 - **Inputs** — Copied channel logs, location blocks and watch summaries.
 - **Expected output** — Matched signal and loss evidence plus one supported experiment.
-- **Status** — partly: see [Wireless details](../README.md#what-the-pages-show) for receiver summaries
+- **Status** — partly: see [Wireless details](reports.md#what-the-pages-show) for receiver summaries
 
 ```text
 Using copied receiver channel logs, spot blocks and watch summaries, deduplicate overlapping readings. Distinguish poll failures from missing motion samples. Show day/evening exposure, off periods, relay use, two-way signal and peer comparisons. Recommend one controlled spot or channel test only if supported. No settings output or changes.
@@ -238,7 +238,7 @@ Read the supplied optical channel list, period table, spare inventory and statio
 
 - **Inputs** — Room fingerprints, timed role grids and coverage flags.
 - **Expected output** — Ranked cells with exposure and explicit unsampled or excluded areas.
-- **Status** — partly: see [3D room and coverage](../README.md#what-the-pages-show) for single-session maps
+- **Status** — partly: see [3D room and coverage](reports.md#what-the-pages-show) for single-session maps
 
 ```text
 Given room fingerprints, timed role grids and coverage flags, exclude unaligned sessions and overlapping slices. Compare loss starts per occupied minute, time with fewer than two stations and unplaced time. Return ranked cells with exposure, plus unsampled areas. If only path previews exist, explain what cannot be measured.

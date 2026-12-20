@@ -180,7 +180,7 @@ def test_run_warns_once_only_for_newer_saved_room(run_cli, tmp_path, monkeypatch
     lines = capsys.readouterr().err.splitlines()
     assert 'Replaying recording (normal speed)' in lines
     assert lines.count(warning) == int(warn)
-    assert warning in (Path(__file__).resolve().parents[1] / 'README.md').read_text(encoding='ascii')
+    assert warning in (Path(__file__).resolve().parents[1] / 'docs/recordings-and-replay.md').read_text(encoding='ascii')
 
 
 def test_run_result_carries_room_note(run_cli, tmp_path, monkeypatch):
@@ -403,7 +403,7 @@ def test_source_checkout_commands():
 
 
 def test_readme_room_check_claims_only_what_preflight_checks(run_cli, tmp_path):
-    # Preflight reads the room map as JSON. A readable map from another room still passes, so the README
+    # Preflight reads the room map as JSON. A readable map from another room still passes, so the guide
     # must not promise a match.
     run, recording, _ = run_cli
     room = recording.parent / 'roommap.json'
@@ -411,8 +411,8 @@ def test_readme_room_check_claims_only_what_preflight_checks(run_cli, tmp_path):
     data['rooms'][0]['bases'][0]['pose']['position'] = [3, 2, 1]  # the base somewhere else entirely
     room.write_text(json.dumps(data), encoding='utf-8')
     assert run(tmp_path / 'report') == 0
-    readme = (Path(__file__).resolve().parents[1] / 'README.md').read_text(encoding='ascii')
-    quick = readme.split('## Try the synthetic demo')[0]
+    guide = (Path(__file__).resolve().parents[1] / 'docs/command-line.md').read_text(encoding='ascii')
+    quick = guide.split('## Try the synthetic demo')[0]
     assert 'cannot tell whether a room map matches the recording' in quick
 
 

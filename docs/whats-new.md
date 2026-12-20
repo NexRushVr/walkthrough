@@ -1,0 +1,39 @@
+# What's new
+
+## Beta 6 (0.2.0b6)
+
+- Each page opens with one answer, one picture and one next step: the body part that lost tracking, the gap on a timeline or the base station to check. All measurements and settings are under **More detail**.
+- **Home** shows the main finding first, with a rating for each part of your tracking. **Try the demo** needs no headset, and **Help & glossary** explains the terms.
+- **Did my change help?** compares a recording from before and after a change. It only says better or worse when the two recordings can be compared fairly.
+- Save which tracker you wore where, privately on your PC, and rebuild the report with it.
+- Open a recording again much faster with a saved analysis. Choose a **Background**, **Normal** or **Fast** replay.
+- **Radio history** shows when channels got noisier, using scans you import.
+- The live overlay can recognize where you wear your trackers after you swap them.
+- Choose the motion delay in **Live overlay** and use less CPU and local traffic when the OBS picture stays still.
+- The app starts quickly with a long radio history, stays responsive during analysis and uses less CPU when idle.
+- Recordings with first-generation base stations set to B and C now open.
+- A tracker that disconnects during a recording is no longer rated Good, and Wireless opens on the tracker its message is about.
+- Privacy fix: full anonymized report folders could keep the date and time when a tracker connected to its receiver, and unusual device names. They are now removed, and an anonymous report needs a new or empty folder. If you shared a full folder made with an earlier beta, this affects that copy. Pages made with **Save a copy** did not keep the connection times.
+
+## Beta 5 (0.2.0b5)
+
+- Process recordings faster: Walkthrough decodes the recording while lhtool replays it, so reports are ready seconds after the replay ends instead of minutes.
+- Keep a private **radio history** from your openhouse logs and see sync and coverage per receiver and channel over days.
+- Check that the lhtool you pick matches the build of your side-loaded openhouse driver, and say so when it cannot tell.
+- Keep the desktop app open when a tab or a job fails, with a short status message and local details for troubleshooting.
+- Give the app its own taskbar icon, and add **Create Start menu shortcut** in About.
+- Many fixes: shared copies are rebuilt only from allowed fields and refuse pages from another run, safer cleanup of report windows, clearer radio and driver-match notes, and no console window from any child process.
+
+## Beta 4 (0.2.0b4)
+
+- Add a [live tracking panel to OBS](live-overlay.md) in the new **Live overlay** tab. Turn it for sideways cameras and hide base stations you have not seen this session.
+- Pick an `lhtool.exe` at least as new as the recording when several are found, name the version used in every check and failure, and remember the tool you choose in the app. Versions ending in `-dirty` are read as modified builds.
+- Keep console windows hidden when the desktop app runs lhtool and other tools.
+- Make temporary folders private to your account and remove them without following links or junctions.
+
+## Beta 3 (0.2.0b3)
+
+- Video exports check for changes to input files before saving the results.
+- The overlay guide saves marks in one step. If another tab saved newer marks, choose **Reload** to see them.
+- Walkthrough keeps raw lhtool output out of error messages. If lhtool reports it cannot open the capture, Walkthrough suggests a newer version. Use `--keep-scratch` to retain the private logs.
+- Replay warns you if your saved room file is newer than the recording.

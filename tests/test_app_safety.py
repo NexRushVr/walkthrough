@@ -397,13 +397,16 @@ def test_log_limits_and_unavailable_disk(app, monkeypatch):
 
 
 def test_desktop_install_steps():
-    readme = (Path(__file__).parents[1] / 'README.md').read_text(encoding='ascii')
-    quick = readme.split('## Try the synthetic demo')[0]
-    desktop = readme.split('## Desktop app (optional)')[1]
+    root = Path(__file__).parents[1]
+    readme, command, desktop = ((root / page).read_text(encoding='ascii')
+                                for page in ('README.md', 'docs/command-line.md', 'docs/desktop-app.md'))
+    quick = command.split('## Try the synthetic demo')[0]
     for section in (quick, desktop):
         assert '64-bit Python 3.12' in section and '3.10 to 3.12' in section
     assert '3.10 or later' in quick
-    assert 'py -3.12 -m pip install ".[app]"' in desktop and 'py -3.12 -m walkthrough.app' in desktop
+    for page in (readme, desktop):
+        assert '64-bit Python 3.12' in page
+        assert 'py -3.12 -m pip install ".[app]"' in page and 'py -3.12 -m walkthrough.app' in page
 
 
 @pytest.mark.parametrize('module', ['imgui_bundle', 'glfw', 'OpenGL', 'PIL', 'websocket', 'numpy'])

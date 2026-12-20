@@ -56,4 +56,4 @@ When you film clips, set **Clones > Settings > Indicator** to **Off**, or your o
 2. Turn Record Session off afterwards. openhouse saves the recording and a bug-report zip in `Documents\openhouse reports`.
 3. Run Walkthrough on the zip to see coverage, wireless loss and body roles for that dance.
 
-Before you share a recording, read [Before you share a report](../README.md#before-you-share-a-report). A raw recording shows your room and how you move.
+Before you share a recording, read [Before you share a report](reports.md#before-you-share-a-report). A raw recording shows your room and how you move.

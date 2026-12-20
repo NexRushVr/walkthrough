@@ -17,6 +17,8 @@ has synthetic measurements and no underlying recording to cut.
 
 ## Cut a recording
 
+Use a clip number from the report or a range in seconds from the start of the recording.
+
 ```text
 python -m walkthrough trim report.zip --clip 1 --out problem.zip
 python -m walkthrough run report.zip --pre-roll 30 --post-roll 8 --out longer-review
@@ -27,7 +29,7 @@ python -m walkthrough trim report.zip --active-only --out active-clips
 
 - Replace `report.zip` with your original report zip or loose `.lhraw` or `.lhraw.gz`.
   Supply the matching room with `--room` for a loose recording if it is not beside the file.
-  Otherwise the same saved-room fallback as [run](../README.md#use-your-own-session) applies.
+  Otherwise the same saved-room fallback as [run](recordings-and-replay.md#use-your-own-session) applies.
   An embedded room takes precedence for a zip.
 - **Clip number** starts at 1. Use the same input, replay build, room and buffers as
   the report. Selection recomputes the list. Changing buffers can merge clips and
@@ -64,6 +66,11 @@ warm-up, then from the recording start. It stops at the first match or when
 there is no earlier data. The visible range stays fixed, even for a one-second
 active segment. Warm-up never affects merging, ranking or clip numbers.
 The command and desktop app report how much earlier data the zip contains.
+
+Walkthrough can reuse the original session trace. It checks each physical cut against that
+reference, reusing a previous cut replay only for matching input and options. Video previews
+and exports from the same footage share one unsmoothed replay window across cuts. Changing
+the solver window or smoothing requires a separate replay.
 
 A **PASS** requires equal sample counts and device sets at each replay tick, the same
 states and validity flags in order (including every transition), and at least one

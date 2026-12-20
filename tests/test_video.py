@@ -61,10 +61,9 @@ def test_beta_release_and_guided_video_instructions():
     root = Path(__file__).resolve().parents[1]
     project = (root/'pyproject.toml').read_text(encoding='ascii')
     assert 'version = "0.2.0b6"' in project.split('[project]')[1].split('[project.optional-dependencies]')[0]
-    readme = (root/'README.md').read_text(encoding='ascii').split('## Make a tracking video (beta)')[1]
     docs = (root/'docs/video.md').read_text(encoding='ascii')
     steps = docs.split('## Guided overlay (beta)')[1].split('\n## ')[0]
-    assert '--style overlay --guided' in readme.split('\n## ')[0] and 'fixed camera' in steps
+    assert '--style overlay --guided' in steps and 'fixed camera' in steps
     assert all(f'{i}. **{name}**' in steps for i, name in enumerate(('Sync', 'Landmarks', 'Check', 'Approve'), 1))
     assert '.scratch-' in docs and '--keep-scratch' in docs and 'Keep the output folder private' in docs
 

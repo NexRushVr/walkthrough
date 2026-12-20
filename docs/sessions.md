@@ -22,7 +22,7 @@ The cards rate tracking and wireless for the whole recording. The comparison sho
 
 ## Start a catalog
 
-Run the examples from the Walkthrough source folder. Substitute your own filenames. Leave out `--report` if you have yet to [build a report](../README.md#run-one-report).
+Run the examples from the Walkthrough source folder. Substitute your own filenames. Leave out `--report` if you have yet to [build a report](command-line.md#run-one-report).
 
 ```powershell
 python -m walkthrough catalog add captures\baseline.zip --report check-01 --catalog library

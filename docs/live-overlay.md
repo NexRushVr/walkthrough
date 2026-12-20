@@ -2,7 +2,7 @@
 
 Put a small view of your tracking over your game or camera. The area outside the panel is transparent. You need one OBS Browser source. You can leave your game and camera sources as they are.
 
-Open the [Walkthrough desktop app](../README.md#desktop-app-optional) and choose **Live overlay**. You can start here without opening a recording.
+Open the [Walkthrough desktop app](desktop-app.md) and choose **Live overlay**. You can start here without opening a recording.
 
 **Try it first.** Press **Start demo (no trackers needed)** and wait for **Demo**. Press **Open preview in browser**. You should see a walking figure marked DEMO. The walk is synthetic. It uses no VR hardware and leaves your floor calibration alone. Press **Stop** before you start live tracking.
 
@@ -41,6 +41,8 @@ Open **More detail** for these settings.
 - **View turn** turns just the room in 15-degree steps. Start at zero and move the slider until the figure faces the same way as in your camera.
 - **Hide base stations not seen this session** starts on. A placed station appears once openhouse reports seeing it or sends positive coverage during this overlay run. A disconnect keeps that history. A new overlay or a change in room ID or epoch clears it. Openhouse reports a station as seen for the whole SteamVR session, so a station that was on earlier stays shown until SteamVR restarts. The toggle hides leftover stations that never came on. Untick the box to see up to 32 placed stations.
 
+- **Motion** adjusts the delay while the overlay runs. **Balanced** (the default) adds 26 ms. **Fast** adds no delay but can look jittery. **Smooth** gives the steadiest picture and runs about 50 ms behind. Walkthrough remembers your choice.
+
 Use the window that started the overlay to change it live. Other windows can save defaults for next time without changing the picture on air.
 
 ## Read the panel
@@ -51,6 +53,7 @@ The leg lines estimate joint positions. After you move a strap, press **Recalibr
 
 ## If something looks wrong
 
+- **Just updated Walkthrough?** Click the Browser source's Refresh button once in OBS.
 - **Blank page.** Start the overlay first, then refresh the Browser source once. Check the URL, source visibility and source order.
 - **OFFLINE or Waiting for openhouse.** Check that SteamVR is running with openhouse and its local telemetry is enabled. Walkthrough retries automatically. **Paused** means the data stopped after tracking had started.
 - **Port busy.** Only one overlay can use the address. Check for another app or command window already serving the page. Stop your previous copy before starting a new one.

@@ -667,9 +667,8 @@ def test_detection_checkbox_applies_and_saves(overlay, tmp_path, monkeypatch):
         assert any("Face forward" in line and len(line) < 60 for line in hints)
 
 
-@pytest.mark.parametrize("page", ["README.md", "docs/live-overlay.md"])
-def test_tracker_instructions_explain_how_to_retry(page):
-    guide = (Path(__file__).resolve().parents[1] / page).read_text(encoding="utf-8").lower()
+def test_tracker_instructions_explain_how_to_retry():
+    guide = (Path(__file__).resolve().parents[1] / "docs/live-overlay.md").read_text(encoding="utf-8").lower()
     assert "off and back on" in guide and "lift each foot" in guide
 
 

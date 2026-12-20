@@ -32,8 +32,8 @@ def test_first_report_placement_link(run_cli, tmp_path):
     assert run(out) == 0
     page = (out / 'index.html').read_text(encoding='utf-8')
     assert 'Good</span>' in page
-    readme = (Path(__file__).resolve().parents[1] / 'README.md').read_text(encoding='utf-8')
-    step = next(line for line in readme.splitlines() if 'check-01\\index.html' in line)
+    guide = (Path(__file__).resolve().parents[1] / 'docs/command-line.md').read_text(encoding='utf-8')
+    step = next(line for line in guide.splitlines() if 'check-01\\index.html' in line)
     link, = re.findall(r'\*\*([^*]*placement)\*\*', step)
     assert f'href="body_roles.html">{link}</a>' in page
 

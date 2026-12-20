@@ -242,4 +242,4 @@ choose **Reload** to load them and discard unsaved edits in this tab.
 The link works only while the guide is running. Share only the video you
 have checked.
 
-Your video shows your room layout and movements. It includes the first OBS audio track by default, including your voice and any other voices on that track. Listen to it and check what appears on screen. Keep raw recordings, bug-report zips and any retained scratch files private. See [Before you share a report](../README.md#before-you-share-a-report) for the separate report privacy controls.
+Your video shows your room layout and movements. It includes the first OBS audio track by default, including your voice and any other voices on that track. Listen to it and check what appears on screen. Keep raw recordings, bug-report zips and any retained scratch files private. See [Before you share a report](reports.md#before-you-share-a-report) for the separate report privacy controls.

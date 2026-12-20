@@ -1,6 +1,6 @@
 # Read the session diagnostics
 
-[Run Walkthrough](../README.md#run-one-report) on a report zip with a recording.
+[Run Walkthrough](command-line.md#run-one-report) on a report zip with a recording.
 Open `index.html` and start with a finding. Follow the page links to check the counts.
 A log can cover a longer session than the recording. The replay reconstructs tracking
 from the recording and the supplied room map. It cannot tell you exactly what a game saw.
