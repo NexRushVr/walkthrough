@@ -69,7 +69,7 @@ def test_home_results_above_fold(app, demo, widgets, monkeypatch):
         render()
         assert not app.draw_failures
         assert widgets['##Tracking'][3] < 635
-        assert widgets[home.HELP][3] < 635
+        assert widgets[home.HELP][3] < 720  # pinned at the bottom of the window
         assert 'Demo recording' in widgets
         assert widgets[app.data.cards['Tracking'].headline][1] < widgets['##Tracking'][1]
         assert widgets['Show on timeline'][3] < widgets['##Tracking'][1]

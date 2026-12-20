@@ -221,6 +221,7 @@ class App:
         self.reflections = None
         self.tab = 'Home'
         self.advanced = False
+        self._sidebar_tab = None
         self.expanded = set()  # pages with More detail open
         self.brief = False  # the page is drawn below its card
         self.guide = None  # a repeat test to show unfolded
@@ -978,13 +979,6 @@ class App:
         from . import theme, tips
 
         style = imgui.get_style()
-        if self.room_check or self.previous_failure:
-            imgui.push_text_wrap_pos(0.)
-            imgui.text_unformatted(self.room_check or self.previous_failure)
-            imgui.pop_text_wrap_pos()
-        if self.room_check and not self.busy and self.dialog is None:
-            if imgui.button('Start next recording'):
-                self._start_queued()
         # Reserve space for each wrapped warning outside the page and transient job messages.
         warnings = []
         if self.tab == 'Home' and self.data and self.data.cards['Tracking'].warning:
@@ -1003,11 +997,6 @@ class App:
                                 'before judging coverage.')
         status = not warnings or self.busy or self.error or self.status not in (
             'Ready', 'Reports ready', self.result.room_note)
-        reserved = imgui.get_frame_height_with_spacing() + 6 if status else 0
-        for message in warnings:
-            lines = imgui.calc_text_size(message, wrap_width=imgui.get_content_region_avail().x)
-            reserved += lines.y + 2 * style.item_spacing.y + 1
-        height = imgui.get_content_region_avail().y - reserved
         mark_size = imgui.get_font_size() * 2
         imgui.push_font(title_font)
         title_width = imgui.calc_text_size('Walkthrough').x
@@ -1016,17 +1005,33 @@ class App:
                             mark_size + title_width + style.item_spacing.x + 2 * style.window_padding.x + 4)
         page_width = (imgui.get_content_region_avail().x - sidebar_width - style.item_spacing.x
                       - 2 * style.window_padding.x - style.scrollbar_size)
+        beside = False
         if page_width < 16 * imgui.get_font_size() and self.draw_failures.get('sidebar', 0) < 2:
             # Leave the full width for controls in small windows at high DPI.
+            self._banner()
             about = self._region('sidebar', self._sidebar, title_font, mark_size, None)
-            height = imgui.get_content_region_avail().y - reserved
         else:
             if self.draw_failures.get('sidebar', 0) >= 2:
                 imgui.set_next_window_scroll((0, 0))
-            imgui.begin_child('sidebar', (sidebar_width, height), imgui.ChildFlags_.border)
-            about = self._region('sidebar', self._sidebar, title_font, mark_size, height)
+            # The whole window height, so the warnings and status of one page cannot move the sidebar.
+            full = imgui.get_content_region_avail().y
+            imgui.begin_child('sidebar', (sidebar_width, full), imgui.ChildFlags_.border, imgui.WindowFlags_.no_scrollbar)
+            about = self._region('sidebar', self._sidebar, title_font, mark_size, full)
             imgui.end_child()
             imgui.same_line()
+            # Its own window, so a failed page or status line is unwound without touching the sidebar.
+            # Flattened, so the arrow keys and Tab still cross from the sidebar to the page.
+            imgui.begin_child('beside-sidebar', (0, 0), imgui.ChildFlags_.nav_flattened,
+                              imgui.WindowFlags_.no_background | imgui.WindowFlags_.no_scrollbar
+                              | imgui.WindowFlags_.no_scroll_with_mouse)
+            beside = True
+            self._banner()
+        reserved = imgui.get_frame_height_with_spacing() + style.item_spacing.y if status else 0
+        # Measured here, where the width is the one the warnings are drawn in.
+        for message in warnings:
+            lines = imgui.calc_text_size(message, wrap_width=imgui.get_content_region_avail().x)
+            reserved += lines.y + 2 * style.item_spacing.y + 1
+        height = imgui.get_content_region_avail().y - reserved
         if self.reset_scroll:
             imgui.set_next_window_scroll((0, 0))
             self.reset_scroll = False
@@ -1047,7 +1052,20 @@ class App:
             tips.colored(theme.WARN, message)
         if status:
             self._region('status', self._status)
+        if beside:
+            imgui.end_child()
         self._region('about', self._modal, about, title_font)
+
+    def _banner(self):
+        from imgui_bundle import imgui
+
+        if self.room_check or self.previous_failure:
+            imgui.push_text_wrap_pos(0.)
+            imgui.text_unformatted(self.room_check or self.previous_failure)
+            imgui.pop_text_wrap_pos()
+        if self.room_check and not self.busy and self.dialog is None:
+            if imgui.button('Start next recording'):
+                self._start_queued()
 
     def _modal(self, requested, title_font):
         from imgui_bundle import imgui
@@ -1178,50 +1196,77 @@ class App:
         from . import panels, theme
 
         style = imgui.get_style()
+        home = panels.home
+        label = home.current(self.tab)
         if height is None:
-            tabs = list(panels.TABS)
-            labels = [panels.home.LABELS.get(tab, tab) for tab in tabs]
+            tabs = [*home.PRIMARY, *home.ADVANCED, home.HELP]
+            labels = [home.LABELS.get(tab, tab) for tab in tabs]
             space = imgui.calc_text_size('About').x + 2 * style.frame_padding.x + style.item_spacing.x
             imgui.set_next_item_width(max(1, imgui.get_content_region_avail().x - space))
-            changed, page = imgui.combo('##Page', tabs.index(self.tab), labels)
+            changed, page = imgui.combo('##Page', tabs.index(label), labels)
             if changed:
                 self.navigate(tabs[page])
             imgui.same_line()
             return imgui.button('About')
+        arrived, self._sidebar_tab = self._sidebar_tab != self.tab, self.tab
+        if arrived and self.tab in home.ADVANCED:
+            self.advanced = True
         theme.mark(mark_size)
         theme.heading('Walkthrough', title_font)
         imgui.spacing()
         imgui.separator()
         imgui.spacing()
-        short = height < imgui.get_font_size() * 24
-        compact = short or (self.advanced and height < imgui.get_font_size() * 40)
-        if compact:
-            imgui.push_style_var(imgui.StyleVar_.frame_padding, (style.frame_padding.x, theme.scale()))
-        imgui.push_style_var(imgui.StyleVar_.item_spacing, (style.item_spacing.x, 2 if compact else 3))
-        home = panels.home
-        selected = self.tab if self.advanced and self.tab in home.ADVANCED else home.parent(self.tab)
+        # Every row has one size on every page. Only the window's height decides whether the list scrolls, and the
+        # scrollbar has its own place in the right padding so it never takes width from the rows.
+        k = theme.scale()
+        font = imgui.get_font_size()
+        row, gap = round(27 * k), round(2 * k)
+        width = imgui.get_content_region_avail().x
+        gutter = style.window_padding.x - 2
+        muted = imgui.IM_COL32(163, 181, 209, 255)
+        imgui.push_style_var(imgui.StyleVar_.item_spacing, (style.item_spacing.x, gap))
+        imgui.push_style_var(imgui.StyleVar_.scrollbar_size, gutter)
+        footer = 2 * (row + gap) + gap + 1
+        imgui.begin_child('sidebar-rows', (width + gutter, imgui.get_content_region_avail().y - footer - gap),
+                          imgui.ChildFlags_.nav_flattened)
+
+        def show(tab):
+            selected = label == tab
+            if home.navigate(tab, selected, width, row):
+                self.navigate(tab)
+            if selected and arrived:
+                top, bottom = imgui.get_window_pos().y, imgui.get_window_pos().y + imgui.get_window_height()
+                if imgui.get_item_rect_min().y < top or imgui.get_item_rect_max().y > bottom:
+                    imgui.set_scroll_here_y(.5)
+                    self.wake()
+
         for tab in home.PRIMARY:
             if tab in home.GROUPS:
-                imgui.spacing()
-                imgui.text_colored((.64, .71, .82, 1), panels.home.GROUPS[tab])
-            if home.navigate(tab, selected == tab):
-                self.navigate(tab)
-        if short and home.navigate(home.HELP, self.tab == home.HELP):
-            self.navigate(home.HELP)
-        imgui.spacing()
-        if imgui.button(('v' if self.advanced else '>') + '  ADVANCED', (-1, 0)):
+                imgui.dummy((1, gap))
+                imgui.text_colored((.64, .71, .82, 1), home.GROUPS[tab])
+            show(tab)
+        start = imgui.get_cursor_screen_pos()
+        opened = self.advanced
+        pressed = theme.quiet_button(('v' if opened else '>') + '  ADVANCED', not opened and label in home.ADVANCED,
+                                     width, row, muted, 0, 'ADVANCED')
+        theme.chevron(start.x + width - font * .7, start.y + row / 2, font * .5, opened, muted)
+        if pressed:
             self.advanced = not self.advanced
+            if self.advanced:
+                imgui.set_scroll_here_y(0)  # Bring the new rows into view where the list has to scroll.
             self.wake()
         if self.advanced:
             for tab in home.ADVANCED:
-                if home.navigate(tab, self.tab == tab):
-                    self.navigate(tab)
+                show(tab)
+        imgui.end_child()
         imgui.separator()
-        if not short and home.navigate(home.HELP, self.tab == home.HELP):
-            self.navigate(home.HELP)
-        imgui.pop_style_var(2 if compact else 1)
-        imgui.set_cursor_pos_y(max(imgui.get_cursor_pos_y(), height - imgui.get_frame_height_with_spacing() - 9))
-        return imgui.button('About')
+        show(home.HELP)
+        start = imgui.get_cursor_screen_pos()
+        about = theme.quiet_button('About', False, width, row, imgui.IM_COL32(190, 195, 205, 255), font * 2.1)
+        home.icon('About', imgui.get_window_draw_list(), start.x + font, start.y + row / 2, font * .84,
+                  imgui.IM_COL32(190, 195, 205, 255))
+        imgui.pop_style_var(2)
+        return about
 
     def _page(self, title_font):
         from imgui_bundle import imgui

@@ -138,15 +138,12 @@ def heading(label, font):
     tips.hint(label)
 
 
-def navigation(label, selected, icon=None):
-    start = imgui.get_cursor_screen_pos()
+def _row(start, width, height, selected):
+    """Background shared by every sidebar row, for the item just submitted."""
     font = imgui.get_font_size()
-    height = imgui.get_frame_height()
-    width = imgui.get_content_region_avail().x
-    pressed = imgui.invisible_button(label, (max(1, width), height))
-    hovered = imgui.is_item_hovered()
     draw = imgui.get_window_draw_list()
     end = (start.x + width, start.y + height)
+    hovered = imgui.is_item_hovered()
     if selected:
         draw.add_rect_filled(start, end, IM_COL32(110, 168, 255, 48), font * .5)
         draw.add_rect_filled((start.x, start.y + height * .22), (start.x + font * .22, end[1] - height * .22),
@@ -155,6 +152,34 @@ def navigation(label, selected, icon=None):
         draw.add_rect_filled(start, end, IM_COL32(255, 255, 255, 14), font * .5)
     if hovered:
         imgui.set_mouse_cursor(imgui.MouseCursor_.hand)
+
+
+def quiet_button(label, selected, width, height, color, indent, text=None):
+    """A button that looks like the sidebar rows around it. Its text is drawn apart, so a new label cannot move it."""
+    start = imgui.get_cursor_screen_pos()
+    for name in ('button', 'button_hovered', 'button_active', 'text'):
+        imgui.push_style_color(getattr(imgui.Col_, name), (0, 0, 0, 0))
+    pressed = imgui.button(label, (width, height))
+    imgui.pop_style_color(4)
+    _row(start, width, height, selected)
+    draw = imgui.get_window_draw_list()
+    draw.add_text((start.x + indent, start.y + (height - imgui.get_font_size()) / 2), color, text or label)
+    return pressed
+
+
+def chevron(x, y, size, opened, color):
+    half = size / 2
+    points = [(-1, -.5), (0, .5), (1, -.5)] if opened else [(-.5, -1), (.5, 0), (-.5, 1)]
+    imgui.get_window_draw_list().add_polyline([imgui.ImVec2(x + a * half, y + b * half) for a, b in points],
+                                              color, 0, max(1.4, size * .16))
+
+
+def navigation(label, selected, icon, width, height):
+    start = imgui.get_cursor_screen_pos()
+    font = imgui.get_font_size()
+    pressed = imgui.invisible_button(label, (width, height))
+    _row(start, width, height, selected)
+    draw = imgui.get_window_draw_list()
     color = IM_COL32(240, 243, 248, 255) if selected else IM_COL32(190, 195, 205, 255)
     if icon:
         icon(draw, start.x + font, start.y + height / 2, font * .84, color)

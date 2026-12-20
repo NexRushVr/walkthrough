@@ -1,5 +1,10 @@
 # What's new
 
+## Since beta 6
+
+- The left sidebar stays put. Rows keep their size and place on every page and when you open **Advanced**. **Help & glossary** and **About** stay at the bottom, and the highlighted row always matches the page you are on.
+- The README shows every screen in pictures, with the longer instructions in their own guides.
+
 ## Beta 6 (0.2.0b6)
 
 - Each page opens with one answer, one picture and one next step: the body part that lost tracking, the gap on a timeline or the base station to check. All measurements and settings are under **More detail**.

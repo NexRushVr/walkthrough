@@ -61,6 +61,8 @@ PATHS = {
     'Save a copy': [[(9, 9), (21, 9), (21, 21), (9, 21), (9, 9)], [(6, 15), (3, 15), (3, 3), (15, 3), (15, 6)]],
     'lock': [[(5, 10), (19, 10), (19, 21), (5, 21), (5, 10)], [(8, 10), (8, 5), (12, 3), (16, 5), (16, 10)]],
     'arrow': [[(2, 12), (22, 12)], [(14, 4), (22, 12), (14, 20)]],
+    'Help & glossary': [[(9, 9), (9, 7.5), (10.5, 6), (13.5, 6), (15, 7.5), (15, 9.5), (12, 12), (12, 14)]],
+    'About': [[(12, 11), (12, 18)]],
     'flag': [[(4, 22), (4, 3), (12, 3), (13, 6), (20, 6), (20, 14), (12, 14), (11, 11), (4, 11)]],
 }
 
@@ -83,15 +85,23 @@ def icon(label, draw, x, y, size, color):
     if label == 'Tracking':
         draw.add_circle((x, y), 5 * unit, color, thickness=1.6 * unit)
         draw.add_circle_filled((x, y), 1.8 * unit, color)
+    elif label in (HELP, 'About'):
+        draw.add_circle((x, y), 10.5 * unit, color, thickness=1.6 * unit)
+        draw.add_circle_filled((x, y + (5.5 if label == HELP else -5) * unit), 1.4 * unit, color)
     elif label == 'Trackers':
         draw.add_circle((x, y - 7 * unit), 2.6 * unit, color, thickness=1.6 * unit)
     elif label == 'Wireless':
         draw.add_circle_filled((x, y + 7 * unit), 1.7 * unit, color)
 
 
-def navigate(tab, selected):
+def current(tab):
+    """The sidebar row for a page. It has the same name as the page title."""
+    return tab if tab in ADVANCED else parent(tab)
+
+
+def navigate(tab, selected, width, height):
     label = LABELS.get(tab, tab)
-    pressed = theme.navigation(label, selected, partial(icon, label))
+    pressed = theme.navigation(label, selected, partial(icon, label), width, height)
     tips.hint(label)
     return pressed
 
@@ -408,10 +418,8 @@ def footer(app):
         end = f'{recording_time(data.room.get("duration"))} replay   /   {len(data.body["devices"])} devices'
     else:
         text, end = 'No recording open', 'Drop a recording and its matching roommap.json together.'
-    if imgui.get_content_region_avail().x > 40 * imgui.get_font_size():
-        imgui.set_cursor_pos_x(12 + 11 * imgui.get_font_size())
     width = imgui.get_content_region_avail().x
     imgui.text_unformatted(text)
     if width > imgui.calc_text_size(text+end).x + 32:
-        imgui.same_line(imgui.get_window_width() - imgui.calc_text_size(end).x - 24)
+        imgui.same_line(imgui.get_window_width() - imgui.calc_text_size(end).x - 12)
         imgui.text_colored(theme.ACCENT, end)

@@ -64,7 +64,7 @@ def test_home_actions_and_routes(tmp_path, monkeypatch):
                 assert app.tab == target and target in panels.TABS
                 assert app.wake.take()
                 assert not app.draw_failures and not app.error
-        monkeypatch.setattr(home, 'navigate', lambda tab, selected: tab == 'Home')
+        monkeypatch.setattr(home, 'navigate', lambda tab, *_: tab == 'Home')
         pressed = ''
         render()
         assert app.tab == 'Home' and app.wake.take()
