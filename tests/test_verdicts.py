@@ -186,3 +186,67 @@ def test_seconds_hide_replay_precision():
 
     texts = [verdicts.seconds(x) for x in (.248643, 4.000001, 1.004, 12.3456, .05)]
     assert texts == ['249 milliseconds', '4 seconds', '1 second', '12.35 seconds', '50 milliseconds']
+
+
+def section_of(*changes):
+    return dict(driver_log.breakdown([], list(changes)), recording_offset_s=0)
+
+
+def test_a_tracker_that_never_tracked_is_not_good():
+    from walkthrough import findings
+
+    for kind in ('lost', 'acquiring'):
+        section = section_of((0, 'A', 'tracking'), (1, 'B', kind))
+        result = v.tracking(section, activity=dict(duration_s=60))
+        assert result.rating == v.CHECK and result.device == 'B'
+        assert result.headline == 'B never started tracking.'
+        assert v.overview({}, dict(replay=section), dict(duration_s=60), {}).facts[-1][1] == '0'
+        assert findings.tracking('replay', section, True).state == findings.UNKNOWN
+    # Switched on at the very end, or switched off again: neither had a fair chance.
+    assert v.tracking(section_of((0, 'A', 'tracking'), (57, 'B', 'lost')), activity=dict(duration_s=60)).rating == v.GOOD
+    off = section_of((0, 'A', 'tracking'), (1, 'B', 'lost'), (9, 'B', 'disconnected'))
+    assert v.tracking(off, activity=dict(duration_s=60)).rating == v.GOOD
+    mixed = section_of((0, 'A', 'tracking'), (1, 'B', 'lost'), (5, 'A', 'lost'), (7, 'A', 'tracking'))
+    result = v.tracking(mixed, activity=dict(duration_s=60))
+    assert result.device == 'A' and 'B never started tracking.' in result.warning
+
+
+def test_a_tracker_lost_for_good_leads_a_blip():
+    from walkthrough import findings
+
+    section = section_of((0, 'A', 'tracking'), (0, 'B', 'tracking'), (60, 'A', 'lost'),
+                         (200, 'B', 'lost'), (200.1, 'B', 'tracking'))
+    result = v.tracking(section, activity=dict(duration_s=300))
+    assert (result.rating, result.device, result.moment) == (v.PROBLEM, 'A', 60)
+    assert 'Recovery time unknown' in result.warning
+    assert findings.tracking('replay', section, True).device == 'A'
+    # Taking the trackers off in the last seconds is a normal end.
+    ending = section_of((0, 'A', 'tracking'), (58, 'A', 'lost'))
+    assert v.tracking(ending, activity=dict(duration_s=60)).rating == v.CHECK
+    gone = section_of((0, 'A', 'tracking'), (10, 'A', 'lost'), (30, 'A', 'disconnected'))
+    assert v.tracking(gone, activity=dict(duration_s=60)).rating == v.PROBLEM
+
+
+def test_two_feet_without_a_side_are_not_a_duplicate():
+    from walkthrough.body_roles import placements
+
+    def body(role, count, confirmed=None):
+        return dict(devices={f'Tracker {i}': dict(guess=role, confirmed_role=confirmed) for i in range(count)})
+
+    for role in ('hand', 'foot', 'knee', 'elbow'):
+        result = v.trackers(body(role, 2))
+        assert (result.rating, result.headline) == (v.UNKNOWN, 'Left and right could not be told apart.')
+        assert v.trackers(body(role, 2, role)).rating == v.UNKNOWN
+        assert v.trackers(body(role, 3)).rating == v.CHECK
+        assert not placements(body(role, 2))[1] and placements(body(role, 3))[1]
+    assert v.trackers(body('left foot', 2)).rating == v.CHECK
+    assert v.trackers(body('waist', 2)).rating == v.CHECK
+    assert v.trackers(body('waist', 2, 'waist')).rating == v.PROBLEM
+
+
+def test_only_a_normal_switch_off_is_ignored():
+    section = section_of((0, 'A', 'tracking'), (58, 'A', 'disconnected'))
+    assert v.disconnects(section) and not v.lasting_disconnects(section, 60)
+    assert v.lasting_disconnects(section, 90) and v.lasting_disconnects(section, None)
+    back = section_of((0, 'A', 'tracking'), (57, 'A', 'disconnected'), (58, 'A', 'tracking'))
+    assert v.lasting_disconnects(back, 60)

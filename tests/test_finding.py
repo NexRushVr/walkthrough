@@ -175,16 +175,16 @@ def test_one_moment_marks_one_tracker(opened, drawn):
     assert found.lines[0] == 'The longest was 4 seconds at 2:00, on your right foot.'
 
 
-@pytest.mark.parametrize('states', [
-    # Two short losses outrank one longer loss. An open loss has no length to compare.
-    [(10., 'Tracker 11', 'lost'), (10.1, 'Tracker 11', 'tracking'), (20., 'Tracker 11', 'lost'),
-     (20.1, 'Tracker 11', 'tracking'), (30., 'Tracker 10', 'lost'), (30.9, 'Tracker 10', 'tracking')],
-    [(10., 'Tracker 11', 'lost'), (14., 'Tracker 11', 'tracking'), (200., 'Tracker 10', 'lost')],
+@pytest.mark.parametrize('when, states', [
+    # Two short losses outrank one longer loss. An open loss leads, but has no length to call the longest.
+    ('0:10', [(10., 'Tracker 11', 'lost'), (10.1, 'Tracker 11', 'tracking'), (20., 'Tracker 11', 'lost'),
+     (20.1, 'Tracker 11', 'tracking'), (30., 'Tracker 10', 'lost'), (30.9, 'Tracker 10', 'tracking')]),
+    ('3:20', [(10., 'Tracker 11', 'lost'), (14., 'Tracker 11', 'tracking'), (200., 'Tracker 10', 'lost')]),
 ])
-def test_longest_needs_every_length(opened, states):
+def test_longest_needs_every_length(opened, when, states):
     replayed(opened, [(0., d, 'tracking') for d in ('Tracker 10', 'Tracker 11')] + states)
     line = card(opened, 'Overview').lines[0]
-    assert line.startswith('The main one was ') and 'at 0:10' in line
+    assert line.startswith('The main one was ') and f'at {when}' in line
 
 
 def test_confirmed_foot_keeps_its_mark(opened, drawn):

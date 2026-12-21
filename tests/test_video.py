@@ -60,7 +60,7 @@ def test_cli_no_private_options():
 def test_beta_release_and_guided_video_instructions():
     root = Path(__file__).resolve().parents[1]
     project = (root/'pyproject.toml').read_text(encoding='ascii')
-    assert 'version = "0.2.0b6"' in project.split('[project]')[1].split('[project.optional-dependencies]')[0]
+    assert 'version = "0.2.0b7"' in project.split('[project]')[1].split('[project.optional-dependencies]')[0]
     docs = (root/'docs/video.md').read_text(encoding='ascii')
     steps = docs.split('## Guided overlay (beta)')[1].split('\n## ')[0]
     assert '--style overlay --guided' in steps and 'fixed camera' in steps
@@ -406,7 +406,7 @@ def test_video_cli_errors_keep_input_directory_private(tmp_path, monkeypatch, ca
         assert output.err == 'walkthrough: Could not read the bug-report zip. Export it again and retry.\n'
         assert not list(out.iterdir())
     elif failure == 'tool':
-        assert output.err == f'walkthrough: {replay.MISSING_LHTOOL}\n'
+        assert output.err == f'walkthrough: {replay.WRONG_LHTOOL}\n'
     else:
         assert 'Could not access a file' in output.err
 

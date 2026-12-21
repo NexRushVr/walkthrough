@@ -12,7 +12,7 @@ import threading
 import traceback
 
 
-VERSION = '0.2.0b6'
+VERSION = '0.2.0b7'
 FATAL = ('Walkthrough hit a problem and has to close. Details were saved to the Walkthrough folder '
          'in your local app data.')
 UNSAVED = 'Walkthrough hit a problem and has to close. Details could NOT be saved.'
@@ -217,9 +217,12 @@ def failure(where, error):
             return str(error)
     if isinstance(error, (ValueError, replay.SteamVRRunning)) and len(error.args) == 1 and type(error.args[0]) is str:
         hint = error.args[0]
-        for text in (*_INPUT_HINTS, replay.ZIP_READ_ERROR, replay.ZIP_NAME_ERROR, replay.STEAMVR_MESSAGE, replay.INPUT_CHANGED):
+        for text in (*_INPUT_HINTS, replay.ZIP_READ_ERROR, replay.ZIP_NAME_ERROR, replay.STEAMVR_MESSAGE, replay.INPUT_CHANGED,
+                     replay.NETWORK_PATH):
             if text == hint:
                 return text
+        if hint == replay.MISSING_ROOM:
+            return 'This recording has no room map. Put its roommap.json beside it, or open a bug-report ZIP.'
         if hint == replay.MISSING_LHTOOL:
             return replay.APP_MISSING_LHTOOL
         if hint.startswith('The bug-report zip is missing recording/'):

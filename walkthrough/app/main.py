@@ -1365,6 +1365,19 @@ def _window_icon(glfw, window):
     glfw.set_window_icon(window, len(images), images)
 
 
+def _window_box(glfw, size):
+    """The first window at this display's scaling, centred when it had to grow, and never larger than the screen."""
+    monitor = glfw.get_primary_monitor()
+    scale = max(1., min(2., glfw.get_monitor_content_scale(monitor)[0])) if monitor else 1.
+    if scale == 1:
+        return size, None
+    x, y, width, height = glfw.get_monitor_workarea(monitor)
+    # The work area includes the title bar and borders of the window.
+    room = width - round(16 * scale), height - round(40 * scale)
+    fitted = tuple(max(least, min(round(want * scale), space)) for want, space, least in zip(size, room, (820, 500)))
+    return fitted, (x + max(0, width - fitted[0]) // 2, y + max(round(32 * scale), (height - fitted[1]) // 2))
+
+
 def _run_window(app, screenshots=None, *, smoke=False, capture_scale=1, capture_size=(1200, 735)):
     from imgui_bundle import imgui, implot
     from imgui_bundle.python_backends.glfw_backend import GlfwRenderer
@@ -1383,11 +1396,18 @@ def _run_window(app, screenshots=None, *, smoke=False, capture_scale=1, capture_
         glfw.window_hint(glfw.CONTEXT_VERSION_MINOR, 3)
         glfw.window_hint(glfw.OPENGL_PROFILE, glfw.OPENGL_CORE_PROFILE)
         width, height = (round(dimension * capture_scale) for dimension in capture_size)
+        position = None
+        if not smoke:
+            (width, height), position = _window_box(glfw, (width, height))
+            glfw.window_hint(glfw.VISIBLE, position is None)  # Place it before it shows.
         window = glfw.create_window(width, height, 'Walkthrough', None, None)
         if window is None or not window:
             raise RuntimeError('Walkthrough needs a desktop graphics driver with OpenGL 3.3.')
         glfw.set_window_size_limits(window, 820, 500, glfw.DONT_CARE, glfw.DONT_CARE)
         _window_icon(glfw, window)
+        if position:
+            glfw.set_window_pos(window, *position)
+            glfw.show_window(window)
         glfw.make_context_current(window)
         glfw.swap_interval(0 if smoke else 1)
         context = imgui.create_context()

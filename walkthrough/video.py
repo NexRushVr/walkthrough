@@ -312,7 +312,7 @@ def _run(args):
     except FileNotFoundError as error:
         if driver is not None and args.lhtool is None:
             raise ValueError(replay.driver_note(None, driver)) from error
-        raise ValueError(replay.MISSING_LHTOOL) from error
+        raise ValueError(replay.WRONG_LHTOOL if args.lhtool is not None else replay.MISSING_LHTOOL) from error
     if driver is not None:
         print(replay.driver_note(lhtool, driver, origin='found' if args.lhtool is None else 'selected'), flush=True)
     sources.add(lhtool=lhtool)

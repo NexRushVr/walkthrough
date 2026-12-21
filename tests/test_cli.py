@@ -333,7 +333,7 @@ def test_missing_tool_recovery(run_cli, tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(replay, 'run', lambda *a, **k: pytest.fail('replay started'))
     assert run(tmp_path / 'check', '--lhtool', str(tmp_path / 'absent.exe')) == 1
     error = capsys.readouterr().err
-    assert 'Advanced > Replay settings > Choose replay tool...' in error and replay.RELEASES in error
+    assert 'at the path given with --lhtool' in error and replay.RELEASES in error
 
 
 def test_anonymous_console_and_progress(run_cli, tmp_path, capsys, monkeypatch):
@@ -423,6 +423,6 @@ def test_preflight_failure_transcript_never_names_the_room_folder(run_cli, tmp_p
     from walkthrough import replay
 
     output = capsys.readouterr()
-    assert output.err.endswith(f'walkthrough: {replay.MISSING_LHTOOL}\n')
+    assert output.err.endswith(f'walkthrough: {replay.WRONG_LHTOOL}\n')
     assert 'Room map beside recording' in output.err
     assert str(recording.parent) not in output.out + output.err

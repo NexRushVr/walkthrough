@@ -90,7 +90,7 @@ def test_coverage_needs_every_station_but_keeps_measured_changes():
     assert compare_feet(a, b)['summary']['checks'][-2]['change'] == 'not comparable'
 
 
-@pytest.mark.parametrize('seconds, disconnect', [(60, True), (60, False), (115, True)])
+@pytest.mark.parametrize('seconds, disconnect', [(60, True), (60, False), (110, True)])
 def test_early_disconnect_and_shorter_exposure(seconds, disconnect):
     a, b = routine('one', 3), routine('two', 2)
     for side, tracked in ((a, 115), (b, seconds)):
@@ -103,6 +103,16 @@ def test_early_disconnect_and_shorter_exposure(seconds, disconnect):
     if seconds == 60:
         assert round(rates['a'], 2) == 1.57 and rates['b'] == 2
     assert_withheld(result)
+
+
+def test_switching_off_at_the_end_is_normal():
+    a, b = routine('one', 3), routine('two', 2)
+    for side in (a, b):
+        side[1]['duration_s'] = 120
+        side[0]['devices'][DEVICES[0]]['evidence']['pose_s'] = 115
+    plain = compare_feet(a, b)['summary']
+    b[4]['replay']['timeline'].append(dict(device=DEVICES[0], t=118, kind='disconnected'))
+    assert compare_feet(a, b)['summary'] == plain and plain['checks']
 
 
 def test_devices_may_start_disconnected():

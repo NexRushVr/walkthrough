@@ -19,6 +19,11 @@ def placement(value):
     return name if name in ROLES else 'unknown'
 
 
+def places(role):
+    """How many devices can share this placement. Without a side, one on each side is normal."""
+    return 2 if role in ('hand', 'foot', 'knee', 'elbow') else 1
+
+
 def quant(a, q):
     return float(np.quantile(a, q)) if len(a) else None
 
@@ -327,7 +332,7 @@ def placements(data):
         groups.setdefault(role, []).append(device)
     warnings = []
     for role, devices in groups.items():
-        if len(devices) > 1:
+        if len(devices) > places(role):
             assigned = sum(bool(data['devices'][d].get('confirmed_role')) for d in devices)
             warning = 'Conflicting assignments' if assigned > 1 else 'Possible duplicate'
             warnings.append(f'{warning} for {role} - {", ".join(devices)}. Check what you wore.')

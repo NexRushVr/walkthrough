@@ -77,3 +77,37 @@ def test_readme_helps_every_supported_python():
     readme = (Path(__file__).resolve().parents[1] / 'README.md').read_text(encoding='ascii')
     start = readme.split('## Get the app')[1].split('\n## ')[0]
     assert 'py --list' in start and '3.13' in start and 'py -3.11' in start
+
+
+def test_first_window_grows_with_the_display_and_stays_on_screen():
+    pytest.importorskip('imgui_bundle')
+    from types import SimpleNamespace
+
+    from walkthrough.app.main import _window_box
+
+    def box(scale, area=(0, 0, 3840, 2080)):
+        return _window_box(SimpleNamespace(get_primary_monitor=lambda: 'm', get_monitor_content_scale=lambda _: (scale, scale),
+                                           get_monitor_workarea=lambda _: area), (1200, 735))
+
+    assert box(1.) == ((1200, 735), None)
+    size, (x, y) = box(2.)
+    assert size == (2400, 1470) and x == 720 and y >= 64
+    size, (x, y) = box(2., (0, 0, 1920, 1040))  # A small laptop display with 200% scaling
+    assert size[0] <= 1920 and size[1] + y <= 1040 + 1 and x >= 0
+    assert _window_box(SimpleNamespace(get_primary_monitor=lambda: None), (1200, 735)) == ((1200, 735), None)
+
+
+def test_a_wrong_lhtool_path_is_named(tmp_path):
+    with pytest.raises(replay.PickedToolMissing) as gone:
+        replay.find_lhtool(tmp_path / 'lhtool.exe')
+    assert isinstance(gone.value, FileNotFoundError)
+    error = replay.MissingLHTool(replay.WRONG_LHTOOL)
+    assert error.recovery == str(error) == replay.WRONG_LHTOOL and '--lhtool' in replay.WRONG_LHTOOL
+    assert replay.MissingLHTool(replay.MISSING_LHTOOL).recovery == replay.MISSING_LHTOOL
+
+
+def test_app_says_why_a_usable_file_was_refused():
+    from walkthrough.app import safety
+
+    assert safety.failure('replay', ValueError(replay.NETWORK_PATH)) == replay.NETWORK_PATH
+    assert 'no room map' in safety.failure('replay', replay.MissingRoom(replay.MISSING_ROOM))

@@ -41,3 +41,13 @@ def test_timeline_comparison_and_radio_directions():
     page = sessions.index('compare.html')
     assert sessions.index('Open comparison folder') < page < sessions.index('Detailed measurements')
     assert 'Radio history' in ' '.join(radio_ambient.GUIDE)
+
+
+def test_download_links_name_this_version():
+    """The guides link the release download by name, so a version bump has to update them."""
+    version = re.search(r'^version = "(.+)"', (ROOT / 'pyproject.toml').read_text(encoding='utf-8'), re.M)[1]
+    tag = re.sub(r'b(\d+)$', r'-beta.\1', version)
+    link = f'/releases/download/v{tag}/walkthrough-{tag}.zip'
+    for name in ('README.md', 'docs/command-line.md', 'docs/video.md'):
+        links = re.findall(r'/releases/download/v[^/]+/walkthrough-\d[^)]*', (ROOT / name).read_text(encoding='utf-8'))
+        assert links == [link], name

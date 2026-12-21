@@ -53,6 +53,12 @@ APP_MISSING_LHTOOL = ('lhtool.exe was not found: extract the openhouse Windows r
                       f'Extract All, or pick lhtool.exe in {TOOL_PICKER}')
 PICKED_MISSING = ('The lhtool.exe you chose is no longer there: choose it again, or choose Search for lhtool '
                   f'automatically. Both are in {TOOL_PICKER[:-len(" > Choose replay tool...")]}.')
+WRONG_LHTOOL = ('No lhtool.exe at the path given with --lhtool. Check the path, or leave --lhtool out to search Downloads. '
+                f'It comes in the openhouse Windows release ZIP: {RELEASES}')
+NETWORK_PATH = 'Use a local disk path. Network drives, UNC paths and URLs are not supported.'
+MISSING_ROOM = ('Missing roommap.json beside the recording and no usable saved room map. '
+                'Put the matching roommap.json beside the recording '
+                'or select a bug-report zip that includes config/roommap.json.')
 NOT_FOUND = 'Recording or report zip not found. Select the closed file on your local disk.'
 STEAMVR_MESSAGE = 'SteamVR is running (vrserver.exe). Exit SteamVR before replaying.'
 ZIP_READ_ERROR = 'Could not read the bug-report zip. Export it again and retry.'
@@ -119,7 +125,7 @@ class MissingLHTool(InputError):
     def __init__(self, message, *, driver=None):
         super().__init__(message)
         # Comparisons match private device IDs even when the outer command hides diagnostics.
-        self.recovery = driver_note(None, driver, anonymize=True) if driver else MISSING_LHTOOL
+        self.recovery = driver_note(None, driver, anonymize=True) if driver else WRONG_LHTOOL if message == WRONG_LHTOOL else MISSING_LHTOOL
 
 
 class MissingRoom(InputError):
@@ -206,7 +212,7 @@ def _remote_drive(path):
 
 def local_path(path, *, _links=0):
     """Reject network paths before probing them, including mapped Windows drives."""
-    message = 'Use a local disk path. Network drives, UNC paths and URLs are not supported.'
+    message = NETWORK_PATH
     path = Path(path).expanduser()
     name = str(path).replace('\\', '/')
     if ((os.name != 'nt' and name.startswith('//')) or
@@ -459,9 +465,7 @@ def intake(path, *, scratch: Path | None = None, cancel=None, room_override=None
         saved = _real_room() / 'roommap.json'
         local_path(saved)  # check the original entries for links below
         if not (_physical_entry(saved.parent, stat.S_ISDIR) and _physical_entry(saved, stat.S_ISREG)):
-            raise MissingRoom('Missing roommap.json beside the recording and no usable saved room map. '
-                              'Put the matching roommap.json beside the recording '
-                              'or select a bug-report zip that includes config/roommap.json.')
+            raise MissingRoom(MISSING_ROOM)
         room = saved.resolve()
         room_note = SAVED_ROOM_NOTE
     elif room_override and is_saved_room(room):
@@ -1160,7 +1164,7 @@ def prepare(source, scratch, tool, stage, cancel=None, room_override=None, *, an
     except FileNotFoundError as error:
         if driver is not None and tool is None:
             raise MissingLHTool(driver_note(None, driver, anonymize=anonymize), driver=driver) from error
-        raise MissingLHTool(MISSING_LHTOOL) from error
+        raise MissingLHTool(WRONG_LHTOOL if isinstance(error, PickedToolMissing) else MISSING_LHTOOL) from error
     stage(f'Replay tool {origin}' if anonymize else f'Replay tool {origin}: {tool}', .03)
     stage(_compare_versions(tool, recorded, anonymize=anonymize, origin=origin), .04)
     if driver is not None:

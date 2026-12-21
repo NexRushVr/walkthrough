@@ -14,7 +14,7 @@ import time
 from uuid import uuid4
 import zipfile
 
-from . import anonymize, extract, inventory, recording, replay, report, saved
+from . import anonymize, extract, inventory, recording, replay, report, saved, verdicts
 from .body_roles import ROLES
 from .safe_tree import TemporaryFolder
 
@@ -492,7 +492,7 @@ def intervals(reports, aliases):
         role = device.get('confirmed_role') or device.get('guess')
         losses = [row for row in (driver['replay'] or {}).get('losses', []) if row['device'] == name]
         if losses:
-            loss = max(losses, key=lambda row: row['duration_s'] or 0)
+            loss = max(losses, key=lambda row: verdicts.lasted(row, driver['replay'], radio.get('duration_s')))
             worst.append(dict(device=label, role=role, metric='tracking loss', start_s=loss.get('recording_s'),
                               duration_s=loss['duration_s']))
         bins = radio['devices'].get(name, {}).get('time_counts', [])

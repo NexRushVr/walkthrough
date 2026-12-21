@@ -464,7 +464,7 @@ def _caveats(a, b, matched, result, duplicate):
                 or any(verdicts._valid(d) and t > round(d, 1) for t, d in zip(exposure, duration))):
             reasons.append('Tracking time differs too much or exceeds the recording. Repeat with steady tracking.')
             break
-    if any(verdicts.disconnects(side[4].get('replay')) for side in (a, b)):
+    if any(verdicts.lasting_disconnects(side[4].get('replay'), length) for side, length in zip((a, b), duration)):
         reasons.append('A device disconnected. Keep all trackers connected throughout both recordings.')
     if (any(row['metrics']['losses']['delta'] is None for row in result['pairs'])
             or any(verdicts.tracking(side[4].get('replay')).rating == verdicts.UNKNOWN for side in (a, b))):

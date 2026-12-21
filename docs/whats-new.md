@@ -1,8 +1,17 @@
 # What's new
 
-## Since beta 6
+## Beta 7 (0.2.0b7)
 
 - The left sidebar stays put. Rows keep their size and place on every page and when you open **Advanced**. **Help & glossary** and **About** stay at the bottom, and the highlighted row always matches the page you are on.
+- A tracker that never started tracking is now pointed out instead of a **Good** rating.
+- A tracker that was lost and never came back now leads the findings, ahead of a short blip on another tracker.
+- Two trackers on your feet, knees or elbows are no longer called a duplicate when the recording has no lighthouse headset or controllers to tell left from right.
+- **Did my change help?** accepts recordings where you switched a device off in the last few seconds.
+- On a display with 150% or 200% scaling, the window opens large enough to show the picture cards.
+- Getting started is easier. The guides say what to do with each Python version. If `lhtool.exe` is missing, the message says which download has it, and the file picker opens in Downloads.
+- A mistyped recording path on the command line gets a plain message with a tip for copying the right one.
+- Reports are ready a little sooner: checking what each base station can see takes about a third less time, with the same results.
+- Walkthrough has its own download on each release page, so you get the tested version.
 - The README shows every screen in pictures, with the longer instructions in their own guides.
 
 ## Beta 6 (0.2.0b6)

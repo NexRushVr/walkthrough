@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 import math
 
-from .body_roles import placement
+from .body_roles import places, placement
 from .report import recording_time
 
 
@@ -133,8 +133,25 @@ def _repeated(losses):
     return {d for d, n in Counter(row['device'] for row in losses).items() if n > 1}
 
 
-def _problem(row, repeated):
-    return row['device'] in repeated or (row['duration_s'] or 0) >= 1
+def lasted(row, section, length=None):
+    """Seconds to rank and rate by. A loss without a return lasted at least until the disconnect or the end."""
+    if row['duration_s'] is not None:
+        return row['duration_s']
+    start, end = row.get('start_s'), row.get('disconnected_s')
+    if not _number(start):
+        return 0
+    if not _number(end):
+        when = _time(row, _dict(section))
+        if _valid(length) and _valid(when):
+            left = length - when
+            return left if left > SHUTDOWN_SECONDS else 0  # Taking the trackers off is not a problem.
+        times = [e['t'] for e in map(_dict, _rows(_dict(section).get('timeline'))) if _number(e.get('t'))]
+        end = max(times, default=start)
+    return max(0, end - start)
+
+
+def _problem(row, repeated, section, length):
+    return row['device'] in repeated or lasted(row, section, length) >= 1
 
 
 def valid_loss(row):
@@ -212,6 +229,39 @@ def disconnects(section):
     return found
 
 
+def lasting_disconnects(section, length):
+    """Disconnects without the normal shutdown, which can only be a device's final state change."""
+    section = _dict(section)
+    last, offset = _last_states(section), section.get('recording_offset_s')
+    return [event for event in disconnects(section)
+            if not (event is last.get(event.get('device')) and _valid(length) and _number(event.get('t')) and _number(offset)
+                    and event['t'] + offset >= length - SHUTDOWN_SECONDS)]
+
+
+def _last_states(section):
+    return {e['device']: e for e in _rows(_dict(section).get('timeline')) if isinstance(e, dict)
+            and e.get('kind') in ('tracking', 'lost', 'disconnected', 'coasting', 'acquiring')
+            and isinstance(e.get('device'), str)}
+
+
+def never_tracked(section, length=None):
+    """Connected devices that looked for a position and never got one. The loss list leaves them out."""
+    section = _dict(section)
+    offset = section.get('recording_offset_s')
+    tracked, since = set(), {}
+    for event in map(_dict, _rows(section.get('timeline'))):
+        kind, device = event.get('kind'), event.get('device')
+        if not isinstance(device, str) or not device:
+            continue
+        if kind == 'tracking':
+            tracked.add(device)
+        elif kind in ('lost', 'acquiring', 'coasting') and _number(event.get('t')):
+            since.setdefault(device, event['t'])
+    last = _last_states(section)
+    return [device for device, t in since.items() if device not in tracked and last[device]['kind'] != 'disconnected'
+            and not (_valid(length) and _number(offset) and t + offset >= length - SHUTDOWN_SECONDS)]
+
+
 def tracking(section, body=None, activity=None, roles=None):
     section = _dict(section)
     timeline = [_dict(e) for e in _rows(section.get('timeline'))]
@@ -233,18 +283,11 @@ def tracking(section, body=None, activity=None, roles=None):
                 return missing
     if not _transitions_match(timeline, losses) or not _timed_losses_match(activity, section, losses):
         return missing
-    # Only the final state change of each device can be a normal shutdown.
-    last_state = {e['device']: e for e in timeline
-                  if e['kind'] in ('tracking', 'lost', 'disconnected', 'coasting', 'acquiring')
-                  and isinstance(e.get('device'), str)}
     length = _dict(activity).get('duration_s')
     offset = section.get('recording_offset_s')
     disconnect = ''
-    for event in disconnects(section):
+    for event in lasting_disconnects(section, length):
         when = event['t'] + offset if _number(offset) else None
-        if (event is last_state[event['device']] and _valid(length) and _valid(when)
-                and when >= length - SHUTDOWN_SECONDS):
-            continue
         disconnect = f"{event['device']} disconnected during the recording."
         if not losses:
             return Verdict(CHECK, disconnect, 'A disconnect is separate from a tracking interruption.',
@@ -252,14 +295,24 @@ def tracking(section, body=None, activity=None, roles=None):
                            (('Disconnected at', recording_time(when, 2)), ('Tracking interruptions', '0')),
                            device=event['device'])
         break
+    idle = never_tracked(section, length)
+    silent = ''
+    if idle:
+        more = f' and {len(idle) - 1} more' if len(idle) > 1 else ''
+        silent = f'{idle[0]}{more} never started tracking.'
+    if not losses and idle:
+        return Verdict(CHECK, silent, 'It was connected but never found its position in this recording. '
+                       'The other devices had no interruptions.',
+                       'If you wore it, check that it can see a base station. If it was a spare, switch it off.',
+                       device=idle[0])
     if not losses:
         return Verdict(GOOD, 'No tracking interruptions were detected.',
                        'Tracking held during the measured part of this replay. Other checks cover light and wireless data.',
                        'If you saw a problem, check that the recording includes that move and device.')
 
     repeated = _repeated(losses)
-    lead = max(losses, key=lambda x: (_problem(x, repeated), x['duration_s'] or 0))
-    rating = PROBLEM if _problem(lead, repeated) else CHECK
+    lead = max(losses, key=lambda x: (_problem(x, repeated, section, length), lasted(x, section, length)))
+    rating = PROBLEM if _problem(lead, repeated, section, length) else CHECK
     device, duration = lead['device'], lead['duration_s']
     role, confirmed = _role(_dict(_dict(body).get('devices')).get(device))
     placement = f'Confirmed {role}' if confirmed else f'Possibly your {role}' if role else 'Placement unknown'
@@ -272,8 +325,7 @@ def tracking(section, body=None, activity=None, roles=None):
     warning = ''
     if any(x['duration_s'] is None for x in losses):
         warning = 'Tracking stopped before a disconnect or the end of the recording. Recovery time unknown.'
-    if disconnect:
-        warning = (warning + ' ' + disconnect).strip()
+    warning = ' '.join(filter(None, (warning, disconnect, silent)))
     if len(losses) > 1:
         headline = f'{len(losses)} tracking interruptions in replay.'
     elif duration is None:
@@ -342,7 +394,8 @@ def timeline(activity, section, result):
         return missing
     repeated = _repeated(losses)
     # Use the full recovery interval even when the timeline clipped the end to the recording.
-    flags = {(row['device'], round(_time(row, section), 5)) for row in losses if _problem(row, repeated)}
+    flags = {(row['device'], round(_time(row, section), 5)) for row in losses
+             if _problem(row, repeated, section, data['duration_s'])}
     serious = any(e.get('kind') == 'loss' and isinstance(e.get('device'), str)
                   and (e['device'], round(e['start_s'], 5)) in flags for e in events)
     when = f' See {recording_time(result.moment, 2).removesuffix(".00")}.' if result.clip else ''
@@ -404,7 +457,7 @@ def trackers(body):
     for conflict in (True, False):
         for role, group in by_role.items():
             names = [name for name, confirmed in group if confirmed or not conflict]
-            if len(names) >= 2:
+            if len(names) > places(role):
                 short = all(name.startswith('Tracker ') for name in names)
                 listed = [name[8:] for name in names] if short else names
                 subject = ('Trackers ' if short else '') + ', '.join(listed[:-1]) + ' and ' + listed[-1]
@@ -417,6 +470,10 @@ def trackers(body):
         return Verdict(UNKNOWN, 'Some tracker placements are unknown.',
                        'A device without a placement could share a position with another tracker.',
                        'Check where each tracker was worn and record a few steps.')
+    if any(places(role) == 2 and len(group) == 2 for role, group in by_role.items()):
+        return Verdict(UNKNOWN, 'Left and right could not be told apart.',
+                       'This is normal without a lighthouse headset or controllers in the recording.',
+                       'Check which side you wore each tracker on.')
     return Verdict(GOOD, 'No duplicate placements found.', 'Each known body position has a different device.',
                    'Check guessed placements against what you wore.')
 
@@ -473,7 +530,7 @@ def overview(body, driver, activity, roles):
     devices = _dict(_dict(body).get('devices'))
     facts = (('Recording length', recording_time(duration) if _valid(duration) else 'Unknown'),
              ('Devices', str(len(devices)) if devices else 'Unknown'),
-             ('Tracking interruptions', '0' if result.rating == GOOD else 'Unknown'))
+             ('Tracking interruptions', '0' if result.rating in (GOOD, CHECK) else 'Unknown'))
     return replace(result, facts=facts)
 
 

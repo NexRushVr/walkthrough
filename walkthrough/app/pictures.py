@@ -18,14 +18,17 @@ JOINTS = {'head': (0, .085), 'chest': (0, .26), 'waist': (0, .45), 'right elbow'
 JOINTS.update({name.replace('right', 'left'): (-x, y) for name, (x, y) in list(JOINTS.items()) if x})
 
 
-def label(draw, x, y, text, color=home.INK, *, big=False, anchor=0., width=None):
-    """Anchor 0 starts at x, .5 centres on it and 1 ends there. Long names are shortened to fit."""
+def label(draw, x, y, text, color=home.INK, *, big=False, anchor=0., width=None, end=False):
+    """Anchor 0 starts at x, .5 centres on it and 1 ends there. Long names are shortened to fit.
+
+    end keeps the end of a device name, the part that tells two trackers apart.
+    """
     font = theme.emphasis() if big else imgui.get_font()
     size = home._width(text, font)
     if width is not None and size > width:
         while len(text) > 1 and home._width(text + '...', font) > width:
-            text = text[:-1]
-        text += '...'
+            text = text[1:] if end else text[:-1]
+        text = '...' + text if end else text + '...'
         size = home._width(text, font)
     draw.add_text(font, font.font_size, (x - size * anchor, y), color, text)
 
@@ -105,7 +108,7 @@ def figure(marks, callouts=(), notes=()):
             anchor = 0 if side > 0 else 1
             big = home._width(title, theme.emphasis()) <= room
             label(draw, edge, line - (4 if big else 0)*k, title, big=big, anchor=anchor, width=room)
-            label(draw, edge, line + 25*k, device, color, anchor=anchor, width=room)
+            label(draw, edge, line + 25*k, device, color, anchor=anchor, width=room, end=True)
         for i, (text, color) in enumerate(notes):
             label(draw, x + 18*k, y + (14 + 27*i)*k, text, color, width=w*.36)
     return draw_figure
@@ -262,7 +265,7 @@ def signal(device, level):
             while p < q:
                 draw.add_line((p, cy), (min(p+7*k, q), cy), home.MUTED, 1.6*k)
                 p += 14*k
-        label(draw, a, cy + r*1.4, device, anchor=.5, width=w*.46)
+        label(draw, a, cy + r*1.4, device, anchor=.5, width=w*.46, end=True)
         label(draw, b, cy + r*1.4, 'Receiver', anchor=.5)
         left, right, bar = x + 40*k, x + w - 40*k, y + h*.79
         draw.add_line((left, y + h*.58), (right, y + h*.58), home.LINE)

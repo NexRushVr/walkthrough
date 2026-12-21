@@ -13,7 +13,7 @@ If something just went wrong, choose **Save last 5 minutes** in the openhouse ov
 | File | What to do |
 | --- | --- |
 | Your report, for example `openhouse-report-20000101-120000-12345.zip` | Leave it zipped. It needs one [recording with a supported name](recordings-and-replay.md#use-your-own-session) under `recording/` and a room map at `config/roommap.json`. |
-| Walkthrough source, for example `walkthrough-main.zip` | On this repository's main page choose **Code > Download ZIP**, then **Extract All**. Find the folder containing `pyproject.toml`. |
+| Walkthrough, [walkthrough-0.2.0-beta.7.zip](https://github.com/NexRushVr/walkthrough/releases/download/v0.2.0-beta.7/walkthrough-0.2.0-beta.7.zip) | Right-click it and choose **Extract All**. Find the folder containing `pyproject.toml`. |
 | [openhouse Windows release](https://github.com/YusufOzmen01/openhouse/releases) such as `openhouse-windows-x64.zip` | Extract it separately. Find `apps\lhtool.exe`. The installer leaves it out. Use a release at least as new as the recording. |
 
 ### Run one report

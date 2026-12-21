@@ -98,11 +98,14 @@ def tracking(key, section, plain=False):
             return Finding(clock(key, section, None), 'Tracking losses appear without timestamps. '
                            'Insufficient timing evidence to measure them.',
                            'Save a report whose driver log has timestamps.', target, state=UNKNOWN)
+        if idle := v.never_tracked(section):
+            return Finding(clock(key, section, None), f'{idle[0]} never started tracking.',
+                           'If you wore it, check that it can see a base station.', target, idle[0], state=UNKNOWN)
         return Finding(clock(key, section, None), 'No tracking interruptions were detected.' if plain else
                        'No timed transition from tracking into loss.',
                        'Check the recording covers the symptom and the device was connected.', target, state=CLEAR)
 
-    i, loss = max(enumerate(section['losses']), key=lambda item: item[1]['duration_s'] or 0)
+    i, loss = max(enumerate(section['losses']), key=lambda item: v.lasted(item[1], section))
     source = clock(key, section, loss.get('start_s'), plain)
     target += f'-loss-{i}'
     device = loss['device']

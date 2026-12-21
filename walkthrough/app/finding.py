@@ -8,6 +8,7 @@ from typing import Callable
 from imgui_bundle import IM_COL32, imgui
 
 from walkthrough import verdicts as v
+from walkthrough.body_roles import places
 from walkthrough.report import recording_time
 
 from . import home, pictures, theme, tips
@@ -230,13 +231,13 @@ def _trackers(app):
     groups = _placements(app)
     marks, callouts, named = {}, [], set()
     for role, group in sorted(groups.items(), key=lambda item: item[0] in pictures.JOINTS):
-        kind = 'warn' if len(group) > 1 else 'good' if group[0][1] else 'guess'
+        kind = 'warn' if len(group) > places(role) else 'good' if all(sure for _, sure in group) else 'guess'
         marks.update({side: kind for side in _sides(role)})
     # Name shared placements first, then confirmed ones. One label fits on each side of the figure.
-    for role, group in sorted(groups.items(), key=lambda item: len(item[1]) < 2):
+    for role, group in sorted(groups.items(), key=lambda item: len(item[1]) <= places(item[0])):
         side = 'left' if role.startswith('left') else 'right'
-        shared = len(group) > 1
-        if side not in named and (shared or group[0][1]):
+        shared = len(group) > places(role)
+        if side not in named and (shared or len(group) == 1 and group[0][1]):
             named.add(side)
             callouts.append((_sides(role)[-1], role.capitalize(), f'{len(group)} trackers' if shared else group[0][0],
                              pictures.AMBER if shared else pictures.GREEN))
@@ -308,7 +309,7 @@ def _history(app):
         notes += ((theme.GOOD, 'Watching for new receiver readings while Walkthrough is open.'),)
     more = 'All channels, readings, receivers and settings'
     if view is None or not view.events:
-        loading = state.loading is not None or app.busy and view is None
+        loading = state.loading is not None or app.busy and app.worker_area == 'radio' and view is None
         lines = 'Read the openhouse logs on this PC, or import saved logs and channel scans.',
         if loading:
             headline, lines = 'Loading radio history...', ()
@@ -338,6 +339,9 @@ def _history(app):
     else:
         headline, rating = 'No channel got much noisier than usual.', v.GOOD if supported else v.UNKNOWN
         lines = ('Short bursts between scans can be missed.',)
+        if app.anonymize:  # Half-day averages flatten a rise of a few minutes.
+            rating = v.UNKNOWN
+            lines = ('Anonymous mode shows half-day averages, so it can hide a short rise.',)
     if not supported:
         lines += ('Readings are sparse. Import more scans to check again.',)
     return Finding(rating, headline, lines, (*watching, imports, _expand(app, 'Show all channels')),
