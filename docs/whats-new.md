@@ -1,5 +1,10 @@
 # What's new
 
+## Since beta 7
+
+- Reports can be ready in about half the time on a PC whose CPU has efficiency cores. Windows ran the replay on those slower cores. Choose the **Background** replay speed if you want it out of the way.
+- Opening a recording again from its saved analysis takes about half as long.
+
 ## Beta 7 (0.2.0b7)
 
 - The left sidebar stays put. Rows keep their size and place on every page and when you open **Advanced**. **Help & glossary** and **About** stay at the bottom, and the highlighted row always matches the page you are on.

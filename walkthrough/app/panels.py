@@ -385,7 +385,8 @@ def _setup(app):
                                  [name.title() for name in priorities])
     if changed:
         app.choose_replay_priority(priorities[index])
-    tips.text('Background gives other apps priority. Fast gives replay more CPU time when busy.')
+    tips.text('Background gives other apps priority and can take twice as long. '
+              'Fast gives replay more CPU time when busy.')
     if tips.button('Choose scratch folder'):
         app.pick_scratch()
     _reflection_file(app)

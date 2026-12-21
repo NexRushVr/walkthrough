@@ -1,3 +1,4 @@
+import ctypes
 import errno
 import hashlib
 import json
@@ -5,6 +6,8 @@ import os
 from pathlib import Path
 from shutil import disk_usage
 import struct
+import subprocess
+import sys
 import zipfile
 
 import pytest
@@ -617,3 +620,24 @@ def test_capabilities_leaves_no_folder_behind(replay, tmp_path):
     scratch = tmp_path / 'capability-scratch'
     assert replay.capabilities(fake, scratch=scratch) == {'replay', 'hitlog'}
     assert not list(scratch.iterdir())
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows power throttling')
+def test_full_speed_reaches_windows(replay):
+    class State(ctypes.Structure):
+        _fields_ = [('Version', ctypes.c_ulong), ('ControlMask', ctypes.c_ulong), ('StateMask', ctypes.c_ulong)]
+
+    query = ctypes.WinDLL('kernel32').GetProcessInformation
+    query.argtypes = ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong
+    with subprocess.Popen([sys.executable, '-c', 'input()'], stdin=subprocess.PIPE,
+                          creationflags=replay.NO_WINDOW) as child:
+        if not replay.full_speed(child._handle):
+            pytest.skip('this Windows has no power throttling setting')
+        state = State(1)
+        if query(int(child._handle), 4, ctypes.byref(state), ctypes.sizeof(state)):
+            assert (state.ControlMask, state.StateMask) == (1, 0)
+            assert replay.full_speed(child._handle, on=False)
+            query(int(child._handle), 4, ctypes.byref(state), ctypes.sizeof(state))
+            assert (state.ControlMask, state.StateMask) == (0, 0)
+    # A process that is gone, or an older Windows, is not an error.
+    assert replay.full_speed(0x7ffffff0) is False

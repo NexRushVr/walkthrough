@@ -110,9 +110,12 @@ Comparisons replay only the recordings that lack a linked report. The desktop ap
 
 | Replay speed | Windows priority | When to use it |
 |---|---|---|
-| `background` | Below Normal | Give other apps first use of the CPU. |
+| `background` | Below Normal | Give other apps first use of the CPU. Can take about twice as long. |
 | `normal` (default) | Normal | Share CPU time with other apps at normal priority. |
 | `fast` | Above Normal | Give replay priority when the CPU is busy. |
+
+With `normal` and `fast`, Walkthrough also asks Windows not to save energy on the replay. On a CPU with
+efficiency cores, Windows otherwise runs it on those slower cores. `background` leaves that to Windows.
 
 The setting affects scheduling. Recording timestamps and video playback speed stay the same.
 Walkthrough requests eight room solver threads for offline replay. Set `LH_SOLVER_THREADS`

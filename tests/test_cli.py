@@ -100,8 +100,14 @@ def test_replay_launch_options(run_cli, tmp_path, monkeypatch, capsys, priority,
         return launch(command, **kwargs)
 
     monkeypatch.setattr(replay.subprocess, 'Popen', observe)
+    speeds = []
+    monkeypatch.setattr(replay, 'full_speed', lambda handle=None, on=True: speeds.append((handle, on)))
     options = ['--replay-priority', priority] if priority else []
     assert run(tmp_path / 'report', *options) == 0
+    # This process, and then the replay unless it runs in the background.
+    assert speeds[0] == (None, priority != 'background')
+    assert [on for _, on in speeds[1:]] == ([] if priority == 'background' else [True])
+    assert os.name != 'nt' or all(handle for handle, _ in speeds[1:])
     (command, kwargs), = calls
     assert command[command.index('--rate') + 1] == '20'
     assert kwargs['creationflags'] == replay.NO_WINDOW | getattr(replay.subprocess, flag, 0)

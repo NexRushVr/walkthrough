@@ -83,6 +83,8 @@ def _check_decoded(cache, recording_hash):
 def analyze(source, scratch, tool, stage, cancel, room, *, anonymize=False, remembered=False,
             keep_scratch=False, no_cache=False, cache_root=None, need_arrays=True, expected_recording=None,
             expected_room=None, replay_priority='normal'):
+    # Reading the recording and the replay takes a while too. One app runs several analyses.
+    replay.full_speed(on=replay_priority != 'background')
     archive_hash = None
     if not isinstance(source, replay.Inputs) and not replay.local_path(source).is_file():
         raise FileNotFoundError(replay.NOT_FOUND)  # before hashing, so a typo gets the plain message

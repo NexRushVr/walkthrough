@@ -1202,12 +1202,37 @@ def add_priority_argument(parser):
                         help='Windows process priority for offline replay (default: normal)')
 
 
+def full_speed(handle=None, on=True):
+    """Let Windows use the fast cores for a process (default: this one), or decide again. True if it agreed.
+
+    Windows runs work without a window at an energy-saving speed. On a CPU with efficiency
+    cores that made a replay take about twice as long. Older versions keep their default.
+    """
+    if os.name != 'nt':
+        return False
+
+    class PowerThrottling(ctypes.Structure):
+        _fields_ = [('Version', wintypes.ULONG), ('ControlMask', wintypes.ULONG), ('StateMask', wintypes.ULONG)]
+
+    try:
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel.SetProcessInformation.argtypes = wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD
+        state = PowerThrottling(1, 1 if on else 0, 0)  # Control the execution speed: no saving. Or no control.
+        return bool(kernel.SetProcessInformation(handle or kernel.GetCurrentProcess(), 4,  # ProcessPowerThrottling
+                                                 ctypes.byref(state), ctypes.sizeof(state)))
+    except (AttributeError, OSError, ctypes.ArgumentError):
+        return False
+
+
 def _run_session(command, directory, env, stdout, stderr, cancel, progress=None, replay_priority='normal'):
     with stdout.open('xb') as out, stderr.open('xb') as err:
         _check_steamvr()
         check_cancel(cancel)
         with subprocess.Popen(command, cwd=directory, env=env, stdout=out, stderr=err,
                               creationflags=PRIORITY_FLAGS[replay_priority] | NO_WINDOW) as process:
+            if replay_priority != 'background':
+                full_speed(getattr(process, '_handle', None))
             elapsed = 0
             try:
                 while True:
@@ -1325,10 +1350,13 @@ def restore_result(root, identity, names, scratch, cancel, *, video=False):
     folder = saved.restore(root, identity, names, scratch, cancel)
     if folder:
         result = ReplayResult(*(folder / name for name in saved.REPLAY_FILES))
-        try:
-            validate_result(result, cancel, video=video)
-        except (ValueError, OSError):
-            return None
+        # The digests just matched, and a recording's replay is parsed in full before it is saved
+        # (Analysis.save). Video windows are checked again: their station rules depend on the caller.
+        if video:
+            try:
+                validate_result(result, cancel, video=True)
+            except (ValueError, OSError):
+                return None
         return result
     return None
 

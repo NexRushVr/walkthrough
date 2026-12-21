@@ -630,30 +630,23 @@ def test_do_not_save_malformed_replay(raw, tmp_path, monkeypatch, attempt):
     assert len(list(saved.location().iterdir())) == 2
 
 
-@pytest.mark.parametrize('attempt', [1, 2])
+@pytest.mark.parametrize('damaged', [0, 1])  # the recording's analysis and the clip's
 @pytest.mark.parametrize('artifact', ['trace.jsonl', 'roommap.json', 'stdout.jsonl'])
-def test_retry_malformed_restore_once(raw, tmp_path, monkeypatch, attempt, artifact):
+def test_retry_damaged_analysis_once(raw, tmp_path, monkeypatch, damaged, artifact):
     from walkthrough import saved
 
     path, tool = raw
     first = tmp_path / 'original.zip'
     trim.trim(path, first, start=12., end=17., lhtool=tool)
-    restore, run = saved.restore, replay._run_session
-    hits, calls = [], []
-
-    def broken(*args):
-        result = restore(*args)
-        if result:
-            hits.append(result)
-            if len(hits) == attempt:
-                (result / artifact).write_bytes(b'{"state":')
-        return result
+    entries = sorted(saved.location().iterdir())
+    assert len(entries) == 2
+    (entries[damaged] / artifact).write_bytes(b'{"state":')
+    run, calls = replay._run_session, []
 
     def counted(*args):
         calls.append(args[-1])
         return run(*args)
 
-    monkeypatch.setattr(saved, 'restore', broken)
     monkeypatch.setattr(replay, '_run_session', counted)
     second = tmp_path / 'again.zip'
     trim.trim(path, second, start=12., end=17., lhtool=tool, replay_priority='fast')

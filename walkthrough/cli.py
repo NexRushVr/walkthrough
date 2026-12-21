@@ -230,7 +230,7 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
             shared_recording = 'Shared session'
             privacy.apply(staged, mapping, shared_recording=shared_recording)
             _write_index(staged / 'index.html', shared_recording, note=inputs.room_note)
-        # Saving or restoring an analysis already validates the replay. Check bypassed runs too.
+        # Saving an analysis validates the replay, and a restored one was saved that way. Check bypassed runs too.
         if no_cache or keep_scratch:
             replay.validate_result(result, cancel)
         run.save(cancel)

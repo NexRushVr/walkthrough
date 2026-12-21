@@ -465,6 +465,25 @@ def test_recheck_hit_inputs(session, tmp_path, monkeypatch, when, changed):
     assert not out.exists()
 
 
+def test_saved_recording_is_parsed_once(session, tmp_path, monkeypatch):
+    """A replay is checked in full before it is saved. Its digests are enough when it comes back."""
+    source, tool = session
+    checked, native = [], []
+    validate, run = replay.validate_result, replay._run_session
+    monkeypatch.setattr(replay, 'validate_result', lambda *a, **k: checked.append(a) or validate(*a, **k))
+    monkeypatch.setattr(replay, '_run_session', lambda *a: native.append(a) or run(*a))
+    cli.run_all(source, tmp_path / 'first', lhtool=tool)
+    assert len(checked) == len(native) == 1
+    cli.run_all(source, tmp_path / 'second', lhtool=tool)
+    assert len(checked) == len(native) == 1
+    # A damaged copy no longer matches its digest, so the recording is replayed and checked again.
+    entry, = saved.location().iterdir()
+    trace = entry / 'trace.jsonl'
+    trace.write_bytes(trace.read_bytes()[:-2])
+    cli.run_all(source, tmp_path / 'third', lhtool=tool)
+    assert len(checked) == len(native) == 2
+
+
 def test_video_retries_invalid_saved_poses(session, tmp_path, monkeypatch):
     source, tool = session
     inputs = replay.intake(source)
