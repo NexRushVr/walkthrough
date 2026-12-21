@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "walkthrough"
-version = "0.2.0b7"
+version = "0.2.0b8"
 description = "A walkthrough of your openhouse sessions."
 requires-python = ">=3.10"
 dependencies = ["numpy"]

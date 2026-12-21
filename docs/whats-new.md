@@ -1,6 +1,6 @@
 # What's new
 
-## Since beta 7
+## Beta 8 (0.2.0b8)
 
 - Reports can be ready in about half the time on a PC whose CPU has efficiency cores. Windows ran the replay on those slower cores. Choose the **Background** replay speed if you want it out of the way.
 - Opening a recording again from its saved analysis takes about half as long.

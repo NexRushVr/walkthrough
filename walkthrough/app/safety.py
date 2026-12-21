@@ -12,7 +12,7 @@ import threading
 import traceback
 
 
-VERSION = '0.2.0b7'
+VERSION = '0.2.0b8'
 FATAL = ('Walkthrough hit a problem and has to close. Details were saved to the Walkthrough folder '
          'in your local app data.')
 UNSAVED = 'Walkthrough hit a problem and has to close. Details could NOT be saved.'
