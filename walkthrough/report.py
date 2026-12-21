@@ -166,8 +166,42 @@ def groups(indices, *values):
 
 
 def walk_voxels(start, end, size):
-    """3D grid traversal on a segment. Excludes the base and the observed endpoint voxels."""
-    start, end = np.asarray(start) / size, np.asarray(end) / size
+    """3D grid traversal on a segment. Excludes the base and the observed endpoint voxels.
+
+    Plain floats, not three-element NumPy arrays: the coverage carve walks tens of thousands of rays, and the
+    per-step array overhead was most of its time. The arithmetic is the same IEEE double math, step for step.
+    """
+    if not (isinstance(size, (int, float)) and math.isfinite(size) and size):
+        # NumPy scalars, zero and non-finite sizes keep the array arithmetic they always had.
+        yield from _walk_voxels_arrays(np.asarray(start, float) / size, np.asarray(end, float) / size)
+        return
+    start, end = [float(value) / size for value in start], [float(value) / size for value in end]
+    if not all(map(math.isfinite, (*start, *end))):
+        yield from _walk_voxels_arrays(start, end)
+        return
+    cell = [math.floor(value) for value in start]
+    stop = [math.floor(value) for value in end]
+    step, delta, t = [0, 0, 0], [math.inf] * 3, [math.inf] * 3
+    for axis in range(3):
+        span = end[axis] - start[axis]
+        if span:
+            step[axis] = 1 if span > 0 else -1
+            delta[axis] = 1 / abs(span)
+            t[axis] = ((cell[axis] + 1 if span > 0 else cell[axis]) - start[axis]) / span
+    while cell != stop:
+        active = [axis for axis in range(3) if cell[axis] != stop[axis]]
+        crossing = min(t[axis] for axis in active) + 1e-10
+        for axis in active:
+            if t[axis] <= crossing:
+                cell[axis] += step[axis]
+                t[axis] += delta[axis]
+        if cell != stop:
+            yield tuple(cell)
+
+
+def _walk_voxels_arrays(start, end):
+    """The original array walk, for unusual sizes and inputs that are not finite."""
+    start, end = np.asarray(start, float), np.asarray(end, float)
     cell, stop = np.floor(start).astype(int), np.floor(end).astype(int)
     step = np.sign(end - start).astype(int)
     delta = np.divide(1, abs(end - start), out=np.full(3, np.inf), where=step != 0)
