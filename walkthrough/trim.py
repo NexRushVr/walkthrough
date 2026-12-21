@@ -307,6 +307,8 @@ def trim(source, out, *, start=None, end=None, clip=None, active_only=False, pre
     parent = replay._scratch_location(scratch_dir or gettempdir())
     parent.mkdir(parents=True, exist_ok=True)
     replay.check_cancel(cancel)
+    if not original.is_file():
+        raise FileNotFoundError(replay.NOT_FOUND)
     digest = extract.sha256(original, cancel)
     with ExitStack() as cleanup:
         temporary = cleanup.enter_context(TemporaryFolder(prefix='trim-', dir=parent))

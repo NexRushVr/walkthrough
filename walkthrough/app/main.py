@@ -652,7 +652,10 @@ class App:
 
     @safety.action('picker')
     def pick_lhtool(self):
-        self._pick_file('Choose lhtool.exe', Path.home(), ['Replay tool', 'lhtool.exe'], self.choose_lhtool)
+        # Where the README tells players to extract the openhouse release.
+        downloads = Path.home() / 'Downloads'
+        self._pick_file('Choose lhtool.exe', downloads if downloads.is_dir() else Path.home(),
+                        ['Replay tool', 'lhtool.exe'], self.choose_lhtool)
 
     @safety.action('tool')
     def choose_use_saved(self, enabled):
@@ -778,7 +781,7 @@ class App:
             count = len(replay._lhtool_candidates())
             tool = replay.find_lhtool(anonymize=True, driver=driver)
         except FileNotFoundError:
-            info = f'Replay tool: no lhtool.exe found. Go to {replay.TOOL_PICKER}'
+            info = 'Replay tool: ' + replay.APP_MISSING_LHTOOL.replace(f', or pick lhtool.exe in {replay.TOOL_PICKER}', f', or use Choose replay tool... ({replay.TOOL_PICKER[:-len(" > Choose replay tool...")]}).')
             return None, info, replay.driver_note(None, driver, anonymize=not private)
         name = replay.lhtool_build(tool).name(anonymize=not private)
         found = 'found' if count == 1 else f'1 of {count} found'

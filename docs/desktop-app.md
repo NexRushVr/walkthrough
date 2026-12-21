@@ -9,9 +9,9 @@ py -3.12 -m pip install ".[app]"
 py -3.12 -m walkthrough.app
 ```
 
-For Python 3.10 or 3.11, replace `-3.12` in both commands with your version. If `py` is missing and `python` starts the right version, replace `py -3.12` with `python` in both. Add `--anonymize` to the start command to replace identifiers in reports and hide paths in messages.
+For Python 3.10 or 3.11, replace `-3.12` in both commands with your version. Python 3.13 and newer cannot run the app yet: install 3.12 beside it and use `py -3.12`. If `py` is missing and `python` starts the right version, replace `py -3.12` with `python` in both. Add `--anonymize` to the start command to replace identifiers in reports and hide paths in messages.
 
-1. Choose **Home > Open recording** for your zip. **Try the demo** is beside it and needs no headset or replay tool.
+1. Choose **Home > Open recording** for your zip. **Try the demo**, at the top of **Home**, needs no headset or replay tool.
 2. After replay, read the main finding at the top of **Home**. The opening buttons get smaller so you can see your results.
 3. Choose a card to see one answer, one picture and one next step. Open **More detail** for every measurement and setting.
 4. Choose **Overview > More detail > Open full report** to see all the pages. The app needs OpenGL 3.3 and uses Microsoft Edge to open reports and create optional PNGs.

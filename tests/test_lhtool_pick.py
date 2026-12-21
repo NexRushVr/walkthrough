@@ -531,7 +531,7 @@ def test_app_remembers_browsed_tool(app_module, tmp_path):
     again.forget_lhtool()
     settle_tool(again)
     assert json.loads(settings.read_text()) == {} and again.lhtool is None
-    assert again.tool_info.startswith('Replay tool: no lhtool.exe found.')
+    assert again.tool_info.startswith('Replay tool: lhtool.exe was not found: extract the openhouse Windows release zip in Downloads.')
     assert app_module.App(tmp_path / 'r', tmp_path / 's', settings=settings).lhtool is None
 
 

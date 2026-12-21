@@ -47,6 +47,13 @@ SELECTED_ALTERNATIVE = 'Omit --lhtool, or choose Search for lhtool automatically
 TOOL_PICKER = 'Advanced > Replay settings > Choose replay tool...'
 TOOL_HELP = (r'Extract a matching or newer Windows release ZIP and select apps\lhtool.exe '
              f'with --lhtool or use {TOOL_PICKER} {RELEASES}')
+# The first sentence alone must get a new player unstuck: the status line keeps only that when space is short.
+APP_MISSING_LHTOOL = ('lhtool.exe was not found: extract the openhouse Windows release zip in Downloads. '
+                      f'The openhouse installer leaves it out. Download the zip from {RELEASES} and choose '
+                      f'Extract All, or pick lhtool.exe in {TOOL_PICKER}')
+PICKED_MISSING = ('The lhtool.exe you chose is no longer there: choose it again, or choose Search for lhtool '
+                  f'automatically. Both are in {TOOL_PICKER[:-len(" > Choose replay tool...")]}.')
+NOT_FOUND = 'Recording or report zip not found. Select the closed file on your local disk.'
 STEAMVR_MESSAGE = 'SteamVR is running (vrserver.exe). Exit SteamVR before replaying.'
 ZIP_READ_ERROR = 'Could not read the bug-report zip. Export it again and retry.'
 INPUT_CHANGED = 'The recording, room map or replay tool changed. Open the recording again.'
@@ -100,6 +107,10 @@ class RunCancelled(RuntimeError):
 
 class InputError(ValueError):
     """Recovery advice containing only fixed text safe for anonymous reports."""
+
+
+class PickedToolMissing(FileNotFoundError):
+    """The tool chosen by hand or with --lhtool is gone. The automatic search never ran."""
 
 
 class MissingLHTool(InputError):
@@ -366,7 +377,7 @@ def find_lhtool(explicit: Path | None = None, *, anonymize=False, recorded=None,
         candidate = local_path(explicit)
         if candidate.is_file():
             return candidate
-        raise FileNotFoundError(MISSING_LHTOOL)
+        raise PickedToolMissing(MISSING_LHTOOL)
 
     candidates = _lhtool_candidates()
     if not candidates:
@@ -419,7 +430,7 @@ def intake(path, *, scratch: Path | None = None, cancel=None, room_override=None
     """Locate a capture and room map, or extract the selected bug-report members."""
     path = local_path(path)
     if not path.is_file():
-        raise FileNotFoundError('Recording or report zip not found. Select the closed file on your local disk.')
+        raise FileNotFoundError(NOT_FOUND)
     if path.suffix.lower() == '.zip':
         if room_override is not None:
             raise InputError('A zip uses its embedded room. Use --room only with a loose recording.')

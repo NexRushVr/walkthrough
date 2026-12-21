@@ -16,9 +16,15 @@ VERSION = '0.2.0b6'
 FATAL = ('Walkthrough hit a problem and has to close. Details were saved to the Walkthrough folder '
          'in your local app data.')
 UNSAVED = 'Walkthrough hit a problem and has to close. Details could NOT be saved.'
+NO_WHEELS = ('This Python cannot run the desktop app. Install 64-bit Python 3.12, then in the folder with '
+             'pyproject.toml run py -3.12 -m pip install ".[app]" and py -3.12 -m walkthrough.app.')
 INSTALL_APP = ('A desktop package is missing. In the folder with pyproject.toml, run '
-               'python -m pip install ".[app]" in PowerShell. If you start with py -3.12, '
-               'run py -3.12 -m pip install ".[app]" instead.')
+               f'py -{sys.version_info[0]}.{sys.version_info[1]} -m pip install ".[app]" in PowerShell, with the '
+               'same Python you start Walkthrough with. If you start it with python, run '
+               'python -m pip install ".[app]" instead.')
+# The pinned desktop package has 64-bit Windows wheels for Python 3.10 to 3.12 only.
+if sys.version_info >= (3, 13) or sys.maxsize < 2**32:
+    INSTALL_APP = NO_WHEELS
 MESSAGES = {
     'window layout': 'The window layout hit a problem.',
     'tab': 'This tab hit a problem. Details were saved.',
@@ -200,8 +206,10 @@ def failure(where, error):
         return 'Not enough space. Free disk space or choose another scratch folder.'
     if isinstance(error, replay.LHToolError):
         return f'lhtool may be incompatible. Select a matching or newer build in {replay.TOOL_PICKER}'
+    if isinstance(error, replay.PickedToolMissing) or isinstance(error.__cause__, replay.PickedToolMissing):
+        return replay.PICKED_MISSING
     if isinstance(error, replay.MissingLHTool):
-        return f'lhtool.exe was not found. Go to {replay.TOOL_PICKER}'
+        return replay.APP_MISSING_LHTOOL
     if isinstance(error, replay.InputError):
         from walkthrough import catalog
 
@@ -213,7 +221,7 @@ def failure(where, error):
             if text == hint:
                 return text
         if hint == replay.MISSING_LHTOOL:
-            return f'lhtool.exe was not found. Go to {replay.TOOL_PICKER}'
+            return replay.APP_MISSING_LHTOOL
         if hint.startswith('The bug-report zip is missing recording/'):
             return 'The zip has no recording. Export a bug report with a recording included.'
         if hint == 'The bug-report zip is missing config/roommap.json. Export a bug report with its saved room map.':

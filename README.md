@@ -81,6 +81,8 @@ Your movement, what each base station reached and where the radio struggled, all
 
 You need Windows 10 or 11 and 64-bit Python 3.12. On the [Python 3.12 page](https://www.python.org/downloads/release/python-31210/), scroll to **Files** and get **Windows installer (64-bit)**.
 
+Already have Python? Run `py --list` in PowerShell. 64-bit Python 3.10 and 3.11 work too: put your version in place of `-3.12` below, for example `py -3.11`. Python 3.13 and newer can't run the app yet, so install 3.12 beside it.
+
 1. On this page choose **Code > Download ZIP**, then **Extract All**.
 2. Open the folder that contains `pyproject.toml`. Type `powershell` in the address bar and press Enter.
 3. Run the first command once. Use the second to start the app.
@@ -97,6 +99,8 @@ py -3.12 -m walkthrough.app
 1. Right after something goes wrong, choose **Save last 5 minutes** in the openhouse overlay.
 2. Download the [openhouse Windows release](https://github.com/YusufOzmen01/openhouse/releases) zip. Right-click it in Downloads and choose **Extract All**. Keep the folder name, so Walkthrough can find the `lhtool.exe` inside. Use a release at least as new as your recording.
 3. Exit SteamVR. In Walkthrough choose **Open recording** and pick your zip from `Documents\openhouse reports`.
+
+Why two downloads? Walkthrough replays your recording with `lhtool.exe`, a tool that comes with openhouse. The openhouse installer leaves it out, so it comes from the release zip.
 
 Stuck? See [the desktop app guide](docs/desktop-app.md).
 

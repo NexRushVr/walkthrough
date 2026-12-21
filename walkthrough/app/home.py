@@ -417,7 +417,7 @@ def footer(app):
         text = 'Demo recording' if app.result.synthetic else 'Recording checks'
         end = f'{recording_time(data.room.get("duration"))} replay   /   {len(data.body["devices"])} devices'
     else:
-        text, end = 'No recording open', 'Drop a recording and its matching roommap.json together.'
+        text, end = 'No recording open', 'Drop a bug-report ZIP here, or a recording with its roommap.json.'
     width = imgui.get_content_region_avail().x
     imgui.text_unformatted(text)
     if width > imgui.calc_text_size(text+end).x + 32:

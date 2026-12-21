@@ -39,6 +39,9 @@ class RunResult:
     source: Path | replay.Inputs | None = None
 
 
+
+COPY_AS_PATH = 'Put the path in quotes. In File Explorer, Shift + right-click the file and choose Copy as path.'
+
 def error_message(error, anonymize, *, sharing=False):
     """Never interpolate OS errors, decoder text or tool output into anonymous messages."""
     if anonymize and isinstance(error, replay.MissingLHTool):
@@ -57,6 +60,8 @@ def error_message(error, anonymize, *, sharing=False):
         return error.recovery
     if isinstance(error, FileExistsError):
         return 'Output already exists. Choose a new folder with --out.'
+    if isinstance(error, FileNotFoundError) and error.args == (replay.NOT_FOUND,):
+        return replay.NOT_FOUND  # main adds the File Explorer tip; the MCP server reuses this text without it
     if isinstance(error, FileNotFoundError):
         return 'File not found. Check the recording, room map, replay tool and any optional inputs.'
     if isinstance(error, OSError):
@@ -350,6 +355,8 @@ def main(argv=None):
             message = error_message(error, anonymous)
             if message == catalog.EMPTY_REPORT:
                 message += ' Select it with --out.'
+            elif message == replay.NOT_FOUND:
+                message += ' ' + COPY_AS_PATH
         print(f'walkthrough: {message}', file=sys.stderr)
         return 1
     if anonymous:

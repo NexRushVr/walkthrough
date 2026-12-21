@@ -735,7 +735,7 @@ def test_overview_shows_driver_and_match(app_module, replay, tmp_path):
     steamvr(tmp_path, '1.2.3-1a2b3c4')
     app = app_module.App(tmp_path / 'reports', tmp_path / 'scratch')
     app.refresh_tool()
-    assert app.tool_info.startswith('Replay tool: no lhtool.exe found.') and app.driver_info == NO_TOOL
+    assert app.tool_info.startswith('Replay tool: lhtool.exe was not found: extract the openhouse Windows release zip in Downloads.') and app.driver_info == NO_TOOL
     built = downloads_release(tmp_path, 'openhouse-built', 1000, {'version': '1.2.3-1a2b3c4'})
     app.refresh_tool()
     assert app.tool_path == built

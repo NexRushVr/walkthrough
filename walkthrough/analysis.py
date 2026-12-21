@@ -84,6 +84,8 @@ def analyze(source, scratch, tool, stage, cancel, room, *, anonymize=False, reme
             keep_scratch=False, no_cache=False, cache_root=None, need_arrays=True, expected_recording=None,
             expected_room=None, replay_priority='normal'):
     archive_hash = None
+    if not isinstance(source, replay.Inputs) and not replay.local_path(source).is_file():
+        raise FileNotFoundError(replay.NOT_FOUND)  # before hashing, so a typo gets the plain message
     if not isinstance(source, replay.Inputs) and Path(source).suffix.lower() == '.zip':
         archive_hash = extract.sha256(replay.local_path(source), cancel)
     inputs, tool = replay.prepare(source, scratch, tool, stage, cancel, room, anonymize=anonymize,
