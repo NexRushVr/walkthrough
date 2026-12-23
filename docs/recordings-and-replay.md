@@ -66,7 +66,7 @@ If you build openhouse yourself and copy `driver_lighthouse.dll` into `SteamVR\d
 
 Walkthrough reads the driver's build without starting or loading it. It finds SteamVR through `%LOCALAPPDATA%\openvr\openvrpaths.vrpath` (the first `runtime` folder with a lighthouse driver, plus any `external_drivers` folder with one), or through the default Steam folder when that file is missing. In the driver it reads only the `openhouse-version:<version>;` marker that openhouse writes for its installer. Other version-like text in the file belongs to bundled libraries and is ignored. SteamVR's own driver, openhouse drivers older than 1.0.4, stamps that are not a plain version (such as `-local` or `-rc1` builds), network or relative paths, and drivers that name more than one build are treated as "no openhouse driver", and the order above applies. Links inside the SteamVR folder or at the driver file are refused; a linked SteamVR or `openvr` folder on a local disk is followed.
 
-The command line and **Advanced > Replay settings** show your driver's version and whether the replay tool is from that build. If none matches, you may see this message.
+The command line and **Advanced > Replay settings** show your driver's version and whether the replay tool is from that build. If none matches, you may see this message on the command line. The app says which release zip to extract or which button to use.
 
 > Your SteamVR driver is 1.0.5 (abcdef0). No lhtool.exe from that build was found. Select the lhtool.exe built with it, or set OPENHOUSE_HOME to a folder that has apps\lhtool.exe and the BUILD.json or VERSION.txt from that build.
 

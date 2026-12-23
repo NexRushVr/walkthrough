@@ -441,6 +441,26 @@ NO_TOOL = ('Your SteamVR driver is 1.2.3 (1a2b3c4). No lhtool.exe was found. ' +
            ' Extract a matching or newer Windows release ZIP and select apps\\lhtool.exe '
            'with --lhtool or use Advanced > Replay settings > Choose replay tool... '
            'https://github.com/YusufOzmen01/openhouse/releases')
+APP_NO_TOOL = ('Your SteamVR driver is 1.2.3 (1a2b3c4). No lhtool.exe was found. For the best match, extract the '
+               'openhouse Windows release zip of that version in Downloads. If you built the driver yourself, use '
+               'Choose replay tool... to pick the lhtool.exe from that build.')
+
+
+def test_app_says_what_to_click(app_module, replay, tmp_path):
+    steamvr(tmp_path, '1.2.3-1a2b3c4')
+    downloads_release(tmp_path, 'openhouse-other', 2000, {'version': '1.2.9-5e6f7a8'})
+    app = app_module.App(tmp_path / 'reports', tmp_path / 'scratch')
+    app.refresh_tool()
+    assert app.driver_info == APP_NO_TOOL.replace('No lhtool.exe was found.', 'No lhtool.exe from that build was found.')
+    for note in (NO_MATCH, NO_TOOL, NO_VERSION):
+        words = replay.app_driver_note(note)
+        assert 'OPENHOUSE_HOME' not in words and '--lhtool' not in words and 'Omit' not in words
+    assert replay.app_driver_note(None) is None
+    # The Preflight list of a run shows the same words.
+    app.events.put(('progress', (NO_MATCH, .04)))
+    app.events.put(('progress', ('Room map beside recording', .02)))
+    app.poll()
+    assert app.checks == [replay.app_driver_note(NO_MATCH), 'Room map beside recording']
 
 
 def test_loose_recording_guesses_the_driver_build(replay, tmp_path):
@@ -535,7 +555,7 @@ def test_browsed_versionless_tool_explains_the_version_file(app_module, replay, 
     # A tool from the driver's build is found too: the note also names it.
     built = downloads_release(tmp_path, 'openhouse-built', 1000, {'version': '1.2.3-1a2b3c4'})
     app.refresh_tool()
-    use = replay.REMEMBERED_ALTERNATIVE if remembered else replay.SELECTED_ALTERNATIVE
+    use = 'Choose Search for lhtool automatically to use it.'
     assert app.driver_info == (f'{NO_VERSION} The automatic search would use lhtool 1.2.3 (1a2b3c4) at {built}, '
                                f'built with it. {use}')
 
@@ -630,7 +650,7 @@ def test_overview_equals_preflight(app_module, replay, tmp_path, toolset, shape,
     assert app.tool_path == used
     if driver:
         note = next(stage for stage in stages if stage.startswith('Your SteamVR driver is') and 'guessing' not in stage)
-        assert app.driver_info == note
+        assert app.driver_info == replay.app_driver_note(note)
     else:
         assert app.driver_info is None and not any('SteamVR driver' in stage for stage in stages)
 
@@ -735,7 +755,7 @@ def test_overview_shows_driver_and_match(app_module, replay, tmp_path):
     steamvr(tmp_path, '1.2.3-1a2b3c4')
     app = app_module.App(tmp_path / 'reports', tmp_path / 'scratch')
     app.refresh_tool()
-    assert app.tool_info.startswith('Replay tool: lhtool.exe was not found: extract the openhouse Windows release zip in Downloads.') and app.driver_info == NO_TOOL
+    assert app.tool_info.startswith('Replay tool: lhtool.exe was not found: extract the openhouse Windows release zip in Downloads.') and app.driver_info == APP_NO_TOOL
     built = downloads_release(tmp_path, 'openhouse-built', 1000, {'version': '1.2.3-1a2b3c4'})
     app.refresh_tool()
     assert app.tool_path == built
@@ -745,7 +765,7 @@ def test_overview_shows_driver_and_match(app_module, replay, tmp_path):
     settle_tool(app)
     assert app.driver_info == ('Your SteamVR driver is 1.2.3 (1a2b3c4). This lhtool is not from that build. '
                                f'The automatic search would use lhtool 1.2.3 (1a2b3c4) at {built}, built with it. '
-                               + replay.SELECTED_ALTERNATIVE)
+                               'Choose Search for lhtool automatically to use it.')
     hidden = app_module.App(tmp_path / 'reports', tmp_path / 'scratch', anonymize=True)
     hidden.refresh_tool()
     assert hidden.driver_info == 'Your SteamVR driver is 1.2.3. This lhtool is from that build.'
@@ -885,7 +905,7 @@ def test_first_driver_read_is_off_the_ui_thread(app_module, replay, tmp_path, mo
     while app.tool_info is None and monotonic() < deadline:
         app.poll()
         sleep(.01)
-    assert app.driver_info == NO_TOOL
+    assert app.driver_info == APP_NO_TOOL
 
 
 def test_whole_tool_discovery_runs_off_the_ui_thread(app_module, replay, tmp_path, monkeypatch):

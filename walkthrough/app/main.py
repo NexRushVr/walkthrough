@@ -776,17 +776,17 @@ class App:
             except (OSError, ValueError, RuntimeError):
                 name = replay.Build().name()
             info = f'Replay tool ({kind}): {name}' + (f' at {lhtool}' if private else '')
-            return lhtool, info, replay.driver_note(lhtool, driver, anonymize=not private, origin=kind)
+            return lhtool, info, replay.app_driver_note(replay.driver_note(lhtool, driver, anonymize=not private, origin=kind))
         try:
             count = len(replay._lhtool_candidates())
             tool = replay.find_lhtool(anonymize=True, driver=driver)
         except FileNotFoundError:
             info = 'Replay tool: ' + replay.APP_MISSING_LHTOOL.replace(f', or pick lhtool.exe in {replay.TOOL_PICKER}', f', or use Choose replay tool... ({replay.TOOL_PICKER[:-len(" > Choose replay tool...")]}).')
-            return None, info, replay.driver_note(None, driver, anonymize=not private)
+            return None, info, replay.app_driver_note(replay.driver_note(None, driver, anonymize=not private))
         name = replay.lhtool_build(tool).name(anonymize=not private)
         found = 'found' if count == 1 else f'1 of {count} found'
         info = f'Replay tool ({found}): {name}' + (f' at {tool}' if private else '') + f'. {ZIP_PICK}'
-        return tool, info, replay.driver_note(tool, driver, anonymize=not private)
+        return tool, info, replay.app_driver_note(replay.driver_note(tool, driver, anonymize=not private))
 
     @safety.action('tool')
     def _keep_tool_current(self):
@@ -903,6 +903,10 @@ class App:
                     if names:
                         stage = stage.replace(*names)
                     if 0 < self.fraction < .08 and not stage.startswith('Generating'):
+                        if stage.startswith('Your SteamVR driver is'):
+                            from walkthrough import replay
+
+                            stage = replay.app_driver_note(stage)
                         self.checks.append(stage)
                         stage = 'Checking the recording and replay tool'
                     self.status = stage

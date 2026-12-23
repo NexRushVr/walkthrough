@@ -1,5 +1,9 @@
 # What's new
 
+## Since beta 8
+
+- If the replay tool doesn't match your SteamVR driver, **Replay settings** now says what to download or click. It no longer mentions a technical setting.
+
 ## Beta 8 (0.2.0b8)
 
 - Reports can be ready in about half the time on a PC whose CPU has efficiency cores. Windows ran the replay on those slower cores. Choose the **Background** replay speed if you want it out of the way.

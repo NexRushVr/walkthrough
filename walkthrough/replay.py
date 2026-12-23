@@ -68,6 +68,9 @@ ZIP_NAME_ERROR = ('Invalid recording name inside the zip. Use A-Z, a-z, 0-9, hyp
 MISSING_LHTOOL = f'lhtool.exe was not found. The openhouse installer may not include it. {TOOL_HELP}'
 DRIVER_HELP = (r'Select the lhtool.exe built with it, or set OPENHOUSE_HOME to a folder that has '
                r'apps\lhtool.exe and the BUILD.json or VERSION.txt from that build.')
+# In the app: what to click, and no environment variables or command-line options.
+APP_DRIVER_HELP = ('For the best match, extract the openhouse Windows release zip of that version in Downloads. '
+                   'If you built the driver yourself, use Choose replay tool... to pick the lhtool.exe from that build.')
 DRIVER_MATCH = 'This lhtool is from that build.'
 DRIVER_SAME_VERSION = ('This lhtool is the same version. The driver names no build hash, '
                        'so Walkthrough cannot tell whether it is the same build.')
@@ -1073,6 +1076,15 @@ def driver_note(tool, driver, *, anonymize=False, origin='found'):
         return (f'{head} No lhtool.exe known to be from that build was found; '
                 f'one of the same version without a commit in its version file might be. {DRIVER_HELP}')
     return f'{head} No lhtool.exe from that build was found. {DRIVER_HELP}'
+
+
+def app_driver_note(note):
+    """driver_note's text for the app's own window."""
+    if note is None:
+        return None
+    # The app's line about the missing tool already says where to download it.
+    return (note.replace(f' {TOOL_HELP}', '').replace(DRIVER_HELP, APP_DRIVER_HELP)
+            .replace(SELECTED_ALTERNATIVE, REMEMBERED_ALTERNATIVE))
 
 
 def _automatic_alternative(recorded):
