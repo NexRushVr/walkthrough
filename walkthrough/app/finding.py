@@ -204,11 +204,20 @@ def _room(app):
     more = 'All stations, coverage, tests and 3D'
     rows, used = _floor(data)
     trusted = _trusted_room(app)
+    check = app.station_check
+    if check and check.moved:
+        lead = max(check.moved, key=lambda station: station.cm).channel
+        picture = pictures.plan([(name, p) for _, name, p, _ in rows], lead=lead, color=pictures.AMBER,
+                                notes=(('Moved', pictures.AMBER, True), ('Top view', home.INK, False))
+                                ) if trusted and any(lead == name for _, name, _, _ in rows) else None
+        return Finding(v.CHECK, check.summary, tuple(station.text() for station in check.moved),
+                       (_expand(app, 'What to do'),), picture, more)
+    move = (Action('Did a station move?', app.check_stations, not app.busy),) if app.can_check_stations and not check else ()
     if result.rating not in (v.CHECK, v.PROBLEM) or not trusted:
         notes = [('Top view', home.MUTED, False)]
         if not used:
             notes.insert(0, ('No light measured', home.INK, True))
-        return Finding(result.rating, result.headline, (result.meaning,), (_expand(app, 'Show all stations'),),
+        return Finding(result.rating, result.headline, (result.meaning,), (_expand(app, 'Show all stations'), *move),
                        pictures.plan([(name, p) for _, name, p, _ in rows], notes=notes) if rows and trusted else None, more)
     index = data.ranked_stations[0][1]
     picture = None
@@ -223,7 +232,7 @@ def _room(app):
                                        ('Whole recording', home.MUTED, False)))
     return Finding(result.rating, result.headline, (result.meaning, 'This check cannot explain an interruption.'),
                    (_report(app, 'Show area', f'occlusion_map.html#station-{index}'),
-                    _report(app, 'Open 3D room', 'room3d.html#coverage')), picture, more)
+                    _report(app, 'Open 3D room', 'room3d.html#coverage'), *move), picture, more)
 
 
 def _trackers(app):

@@ -1,5 +1,9 @@
 # What's new
 
+## Beta 10 (0.2.0b10)
+
+- **Room map > Did a station move?** checks whether a base station was bumped or remounted since your room map was saved. It replays up to 10 minutes of the recording without the map and lists each station that is somewhere else now, with how far it moved or turned. If the recording doesn't show enough, it says so instead of guessing.
+
 ## Beta 9 (0.2.0b9)
 
 - Save exactly the part you want: type a start and end on **Timeline**, or use the selected moment.

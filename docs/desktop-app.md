@@ -31,6 +31,8 @@ Two more things in **Replay settings**:
 
 If a recording came without its own room map, Walkthrough uses your current one and says so on **Overview**. If you still have the map from that day, choose **Choose the original room map** there to replay with it.
 
+**Room map > Did a station move?** checks whether a base station was bumped or remounted since the room map was saved. It replays up to 10 minutes of the recording once more without the map, then lists each station that moved about 1.5 cm or turned about 1.5 degrees or more. It needs at least three stations that your trackers saw while you moved around. With exactly three, a station has to be about 3 cm or 3 degrees off before it counts. If most of your stations moved together, it names the ones that stayed.
+
 On Windows, the window and taskbar button use Walkthrough's own icon. To pin it with that icon, choose **About** > **Create Start menu shortcut** and confirm. The shortcut starts the app without a console window. Walkthrough never replaces an existing `Walkthrough.lnk` and never writes through a linked folder; delete an old shortcut first to make a new one. To rebuild the icon from its source, run `python -m walkthrough.app.make_icon` (needs Pillow).
 
 ## If something goes wrong

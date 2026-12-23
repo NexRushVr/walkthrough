@@ -233,6 +233,7 @@ class App:
         self.advanced = False
         self._sidebar_tab = None
         self.expanded = set()  # pages with More detail open
+        self.station_check = None
         self.brief = False  # the page is drawn below its card
         self.guide = None  # a repeat test to show unfolded
         self.capturing = False
@@ -410,7 +411,7 @@ class App:
         from .panels import PanelData
 
         self.radio_device = 0
-        self.shared_path = None
+        self.shared_path = self.station_check = None
         self.navigate('Home')
         self.result = self.data = None
         if self.anonymize and (result.source is not None or not (result.synthetic or result.anonymized)):
@@ -431,7 +432,7 @@ class App:
         self.full_time = self.all_devices = False
         self.radio_device = data.default_wireless
         self.wireless_plot_device = None
-        self.clip_range = None
+        self.clip_range = self.station_check = None
         self.clip_roll = (data.activity or {}).get('pre_roll_s', 15.), (data.activity or {}).get('post_roll_s', 10.)
         self.result, self.data = result, data
         self.status, self.error = 'Reports ready', False
@@ -459,13 +460,13 @@ class App:
         if self.busy or self.dialog is not None:
             return
         self.shared_path = None
-        if area in ('replay', 'clip', 'demo'):
+        if area in ('replay', 'clip', 'demo', 'stations'):
             self.storage = None
         if not sharing and not keep_result:
             # A new analysis owns the whole view, even if it fails or is cancelled.
             self.navigate('Overview')
             self.checks.clear()
-            self.result = self.data = None
+            self.result = self.data = self.station_check = None
             self.radio_device = 0
         self.previous_failure = None
         self._clear_started = False
@@ -598,6 +599,33 @@ class App:
         from .clips import pick
 
         pick(self, clip, number, active_only)
+
+    @property
+    def can_check_stations(self):
+        return bool(self.result and self.result.source and not self.anonymize and not self.result.anonymized
+                    and not self.result.synthetic)
+
+    @safety.action('stations')
+    def check_stations(self):
+        if self.busy or self.dialog is not None or not self.can_check_stations:
+            return
+        self._keep_tool_current()
+        source, priority, tool = self.result.source, self.replay_priority, self.lhtool
+        remembered = tool is not None and self.lhtool_remembered
+        inputs = self.data.body['inputs']
+        expected, expected_room = inputs['recording']['sha256'], inputs.get('source_room', {}).get('sha256')
+
+        def check(progress, cancel):
+            from walkthrough import station_check
+
+            return 'stations', station_check.run(
+                source, self.scratch, lhtool=tool, remembered=remembered, cancel=cancel, replay_priority=priority,
+                expected_recording=expected, expected_room=expected_room,
+                progress=lambda _, fraction: progress(
+                    f'Checking the base stations ({priority} speed)', max(fraction, .08)))
+
+        self.station_check = None
+        self._start(check, keep_result=True, area='stations')
 
     @safety.action('share')
     def _start_share(self, parent):
@@ -954,6 +982,11 @@ class App:
                 if event == 'cleared':
                     self.storage = None
                 self.status, self.fraction, self.error = value, 1., False
+            elif event == 'stations':
+                self.station_check = value
+                self.status, self.fraction, self.error = value.summary, 1., False
+                self.navigate('Base stations')
+                self.expanded.add('Base stations')
             elif event.startswith('sessions_'):
                 from . import sessions
 

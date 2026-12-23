@@ -700,7 +700,36 @@ def radio(app):
         open_details()
 
 
+def _moved_stations(app):
+    """An extra replay that starts without the room map, so it runs only when asked for."""
+    from walkthrough import station_check
+
+    check = app.station_check
+    if check is None and not app.can_check_stations:
+        return
+    tips.separator('Did a base station move?')
+    if check is None:
+        tips.text('Compares the room map with what this recording measured. A bumped or remounted station stands out. '
+                  'This replays up to 10 minutes of the recording once more.')
+    else:
+        tips.colored(theme.WARN if check.moved or check.problem else theme.ACCENT, check.summary)
+        for station in check.stations:
+            if station.state == station_check.MOVED:
+                tips.colored(theme.WARN, station.text())
+            else:
+                tips.text(station.text())
+        if check.moved:
+            tips.text(station_check.RELEARN)
+    imgui.begin_disabled(app.busy or app.dialog is not None or not app.can_check_stations)
+    if tips.button('Check again' if check else 'Check for moved stations'):
+        app.check_stations()
+    imgui.end_disabled()
+    tips.separator('Coverage')
+
+
 def base_stations(app):
+    if app.tab == 'Base stations':
+        _moved_stations(app)
     bases = app.data.coverage['bases']
     if not any(base['active_s'] for base in bases.values()):
         from walkthrough.light_planes import LH2_REQUIRED

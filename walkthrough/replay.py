@@ -1375,8 +1375,12 @@ def restore_result(root, identity, names, scratch, cancel, *, video=False):
 
 def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, progress=None, keep_scratch=False,
         video_window: tuple[float, float] | None = None, duration=None, room_digest=None,
-        anonymize=False, reuse_replay=False, cache_root=None, replay_priority='normal') -> ReplayResult:
-    """Replay a capture and return its scratch outputs only after the guard passes."""
+        anonymize=False, reuse_replay=False, cache_root=None, replay_priority='normal',
+        learn_room: float | None = None) -> ReplayResult:
+    """Replay a capture and return its scratch outputs only after the guard passes.
+
+    With learn_room, replay at most that many seconds without a room map, so lhtool learns the room.
+    """
     if replay_priority not in REPLAY_PRIORITIES:
         raise ValueError('Choose background, normal or fast replay speed.')
     _check_steamvr()
@@ -1395,6 +1399,9 @@ def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, pro
         first, last = max(0., start - 25), min(duration + 1, end + 3)
         options = ['--smoothing', '0', '--from', f'{first:.1f}', '--to', f'{last:.1f}']
         duration = last - first
+    elif learn_room is not None:
+        duration = min(duration, learn_room)
+        options = [*FULL_OPTIONS, '--to', f'{learn_room:.1f}']
     _require_space(location, scratch_needed(inputs, duration))
 
     directory = _new_scratch(location, 'replay-')
@@ -1408,14 +1415,16 @@ def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, pro
     else:
         with inputs.recording.open('rb') as reader, capture.open('xb') as writer:
             _copy(reader, writer, cancel)
-    if room_digest is None:
+    if learn_room is not None:
+        pass  # lhtool writes the room it learned to this name
+    elif room_digest is None:
         shutil.copyfile(inputs.room, result.roommap)
     else:
         with inputs.room.open('rb') as reader, result.roommap.open('xb') as writer:
             _copy(reader, writer, cancel, room_digest)
     room = None
-    saved = bool(inputs.room_note) and not inputs.archive
-    if not saved:
+    saved = bool(inputs.room_note) and not inputs.archive and learn_room is None
+    if not saved and learn_room is None:
         try:
             saved = is_saved_room(inputs.room)  # --room can name the current saved room as well
         except OSError:
@@ -1436,7 +1445,7 @@ def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, pro
     # Validation replays and video windows have no decoded arrays. Key the actual copies,
     # including physical warm-up and the exact rounded video bounds passed to the solver.
     identity = None
-    if reuse_replay and not keep_scratch:
+    if reuse_replay and not keep_scratch and learn_room is None:
         from . import extract, saved
 
         root = cache_root or saved.location()
@@ -1469,7 +1478,8 @@ def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, pro
             raise RoomChanged(guard_message)
     _check_steamvr()
     check_cancel(cancel)
-    if exit_code or not result.trace.is_file() or not result.trace.stat().st_size or not result.roommap.is_file():
+    if exit_code or not result.trace.is_file() or not result.trace.stat().st_size or (
+            learn_room is None and not result.roommap.is_file()):
         build = lhtool_build(tool)
         # The recovery text is shown in anonymous mode: version only, never the hash or the path.
         used = build.name(anonymize=anonymize) + ('' if anonymize else f' at {tool}')

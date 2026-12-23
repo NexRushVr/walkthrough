@@ -21,7 +21,7 @@ def test_documented_app_controls():
     labels.update(home.WIRELESS.values())
     labels.add('Advanced')
     for source in (ROOT / 'walkthrough/app').glob('*.py'):
-        controls = re.findall(r"(?:button|combo|header)\(f?'([^'#]+)", source.read_text(encoding='utf-8'))
+        controls = re.findall(r"(?:button|combo|header|Action)\(f?'([^'#]+)", source.read_text(encoding='utf-8'))
         labels.update(name.split('   /   ')[0] for name in controls)
     reports = (ROOT / 'docs/reports.md').read_text(encoding='utf-8')
     for _, title in findings.PAGES:

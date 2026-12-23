@@ -17,7 +17,8 @@ import numpy as np
 
 from . import analysis, anonymize as privacy, saved
 from . import (ab, body_roles, catalog, compare, driver_log, extract, inventory, light_planes, loss_map,
-               occlusion_map, radio_cli, replay, role_map, room3d, safe_tree, timeline, timeline_page, trim, video)
+               occlusion_map, radio_cli, replay, role_map, room3d, safe_tree, station_check, timeline,
+               timeline_page, trim, video)
 from .arguments import argument_parser
 from .findings import PAGES, write_index as _write_index
 from .report import DATA_STEMS, load, lower_priority, run_digest, write_json, write_page, write_report
@@ -273,6 +274,7 @@ def main(argv=None):
     ab.add_command(commands)
     catalog.add_command(commands)
     compare.add_command(commands)
+    station_check.add_command(commands)
     radio_cli.add_command(commands)
     demo = commands.add_parser('demo', help='build reports for a synthetic session without a recording or replay')
     demo.add_argument('--out', required=True, type=Path, metavar='DIR', help='report directory')
@@ -320,7 +322,7 @@ def main(argv=None):
             options.pop('command')
             trim.trim(**options, progress=progress)
             return 0
-        if args.command in ('catalog', 'compare', 'radio'):
+        if args.command in ('catalog', 'compare', 'radio', 'stations'):
             return args.action(args) or 0
         if args.command == 'video':
             return video.run(args) or 0

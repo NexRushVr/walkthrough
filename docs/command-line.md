@@ -13,7 +13,7 @@ If something just went wrong, choose **Save last 5 minutes** in the openhouse ov
 | File | What to do |
 | --- | --- |
 | Your report, for example `openhouse-report-20000101-120000-12345.zip` | Leave it zipped. It needs one [recording with a supported name](recordings-and-replay.md#use-your-own-session) under `recording/` and a room map at `config/roommap.json`. |
-| Walkthrough, [walkthrough-0.2.0-beta.9.zip](https://github.com/NexRushVr/walkthrough/releases/download/v0.2.0-beta.9/walkthrough-0.2.0-beta.9.zip) | Right-click it and choose **Extract All**. Find the folder containing `pyproject.toml`. |
+| Walkthrough, [walkthrough-0.2.0-beta.10.zip](https://github.com/NexRushVr/walkthrough/releases/download/v0.2.0-beta.10/walkthrough-0.2.0-beta.10.zip) | Right-click it and choose **Extract All**. Find the folder containing `pyproject.toml`. |
 | [openhouse Windows release](https://github.com/YusufOzmen01/openhouse/releases) such as `openhouse-windows-x64.zip` | Extract it separately. Find `apps\lhtool.exe`. The installer leaves it out. Use a release at least as new as the recording. |
 
 ### Run one report
@@ -34,6 +34,14 @@ PowerShell shows progress. Walkthrough checks the zip, replay tool, SteamVR, fre
 Your browser opens `check-01\index.html`. Read the headline first. Open **Tracker placement** to compare the guesses with where you wore each tracker. For more evidence, expand **Details** and choose **Show what happened** on the row you want. The files stay on your PC. [Review privacy before sharing](reports.md#before-you-share-a-report).
 
 **Stuck? [Ask an AI tool with these prompts](ai-prompts.md).** Start with P09 and a reviewed summary. Keep the zip private.
+
+## Did a base station move?
+
+```powershell
+python -m walkthrough stations report.zip --lhtool "openhouse\apps\lhtool.exe"
+```
+
+This replays the start of the recording once more without its room map and lists the stations that are not where the map says. In the app it is **Room map > Did a station move?**
 
 ## lhtool not found
 
