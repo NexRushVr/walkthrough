@@ -559,9 +559,13 @@ def add(folder, source, *, room=None, report_dir=None, cancel=None, confirmation
                     row['role'] = roles[row['device']]
         if not entry['capture_time']:
             entry['capture_time'] = metadata['capture_time']
-        entry['map_mismatch'] = len({item['map_sha256'] for item in copies if item['map_sha256']}) > 1
+        entry['map_mismatch'] = _map_mismatch(copies)
         replay.check_cancel(cancel)
     return key, entry, duplicate
+
+
+def _map_mismatch(copies):
+    return len({item['map_sha256'] for item in copies if item['map_sha256']}) > 1
 
 
 def unlink(folder, prefix, directory):
@@ -577,6 +581,10 @@ def unlink(folder, prefix, directory):
         for item in matches:
             del item['report']
             item.pop('worst_intervals', None)
+            # Another report of the same file stays linked, so this copy's room map no longer matters.
+            if any(other['source'] == item['source'] and 'report' in other for other in entry['copies']):
+                entry['copies'].remove(item)
+        entry['map_mismatch'] = _map_mismatch(entry['copies'])
     return key, entry
 
 

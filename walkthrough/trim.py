@@ -39,6 +39,10 @@ def _frames(path, start, end, cancel):
         yield stamp, sorted(rows, key=lambda row: row['serial'])
 
 
+class NoTracking(ValueError):
+    """The selected range has no tracked position to compare."""
+
+
 def parity(full, cut, start, end, cancel=None):
     """Compare every trace sample per device, on the original host clock."""
     last = {}
@@ -69,7 +73,7 @@ def parity(full, cut, start, end, cancel=None):
                 worst = max(worst, error)
                 poses += 1
     if not poses:
-        raise ValueError('no comparable valid positions after warm-up')
+        raise NoTracking('no comparable valid positions after warm-up')
     return f'PASS ({samples} samples, {changes} transitions, {poses} poses, max {worst:.6f} m)'
 
 
@@ -245,6 +249,10 @@ def _stage(clip, inputs, digest, full, tool, scratch, cleanup, progress, fractio
                                  cache_root=cache_root, anonymize=anonymize, replay_priority=replay_priority)
                 try:
                     status = parity(full.trace, cut.trace, origin + clip.start, origin + clip.end, cancel)
+                except NoTracking as error:
+                    # States already matched, so a longer warm-up cannot add a position.
+                    raise NoTracking(f'{detail}. No tracked positions in this range. '
+                                     'Choose a longer one.') from error
                 except ValueError as error:
                     replay.check_cancel(cancel)
                     if first == 0:
@@ -336,16 +344,24 @@ def trim(source, out, *, start=None, end=None, clip=None, active_only=False, pre
         if not ranges:
             announce('No non-quiet stretches.')
             return []
-        outputs = []
+        outputs, skipped = [], 0
         for i, (a, b) in enumerate(ranges, 1):
-            target = out / f'active-{i:03}.zip' if active_only else out
+            number = i - skipped
+            target = out / f'active-{number:03}.zip' if active_only else out
             if target.exists() or target.is_symlink():
                 raise FileExistsError('Output already exists. Choose a new destination.')
-            selection = _Clip(clip or clip_number or i, a, b, target)
+            selection = _Clip(clip or clip_number or number, a, b, target)
             fraction = .6 + .35 * (i-1) / len(ranges)
-            outputs.append(_stage(selection, inputs, digest, None if no_validate else full, lhtool,
-                                  scratch, cleanup, progress, fraction, cancel, no_cache=no_cache,
-                                  cache_root=cache_root, anonymize=anonymize, replay_priority=replay_priority))
+            try:
+                outputs.append(_stage(selection, inputs, digest, None if no_validate else full, lhtool,
+                                      scratch, cleanup, progress, fraction, cancel, no_cache=no_cache,
+                                      cache_root=cache_root, anonymize=anonymize, replay_priority=replay_priority))
+            except NoTracking:
+                if not active_only:
+                    raise
+                skipped += 1
+        if skipped:
+            announce(f"Skipped {skipped} part{'s' if skipped != 1 else ''} without tracked positions.")
         replay.check_cancel(cancel)
         if extract.sha256(original) != digest:
             raise ValueError('Source hash changed during the cut. No clips published.')

@@ -410,7 +410,10 @@ def _replay_warnings(app):
 
 
 def replay_settings(app):
+    from . import storage
+
     _replay_warnings(app)
+    storage.draw(app)
     _setup(app)
 
 
@@ -437,7 +440,7 @@ def overview(app):
     elif data and width > 640*k:
         imgui.same_line()
         name = str(data.body.get('recording') or 'Recording')
-        if imgui.calc_text_size(name).x > width - 340*k:
+        if app.anonymize or imgui.calc_text_size(name).x > width - 340*k:
             name = 'Recording'
         tips.colored(theme.ACCENT, name + '   /   Replay')
     if width > (520 if data and app.result.synthetic else 350)*k:
@@ -466,6 +469,11 @@ def overview_notes(app, *, brief=False):
         for note in (data.cards['Tracking'].warning, room_note, *(() if brief else data.warnings)):
             if note:
                 tips.colored(theme.WARN, note)
+        if app.loose_recording() is not None:
+            imgui.begin_disabled(app.busy or app.dialog is not None)
+            if tips.button('Choose the original room map'):
+                app.pick_room()
+            imgui.end_disabled()
     _replay_warnings(app)
     if app.error or app.busy:
         imgui.push_style_color(imgui.Col_.text, theme.BAD if app.error else theme.ACCENT)
@@ -892,10 +900,14 @@ def activity(app):
     if app.result.synthetic:
         tips.text('Trimming is available with your own recording. Open a recording to save a shorter clip.')
     if anonymous:
-        tips.text('To trim a clip, restart Walkthrough without --anonymize. Open your original recording '
-                  'and return to Timeline.')
+        tips.text('To trim a clip, turn off Hide device IDs and locations in Replay settings. '
+                  'Then open the original recording and return to Timeline.')
     elif not app.result.synthetic and not allowed:
         tips.text('Open the original recording to trim a clip.')
+    if allowed:
+        from . import clips as clip_controls
+
+        clip_controls.draw(app)
     for group, (summary, title, rows) in (('clips', problems), ('highlights', highlights)):
         if summary:
             tips.text(summary)
@@ -1029,7 +1041,8 @@ def draw(app):
     if app.tab == 'Overview':
         name = 'Demo recording' if app.result.synthetic else str(app.data.body.get('recording') or 'Recording')
         theme.heading('Overview', theme.emphasis())
-        if imgui.calc_text_size(name).x > imgui.get_content_region_avail().x - 170*theme.scale():
+        if (app.anonymize and not app.result.synthetic
+                or imgui.calc_text_size(name).x > imgui.get_content_region_avail().x - 170*theme.scale()):
             name = 'Recording'
         theme.continue_row(name)
         tips.colored(theme.ACCENT, name)

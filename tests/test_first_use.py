@@ -480,7 +480,7 @@ def test_anonymous_trim_guidance(app, demo, widgets):
     with screen(app, (1280, 720), 1.5) as render:
         render()
         assert not app.draw_failures
-        assert any('restart' in s.lower() and 'without --anonymize' in s and 'original' in s for s in widgets)
+        assert any('turn off Hide device IDs and locations in Replay settings' in s and 'original' in s for s in widgets)
         assert not any(s.startswith('Trim this clip') for s in widgets)
 
 

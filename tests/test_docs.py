@@ -14,9 +14,10 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_documented_app_controls():
     """Check the report links and bold app navigation paths in the player guides."""
     pytest.importorskip('imgui_bundle')
-    from walkthrough.app import home
+    from walkthrough.app import home, privacy
 
     labels = {home.LABELS.get(tab, tab) for tab in home.PRIMARY + home.ADVANCED}
+    labels.add(privacy.LABEL)
     labels.update(home.WIRELESS.values())
     labels.add('Advanced')
     for source in (ROOT / 'walkthrough/app').glob('*.py'):

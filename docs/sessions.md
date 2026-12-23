@@ -4,13 +4,15 @@ Use a private catalog to connect a closed recording to its room map and reports.
 
 ## Did my change help?
 
-In anonymous mode, the app hides your library. Restart Walkthrough without `--anonymize` and reopen your private original recordings to compare them.
+In anonymous mode, the app hides your library. Turn off **Advanced > Replay settings > Hide device IDs and locations**, then reopen your private original recordings to compare them.
 
 1. Pick **Try this test** on Overview, Room map, Trackers, Wireless or Reflections. Record two minutes of a routine that includes the problem move.
 2. Open the recording. On **Trackers**, check what you wore. Choose a tracker and its placement, then **Save placement privately**. This adds the recording to your library too. If all placements look right, you can just choose **Did my change help?** on Home and **Add open recording to library**.
 3. Change one thing. Repeat the movement for the same time with the same trackers and map. Open the second recording and add it too.
 4. On **Compare sessions**, choose **Use as Before** and **Use as After** on the recording cards. The number on each card matches the report selector. Check both tracker IDs and body parts, then choose **Confirm pair and compare**.
 5. Read the changes at the top. The first two lines show interruptions and seconds without tracking per tracked minute. Check both because fewer interruptions can still mean longer gaps. Repeat the test to see if the pattern holds.
+
+To take a report out of the library, open **Private file links and recording details** on **Compare sessions**, pick the recording and choose **Remove report link**. No file is deleted.
 
 For totals, choose **Compare sessions > Open comparison folder** in the app. Open `compare.html` in your browser and expand **Detailed measurements**.
 

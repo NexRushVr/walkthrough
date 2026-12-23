@@ -70,6 +70,16 @@ def close_views(settle=VIEW_SETTLE_S):
         _views_lock.release()
 
 
+def views_pending():
+    """A running viewer or an unfinished profile check blocks a privacy restart."""
+    if not _views_lock.acquire(blocking=False):
+        return True
+    try:
+        return bool(_views)
+    finally:
+        _views_lock.release()
+
+
 def close_views_in_background():
     Thread(target=close_views, name='walkthrough-edge-cleanup', daemon=True).start()
 

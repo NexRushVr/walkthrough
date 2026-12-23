@@ -1,7 +1,13 @@
 # What's new
 
-## Since beta 8
+## Beta 9 (0.2.0b9)
 
+- Save exactly the part you want: type a start and end on **Timeline**, or use the selected moment.
+- Save only the active parts of a recording. Quiet stretches are skipped and each part gets its own private zip.
+- If Walkthrough had to use your current room map, you can now choose the original one on **Overview** and replay with it.
+- **Hide device IDs and locations** in **Replay settings** switches the app to anonymous mode, for example before you stream. You no longer need the command line for that.
+- **Storage** in **Replay settings** shows how much space recordings, reports and saved analyses take.
+- Remove a report from the **Compare sessions** library without deleting any file.
 - If the replay tool doesn't match your SteamVR driver, **Replay settings** now says what to download or click. It no longer mentions a technical setting.
 
 ## Beta 8 (0.2.0b8)

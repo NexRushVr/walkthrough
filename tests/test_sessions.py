@@ -594,6 +594,24 @@ def test_locked_catalog_leaves_no_draft_and_retry_works(run_cli, tmp_path, monke
     assert 'report' not in catalog.read(library)[key]['copies'][0]
 
 
+def test_unlinking_the_wrong_map_report_clears_the_mismatch(run_cli, tmp_path):
+    run, source, _ = run_cli
+    folder, library = tmp_path / 'report', tmp_path / 'catalog'
+    assert run(folder) == 0
+    key, _, _ = catalog.add(library, source, report_dir=folder)
+    wrong = tmp_path / 'wrong'
+    with catalog.edit(library) as entries:
+        copy = entries[key]['copies'][0]
+        entries[key]['copies'].append(dict(copy, map_sha256='0' * 64, report=str(wrong)))
+        entries[key]['map_mismatch'] = True
+    _, entry = catalog.unlink(library, key, wrong)
+    assert not entry['map_mismatch'] and [item['report'] for item in entry['copies']] == [str(folder)]
+    # The last link keeps its file and room map in the library.
+    _, entry = catalog.unlink(library, key, folder)
+    item, = entry['copies']
+    assert 'report' not in item and item['source'] and item['map_sha256']
+
+
 def test_copy_counts_follow_files_and_preserve_report_links(run_cli, tmp_path, capsys):
     run, source, _ = run_cli
     for name in ('first', 'second'):

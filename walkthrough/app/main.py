@@ -71,14 +71,22 @@ def _launch(argv, hooks):
     else:
         reports = replay._local_appdata() / 'Walkthrough' / 'Reports'
         scratch = replay._scratch_location(gettempdir())
-        app = hooks.app = App(reports, scratch, anonymize=args.anonymize, settings=settings_path())
-        app.start_tool_check()
-        previous = safe_tree.set_reporter(app.cleanup_note)
-        try:
-            _run_window(app)
-            app.shutdown()
-        finally:
-            safe_tree.set_reporter(previous)
+        anonymous, last = args.anonymize, None
+        while True:
+            # Each view owns its event queue, report, history, workers and ImGui context.
+            app = hooks.app = App(reports, scratch, anonymize=anonymous, settings=settings_path())
+            if last is not None:
+                app.keep_choices(last)
+            app.start_tool_check()
+            previous = safe_tree.set_reporter(app.cleanup_note)
+            try:
+                _run_window(app)
+                app.shutdown()
+            finally:
+                safe_tree.set_reporter(previous)
+            if app.restart_anonymous is None:
+                break
+            anonymous, last = app.restart_anonymous, app
     return 0
 
 
@@ -189,8 +197,10 @@ class App:
         from .live import Overlay
 
         self.anonymize = anonymize
+        self.restart_anonymous = None
         self.use_saved = True
         self.reports = reports
+        self.storage = None
         self.scratch = scratch
         self.recordings = replay._local_appdata() / 'openhouse' / 'recordings'
         self.bug_reports = Path.home() / 'Documents' / 'openhouse reports'
@@ -403,6 +413,9 @@ class App:
         self.shared_path = None
         self.navigate('Home')
         self.result = self.data = None
+        if self.anonymize and (result.source is not None or not (result.synthetic or result.anonymized)):
+            self.show_error('Reopen the recording to build an anonymous report.')
+            return
         if data is None:
             data = PanelData.load(result)
         else:
@@ -418,6 +431,7 @@ class App:
         self.full_time = self.all_devices = False
         self.radio_device = data.default_wireless
         self.wireless_plot_device = None
+        self.clip_range = None
         self.clip_roll = (data.activity or {}).get('pre_roll_s', 15.), (data.activity or {}).get('post_roll_s', 10.)
         self.result, self.data = result, data
         self.status, self.error = 'Reports ready', False
@@ -445,6 +459,8 @@ class App:
         if self.busy or self.dialog is not None:
             return
         self.shared_path = None
+        if area in ('replay', 'clip', 'demo'):
+            self.storage = None
         if not sharing and not keep_result:
             # A new analysis owns the whole view, even if it fails or is cancelled.
             self.navigate('Overview')
@@ -500,7 +516,7 @@ class App:
         return 'loaded', (replace(result, out=out, index=out / 'index.html'), data)
 
     @safety.action('replay')
-    def start_recording(self, source, *, expected_recording=None, expected_room=None):
+    def start_recording(self, source, *, room=None, expected_recording=None, expected_room=None):
         if self.busy:
             return
         self._keep_tool_current()  # a release extracted since the last look is named before the run
@@ -517,6 +533,10 @@ class App:
             if (isinstance(recording, Path) and replay._capture_stem(recording.name) is None
                     and recording.suffix.lower() != '.zip'):
                 raise replay.InputError('Select an .lhraw, .lhraw.gz or bug-report .zip.')
+
+            if room is not None:
+                # Keep the explicit pair in RunResult.source for later trims and rebuilds.
+                recording = replay.intake(recording, cancel=cancel, room_override=room)
 
             def build(out):
                 return cli.run_all(recording, out, self.anonymize, progress, cancel, lhtool=lhtool,
@@ -574,42 +594,10 @@ class App:
         self._start(analyze, area='demo')
 
     @safety.action('picker')
-    def pick_trim(self, clip, number):
-        from imgui_bundle import portable_file_dialogs
-        from walkthrough import replay
-        from walkthrough.trim import trim
-        from .output import staged_output
+    def pick_trim(self, clip=None, number=None, *, active_only=False):
+        from .clips import pick
 
-        if (self.busy or not self.result or not self.result.source or self.anonymize
-                or self.result.anonymized or self.result.synthetic):
-            return
-        result, tool = self.result, self.lhtool
-        priority = self.replay_priority
-        no_cache = not self.use_saved
-        expected = self.data.body['inputs']['recording']['sha256']
-        expected_room = self.data.body['inputs'].get('source_room', {}).get('sha256')
-
-        def selected(folder):
-            def work(progress, cancel):
-                def clip_progress(_, fraction):
-                    # Keep private paths and clip details out of the status line.
-                    progress(f'Preparing the clip ({priority} speed)', fraction)
-
-                target = replay._scratch_location(replay.local_path(folder)) / f'clip-{number}.zip'
-                messages = []
-                with staged_output(target, cancel) as staged:
-                    trim(result.source, staged, start=clip['start_s'], end=clip['end_s'],
-                         lhtool=tool, progress=clip_progress, cancel=cancel, scratch_dir=self.scratch,
-                         expected_recording=expected, expected_room=expected_room,
-                         clip_number=number, announce=messages.append,
-                         no_cache=no_cache, replay_priority=priority)
-                # The CLI announcement's second line names the private output.
-                return 'trimmed', messages[0].splitlines()[0]
-
-            self._start(work, keep_result=True, area='clip')
-
-        self.dialog = portable_file_dialogs.select_folder('Save private recording in a folder', str(self.reports))
-        self.dialog_action = selected
+        pick(self, clip, number, active_only)
 
     @safety.action('share')
     def _start_share(self, parent):
@@ -636,6 +624,12 @@ class App:
 
         self._start(write_share, sharing=True, area='share')
 
+    def keep_choices(self, last):
+        """Carry this run's Replay settings into the view that replaces the last one."""
+        for name in ('scratch', 'reflections', 'use_saved', 'replay_priority',
+                     'lhtool', 'lhtool_remembered', 'tool_note'):
+            setattr(self, name, getattr(last, name))
+
     def _pick_file(self, title, folder, filters, action):
         from imgui_bundle import portable_file_dialogs
 
@@ -649,6 +643,35 @@ class App:
             folder = self.recordings if self.recordings.is_dir() else Path.home()
         self._pick_file('Open an openhouse recording', folder,
                         ['Recordings and bug reports', '*.lhraw *.lhraw.gz *.zip'], self.start_recording)
+
+    def loose_recording(self):
+        """The open report's recording file if it came without its own room map, or None."""
+        from walkthrough import replay
+
+        source = self.result.source if self.result and self.result.room_note else None
+        path = source.recording if isinstance(source, replay.Inputs) else source
+        return path if path is not None and replay._capture_stem(path.name) is not None else None
+
+    @safety.action('picker')
+    def pick_room(self):
+        from walkthrough import catalog
+
+        path = self.loose_recording()
+
+        def chosen(room):
+            try:
+                error = catalog.map_error(room)
+            except OSError:
+                error = 'Could not read the file.'
+            if error:
+                # Keep the open report. Starting a replay would close it first.
+                self.show_error(f'Not a usable room map. {error} Choose another file.')
+            else:
+                self.start_recording(path, room=room)
+
+        if path is not None:
+            self._pick_file('Choose the room map saved with this recording', path.parent, ['Room map', '*.json'],
+                            chosen)
 
     @safety.action('picker')
     def pick_lhtool(self):
@@ -922,7 +945,14 @@ class App:
                 self.load(*value)
                 if self.result and self.result.room_note:
                     self.status, self.error = self.result.room_note, False
+            elif event == 'storage':
+                self.storage = value
+                self.error = None in value.values()
+                self.status = 'Some folders could not be read. Check access and retry.' if self.error else 'Storage checked'
+                self.fraction = 1.
             elif event in ('trimmed', 'cleared'):
+                if event == 'cleared':
+                    self.storage = None
                 self.status, self.fraction, self.error = value, 1., False
             elif event.startswith('sessions_'):
                 from . import sessions
@@ -1285,11 +1315,18 @@ class App:
                 theme.continue_row('Demo recording')
                 imgui.text_colored(theme.ACCENT, 'Demo recording')
             imgui.spacing()
+        if self.tab == 'Replay settings':
+            from . import privacy
+
+            privacy.draw(self)
+            if self.restart_anonymous is not None:
+                return
         panels.draw(self)
         if self.anonymize and self.tab in ('Home', 'Sessions'):
             from walkthrough.findings import ANONYMOUS_COMPARISON
 
-            imgui.text_wrapped(ANONYMOUS_COMPARISON)
+            imgui.text_wrapped(ANONYMOUS_COMPARISON.replace(
+                'restart Walkthrough without --anonymize', 'turn off Hide device IDs and locations in Replay settings'))
 
     def _status(self):
         from imgui_bundle import imgui
@@ -1456,6 +1493,9 @@ def _run_window(app, screenshots=None, *, smoke=False, capture_scale=1, capture_
                 draw_frame(save_to)
             finally:
                 app._frame_done.set()
+            if not smoke and app.restart_anonymous is not None:
+                glfw.set_window_should_close(window, True)
+                return
             glfw.swap_buffers(window)
             if start_history:
                 start_history = False

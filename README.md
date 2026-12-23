@@ -83,7 +83,7 @@ You need Windows 10 or 11 and 64-bit Python 3.12. On the [Python 3.12 page](http
 
 Already have Python? Run `py --list` in PowerShell. 64-bit Python 3.10 and 3.11 work too: put your version in place of `-3.12` below, for example `py -3.11`. Python 3.13 and newer can't run the app yet, so install 3.12 beside it.
 
-1. Download [walkthrough-0.2.0-beta.8.zip](https://github.com/NexRushVr/walkthrough/releases/download/v0.2.0-beta.8/walkthrough-0.2.0-beta.8.zip). Right-click it and choose **Extract All**.
+1. Download [walkthrough-0.2.0-beta.9.zip](https://github.com/NexRushVr/walkthrough/releases/download/v0.2.0-beta.9/walkthrough-0.2.0-beta.9.zip). Right-click it and choose **Extract All**.
 2. Open the folder that contains `pyproject.toml`. Type `powershell` in the address bar and press Enter.
 3. Run the first command once. Use the second to start the app.
 

@@ -100,7 +100,7 @@ def test_anonymous_app_comparison_guidance(tmp_path, monkeypatch):
             app.navigate(tab)
             render()
             assert not app.draw_failures and app.sessions is None
-            assert any('without --anonymize' in line and 'original recordings' in line for line in lines)
+            assert any('turn off Hide device IDs and locations' in line and 'original recordings' in line for line in lines)
 
 
 def test_demo_cli_is_deterministic_and_local(reports, tmp_path, monkeypatch):

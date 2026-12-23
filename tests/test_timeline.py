@@ -475,8 +475,40 @@ def test_parity_rejects_missing_states_counts_and_empty_overlap(tmp_path):
         other.write_text('\n'.join(map(json.dumps, altered)))
         with pytest.raises(ValueError):
             trim.parity(full, other, 0, 4)
-    with pytest.raises(ValueError, match='no comparable'):
+    with pytest.raises(trim.NoTracking, match='no comparable'):
         trim.parity(full, full, 10, 20)
+
+
+@pytest.mark.parametrize('untracked', [{2}, {1, 2, 3}])
+def test_active_parts_skip_ranges_without_tracking(tmp_path, raw, monkeypatch, untracked):
+    path, tool = raw
+    ranges = [(0., 5.), (10., 15.), (20., 25.)]
+    monkeypatch.setattr(trim, '_ranges', lambda *_: ranges)
+    calls, messages = [], []
+
+    def parity(full, cut, start, end, cancel=None):
+        calls.append(start)
+        if len(calls) in untracked:
+            raise trim.NoTracking('no comparable valid positions after warm-up')
+        return 'PASS'
+
+    monkeypatch.setattr(trim, 'parity', parity)
+    out = tmp_path / 'parts'
+    outputs = trim.trim(path, out, active_only=True, lhtool=tool, scratch_dir=tmp_path / 'scratch',
+                        cache_root=tmp_path / 'cache', announce=messages.append)
+    kept = 3 - len(untracked)
+    assert len(calls) == 3  # a longer warm-up cannot add positions to the range
+    assert [p.name for p in outputs] == [f'active-{i:03}.zip' for i in range(1, kept + 1)]
+    assert sorted(p.name for p in out.rglob('*')) == [p.name for p in outputs]
+    count = len(untracked)
+    assert messages[0] == f"Skipped {count} part{'s' if count != 1 else ''} without tracked positions."
+    calls.clear()
+    untracked.add(1)
+    monkeypatch.setattr(trim, '_ranges', lambda *_: ranges[:1])
+    with pytest.raises(trim.NoTracking, match='Choose a longer one'):
+        trim.trim(path, tmp_path / 'one.zip', start=0., end=5., lhtool=tool, scratch_dir=tmp_path / 'scratch',
+                  cache_root=tmp_path / 'cache')
+    assert not (tmp_path / 'one.zip').exists()
 
 
 def test_desktop_trim_checks_open_room(tmp_path, raw, monkeypatch):

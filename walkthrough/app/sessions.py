@@ -154,7 +154,7 @@ class Sessions:
             labels.append(shown(label))
         return labels
 
-    def details(self):
+    def details(self, app=None):
         changed, index = tips.combo('Recording', self.selection, self.labels)
         if changed:
             self.select(index)
@@ -169,6 +169,10 @@ class Sessions:
                     imgui.push_id(f'{index}-{field}')
                     try:
                         _location(label, item[field], item[field] in state[stale])
+                        if field == 'report' and app is not None:
+                            from . import report_link
+
+                            report_link.draw(app, self.key, item[field])
                     finally:
                         imgui.pop_id()
             imgui.text_unformatted(shown(f"Map: {item['map_source']}   Build: {item['build'] or 'unknown'}"))
@@ -410,7 +414,7 @@ class Sessions:
             finally:
                 imgui.end_table()
         if tips.header('Private file links and recording details'):
-            self.details()
+            self.details(app)
 
     def card(self, app, key, index):
         imgui.spacing()
@@ -475,7 +479,10 @@ def handle(app, event, value):
         panel.notice = value
         app.show_error(value)
         return
-    if event in ('sessions_loaded', 'sessions_added', 'sessions_confirmed'):
+    if event == 'sessions_unlinked':
+        app.sessions = value
+        message = value.notice or 'Report link removed. Nothing was deleted from disk.'
+    elif event in ('sessions_loaded', 'sessions_added', 'sessions_confirmed'):
         app.sessions = value
         message = {'sessions_loaded': 'Library ready', 'sessions_added': 'Recording saved in private library',
                    'sessions_confirmed': 'Placement saved in private library'}[event]

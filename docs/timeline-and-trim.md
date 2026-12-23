@@ -15,6 +15,11 @@ and a folder for the private zip. Trimming needs the original recording, so this
 button is available only for a local recording opened in private mode. The demo
 has synthetic measurements and no underlying recording to cut.
 
+To choose the exact start and end yourself, expand **Save a custom clip or active parts** on the same page.
+Type the seconds, or select a moment on the timeline and choose **Use this moment**. Then choose
+**Save custom clip**. **Save only the active parts** skips the quiet stretches and saves every other part
+as its own private zip, in a new folder named `active-parts`.
+
 ## Cut a recording
 
 Use a clip number from the report or a range in seconds from the start of the recording.
@@ -42,7 +47,7 @@ python -m walkthrough trim report.zip --active-only --out active-clips
 - **Manual times** are decimal seconds. The start is included and the end excluded.
   In the example the visible range starts at 30.5 seconds and ends at 75. Manual windows
   default to zero extra time. Keep the end, including any extra tail, within the capture.
-- **Active only** creates one numbered zip per continuous non-quiet stretch.
+- **Active only** creates one numbered zip per continuous non-quiet stretch. It skips stretches without any tracked position.
   By default these are the visible ranges. Optional buffers add context to each independently.
   Even if the added context overlaps, the recordings are never joined. A quiet session
   can yield no files. Seconds with timed problem evidence (a loss, rejection, jump,

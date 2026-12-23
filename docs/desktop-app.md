@@ -24,6 +24,13 @@ To pick a tool, go to **Advanced > Replay settings > Choose replay tool...** and
 
 **Replay settings** shows the tool version and whether it matches your openhouse driver. The automatic choice can change when you open a [zip with a version](recordings-and-replay.md#how-walkthrough-picks-a-replay-tool). You can also choose a scratch folder or a reflections file here.
 
+Two more things in **Replay settings**:
+
+- **Hide device IDs and locations** is for streaming or sharing your screen. The app closes the open report and starts again with aliases instead of device IDs, and without file locations. Room layouts and movement stay visible, and Windows file pickers can still show paths. It is the same as starting the app with `--anonymize`. It turns off again when you close Walkthrough.
+- **Storage** shows how much space your recordings, reports and saved analyses take. It only looks, it deletes nothing.
+
+If a recording came without its own room map, Walkthrough uses your current one and says so on **Overview**. If you still have the map from that day, choose **Choose the original room map** there to replay with it.
+
 On Windows, the window and taskbar button use Walkthrough's own icon. To pin it with that icon, choose **About** > **Create Start menu shortcut** and confirm. The shortcut starts the app without a console window. Walkthrough never replaces an existing `Walkthrough.lnk` and never writes through a linked folder; delete an old shortcut first to make a new one. To rebuild the icon from its source, run `python -m walkthrough.app.make_icon` (needs Pillow).
 
 ## If something goes wrong
