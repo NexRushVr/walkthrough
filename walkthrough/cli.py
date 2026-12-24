@@ -36,6 +36,7 @@ class RunResult:
     share_labels: dict[str, str] | None = None
     synthetic: bool = False
     room_note: str | None = None
+    recording_note: str | None = None
     anonymized: bool = False
     source: Path | replay.Inputs | None = None
 
@@ -168,7 +169,8 @@ def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, stdo
         page = staged / name
         write_page(page, page.read_bytes(), session)
     stage('Summarizing symptoms', .94)
-    _write_index(staged / 'index.html', info['recording'], note=inputs.room_note if inputs else None)
+    _write_index(staged / 'index.html', info['recording'], note=inputs.room_note if inputs else None,
+                 recording_note=inputs.recording_note if inputs else None)
     return privacy.build_mapping(info, json.loads(loss_path.read_bytes()))
 
 
@@ -220,6 +222,8 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
                                no_cache=no_cache, cache_root=cache_root, replay_priority=replay_priority,
                                expected_recording=expected_recording, expected_room=expected_room)
         inputs, result, cache = run.inputs, run.result, run.cache
+        if inputs.recording_note:
+            stage(inputs.recording_note, .56)  # said once here, after a fresh replay and a saved analysis alike
         if not anonymize:
             print(f'Wrote {cache}', flush=True)
         staged = safe_tree.make_dir(scratch / 'pages')
@@ -230,7 +234,8 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
             stage('Replacing identifiers', 0.95)
             shared_recording = 'Shared session'
             privacy.apply(staged, mapping, shared_recording=shared_recording)
-            _write_index(staged / 'index.html', shared_recording, note=inputs.room_note)
+            _write_index(staged / 'index.html', shared_recording, note=inputs.room_note,
+                         recording_note=inputs.recording_note)
         # Saving an analysis validates the replay, and a restored one was saved that way. Check bypassed runs too.
         if no_cache or keep_scratch:
             replay.validate_result(result, cancel)
@@ -245,7 +250,8 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
     if on_progress is not None:
         on_progress('Reports ready', 1.0)
     return RunResult(out, out / 'index.html', scratch if keep_scratch else None,
-                     mapping if not anonymize else None, room_note=inputs.room_note, anonymized=anonymize,
+                     mapping if not anonymize else None, room_note=inputs.room_note,
+                     recording_note=inputs.recording_note, anonymized=anonymize,
                      source=None if anonymize else source)
 
 

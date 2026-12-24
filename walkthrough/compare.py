@@ -592,7 +592,9 @@ def load_session(source, linked, tool, stack, anonymous, no_cache, replay_priori
             if anonymous:
                 output.enter_context(redirect_stdout(None))
                 output.enter_context(redirect_stderr(None))
-            cli.run_all(source, folder, lhtool=tool, no_cache=fresh, replay_priority=replay_priority)
+            ran = cli.run_all(source, folder, lhtool=tool, no_cache=fresh, replay_priority=replay_priority)
+        if ran.recording_note:
+            print(ran.recording_note, file=sys.stderr, flush=True)  # fixed text: fine in an anonymous comparison too
     data = inventory.report_set(folder)
     if linked:
         # The linked report supplies the solved map and measured channels. Only

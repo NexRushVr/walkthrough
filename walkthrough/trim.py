@@ -77,7 +77,7 @@ def parity(full, cut, start, end, cancel=None):
     return f'PASS ({samples} samples, {changes} transitions, {poses} poses, max {worst:.6f} m)'
 
 
-def _window(path, member, start, end, cancel):
+def _window(path, member, start, end, cancel, cut_off=None):
     context, pending = {}, []
     origin = None
     written = 0
@@ -86,7 +86,8 @@ def _window(path, member, start, end, cancel):
         out.write(recording.MAGIC)
         # Interleaved USB lanes can arrive out of order. Test each report
         # independently, retaining endpoint changes in original file order.
-        for i, row in enumerate(recording.read_records(path, raw_endpoints=True)):
+        # Only complete records come back, so a clip of a cut-off recording is a complete recording itself.
+        for i, row in enumerate(recording.read_records(path, raw_endpoints=True, cut_off=cut_off)):
             if i % 4096 == 0:
                 replay.check_cancel(cancel)
             if row[0] == 'endpoint':
@@ -129,11 +130,13 @@ def _sidecar(path, scratch, start, end, cancel):
         return None
     kept = False
     try:
-        with gzip.open(path, 'rb') as source, gzip.GzipFile(filename='', fileobj=scratch,
-                                                            mode='wb', mtime=0, compresslevel=1) as log:
+        with path.open('rb') as file, recording.inflated(file, least=0) as source, gzip.GzipFile(
+                filename='', fileobj=scratch, mode='wb', mtime=0, compresslevel=1) as log:
             for index, line in enumerate(source):
                 if index % 4096 == 0:
                     replay.check_cancel(cancel)
+                if source.raw.cut is not None and not line.endswith(b'\n'):
+                    break  # a cut-off recording's sidecar is cut off too, inside its last line
                 row = json.loads(line)
                 t = row.get('t') if isinstance(row, dict) else None
                 if type(t) in (int, float) and start <= t < end:
@@ -148,12 +151,12 @@ def _member(name):
     return zipfile.ZipInfo(name)  # fixed member dates
 
 
-def package(inputs, path, start, end, digest, cancel=None, *, unvalidated=False):
+def package(inputs, path, start, end, digest, cancel=None, *, unvalidated=False, cut_off=None):
     if not 0 <= start < end or not math.isfinite(end):
         raise ValueError('Use finite recording seconds with 0 <= from < to.')
     with zipfile.ZipFile(path, 'x', allowZip64=True) as archive:
         with archive.open(_member('recording/clip.lhraw'), 'w', force_zip64=True) as member:
-            origin = _window(inputs.recording, member, start, end, cancel)
+            origin = _window(inputs.recording, member, start, end, cancel, cut_off)
         archive.writestr(_member('config/roommap.json'), inputs.room.read_bytes())
         with path.with_suffix('.log.gz').open('x+b') as buf:
             aligned = _sidecar(inputs.driver_log, buf, origin + start, origin + end, cancel)
@@ -221,7 +224,7 @@ class _Clip:
 
 
 def _stage(clip, inputs, digest, full, tool, scratch, cleanup, progress, fraction, cancel,
-           *, no_cache, cache_root, anonymize, replay_priority):
+           *, no_cache, cache_root, anonymize, replay_priority, cut_off=None):
     clip.target.parent.mkdir(parents=True, exist_ok=True)
     for first in (_starts(clip.start) if full else [clip.start]):
         detail = clip.describe(first)
@@ -231,7 +234,8 @@ def _stage(clip, inputs, digest, full, tool, scratch, cleanup, progress, fractio
         with TemporaryFolder(dir=scratch) as attempt:
             folder = Path(attempt)
             packed = folder / 'clip.zip'
-            origin = package(inputs, packed, first, clip.end, digest, cancel, unvalidated=full is None)
+            origin = package(inputs, packed, first, clip.end, digest, cancel, unvalidated=full is None,
+                             cut_off=cut_off)
             # Validate the exact file that will be renamed. Never open the final
             # path for writing, even when scratch is on a different volume.
             with NamedTemporaryFile(dir=clip.target.parent, prefix='.walkthrough-', suffix='.zip', delete=False) as dest:
@@ -345,6 +349,7 @@ def trim(source, out, *, start=None, end=None, clip=None, active_only=False, pre
             announce('No non-quiet stretches.')
             return []
         outputs, skipped = [], 0
+        cut = set()  # every cut reads the source to its end and finds out
         for i, (a, b) in enumerate(ranges, 1):
             number = i - skipped
             target = out / f'active-{number:03}.zip' if active_only else out
@@ -355,13 +360,16 @@ def trim(source, out, *, start=None, end=None, clip=None, active_only=False, pre
             try:
                 outputs.append(_stage(selection, inputs, digest, None if no_validate else full, lhtool,
                                       scratch, cleanup, progress, fraction, cancel, no_cache=no_cache,
-                                      cache_root=cache_root, anonymize=anonymize, replay_priority=replay_priority))
+                                      cache_root=cache_root, anonymize=anonymize, replay_priority=replay_priority,
+                                      cut_off=lambda: cut.add(True)))
             except NoTracking:
                 if not active_only:
                     raise
                 skipped += 1
         if skipped:
             announce(f"Skipped {skipped} part{'s' if skipped != 1 else ''} without tracked positions.")
+        if cut:
+            progress(replay.CUT_OFF_NOTE, .96)
         replay.check_cancel(cancel)
         if extract.sha256(original) != digest:
             raise ValueError('Source hash changed during the cut. No clips published.')

@@ -308,7 +308,7 @@ def _intro(result, timeline, body, roles=None):
 <h2>What to try</h2><p>{escape(result.attempt)}</p><div class="actions">{''.join(actions)}</div></section>"""
 
 
-def write_index(path, recording, note=None):
+def write_index(path, recording, note=None, recording_note=None):
     from .glossary import annotate, section
 
     reports, timeline = load_report_set(path.parent)
@@ -321,7 +321,7 @@ def write_index(path, recording, note=None):
         line += f'<p>{escape(role_map.summary(usable))}</p>'
     absent = {'timeline.html': timeline is None, 'role_map.html': layer is None}
     links = ''.join(f'<li><a href="{name}">{title}</a></li>' for name, title in PAGES if not absent.get(name))
-    warning = f'<p class="warn">{escape(note)}</p>\n' if note else ''
+    warning = ''.join(f'<p class="warn">{escape(text)}</p>\n' for text in (note, recording_note) if text)
     warning += ''.join(f'<p class="warn">{escape(w)}</p>' for w in notices(driver, planes, optical, layer))
     rows = []
     for finding, device, role_link in summarize(*reports, plain=True):

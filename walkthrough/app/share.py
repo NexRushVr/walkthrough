@@ -249,7 +249,7 @@ def export(result, parent, scratch, on_progress=lambda *_: None, cancel=None):
         room_note = result.room_note
         if room_note and room_note != replay.CLIP_ROOM_NOTE:
             room_note = replay.SAVED_ROOM_NOTE
-        cli._write_index(staging / 'index.html', label, note=room_note)
+        cli._write_index(staging / 'index.html', label, note=room_note, recording_note=result.recording_note)
         if result.synthetic:
             demo.fit_body_table(staging)
         # Never trust the flag alone: a page copied in from another run must not carry identifiers out.

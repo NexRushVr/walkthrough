@@ -5,7 +5,6 @@ import bisect
 import collections
 from collections import defaultdict
 from contextlib import contextmanager
-import gzip
 import hashlib
 import json
 import math
@@ -570,7 +569,7 @@ def recording_content(path, digest, cancel=None):
             return digest
         stream.seek(0)
         h = hashlib.sha256()
-        with gzip.GzipFile(fileobj=stream) as capture:
+        with lhraw.inflated(stream) as capture:  # of a cut-off recording: the bytes before the cut
             for chunk in iter(lambda: capture.read(1 << 20), b''):
                 check_cancel(cancel)
                 h.update(chunk)
@@ -775,6 +774,8 @@ def build_cache(recording, replay_result, out, wait=None, *, cancel=None, decode
     info = {'recording': recording.name.removesuffix('.lhraw'), 'capture_start': sink.t0,
             'bin_s': BIN, 'devices': devices, 'device_order': device_order, 'metadata': metadata, 'stations': bases,
             'channels': channels, 'documented_floor_y_m': floor, 'inputs': inputs}
+    if sink.cut_off:
+        info['cut_off'] = True  # kept with a saved analysis, which is opened without reading the recording again
     planes = light_planes.summarize(sink.planes, dict(zip(channels, bases)))
     # Same sweep assignment and whole-session verdict as before. Keep the
     # per-second counts for locating activity on confirmed split pairs only.

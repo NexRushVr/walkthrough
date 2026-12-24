@@ -60,7 +60,7 @@ def test_cli_no_private_options():
 def test_beta_release_and_guided_video_instructions():
     root = Path(__file__).resolve().parents[1]
     project = (root/'pyproject.toml').read_text(encoding='ascii')
-    assert 'version = "0.2.0b10"' in project.split('[project]')[1].split('[project.optional-dependencies]')[0]
+    assert 'version = "0.2.0b11"' in project.split('[project]')[1].split('[project.optional-dependencies]')[0]
     docs = (root/'docs/video.md').read_text(encoding='ascii')
     steps = docs.split('## Guided overlay (beta)')[1].split('\n## ')[0]
     assert '--style overlay --guided' in steps and 'fixed camera' in steps
@@ -736,10 +736,10 @@ def test_invalid_overlay_stops_before_hashing(tmp_path, monkeypatch, failure, me
         args.preview = False
         total = 70 * video.FPS
         args.recording_start = '2026-01-01 00:00:05.700'  # -5 s after the OBS adjustment
-        monkeypatch.setattr(replay, 'capture_duration', lambda _: 60)
+        monkeypatch.setattr(replay, 'capture_duration', lambda _, **__: 60)
     elif failure == 'zero duration':
         args.end = 3
-        monkeypatch.setattr(replay, 'capture_duration', lambda _: 0)
+        monkeypatch.setattr(replay, 'capture_duration', lambda _, **__: 0)
     elif failure == 'cut':
         args.start, args.end = 5, 2
     else:
@@ -774,7 +774,7 @@ def test_overlay_cut_length_before_hashing(tmp_path, monkeypatch, end, fits):
     monkeypatch.setattr(replay, '_vrserver_running', lambda: False)
     monkeypatch.setattr(video, 'tools', lambda _: (None, None))
     monkeypatch.setattr(video, 'probe', lambda *a, **kw: (64 * video.FPS, False))
-    monkeypatch.setattr(replay, 'capture_duration', lambda _: 60)
+    monkeypatch.setattr(replay, 'capture_duration', lambda _, **__: 60)
     monkeypatch.setattr(video, 'digest', digest)
     monkeypatch.setattr(replay, 'run', run)
     if fits:

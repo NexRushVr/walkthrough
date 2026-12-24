@@ -466,7 +466,8 @@ def overview_notes(app, *, brief=False):
     if data:
         # The full clip warning is already pinned below the page.
         room_note = None if app.result.room_note == replay.CLIP_ROOM_NOTE else app.result.room_note
-        for note in (data.cards['Tracking'].warning, room_note, *(() if brief else data.warnings)):
+        for note in (data.cards['Tracking'].warning, room_note, app.result.recording_note,
+                     *(() if brief else data.warnings)):
             if note:
                 tips.colored(theme.WARN, note)
         if app.loose_recording() is not None:

@@ -88,15 +88,62 @@ def _version_of(header, bad_magic='not an .lhraw file (bad magic)'):
     raise ValueError(bad_magic)
 
 
+class _Inflated(io.RawIOBase):
+    """A gzip capture that ends where its file ends, as zlib's gzread gives it to lhtool.
+
+    openhouse compresses a recording while it writes it. If SteamVR closes or crashes first, the stream has no
+    end marker. Everything before the cut is still good. `cut` then holds gzip's error. Other damage raises.
+    """
+
+    def __init__(self, stream, least):
+        self.gz, self.cut, self.sent, self.least = gzip.GzipFile(fileobj=stream), None, 0, least
+
+    def readable(self):
+        return True
+
+    def tell(self):
+        return self.sent
+
+    def close(self):
+        self.gz.close()
+        super().close()
+
+    def readinto(self, buffer):
+        # read1 asks gzip once. A longer read that fails at the cut would drop the bytes it had already collected.
+        try:
+            data = self.gz.read1(len(buffer)) if self.cut is None else b''
+        except EOFError as ex:
+            if self.sent < self.least:
+                raise  # not even a header: nothing to use
+            self.cut, data = ex, b''
+        buffer[:len(data)] = data
+        self.sent += len(data)
+        return len(data)
+
+
+def inflated(stream, size=1 << 20, least=len(MAGIC)):
+    """Read a gzip stream up to its end, or up to where a cut-off file stops. .raw.cut tells which.
+    A file that stops before `least` bytes are out is refused like any other damage."""
+    return io.BufferedReader(_Inflated(stream, least), size)
+
+
+class _CutOff(Exception):
+    """The capture ends inside a record."""
+
+
 class Reader:
     """Repeatably reads a capture as raw records or decodes it into a Sink."""
 
     def __init__(self, path: Path, version: int):
         self.path = path
         self.version = version
+        self.cut_off = False  # after reading to the end: the capture stopped early (see read_records)
 
     def __iter__(self):
-        return read_records(self.path)
+        return read_records(self.path, cut_off=self._cut)
+
+    def _cut(self):
+        self.cut_off = True
 
     def decode(self, sink):
         """Return (capture start time, error or None) after decoding into sink."""
@@ -111,7 +158,7 @@ def open_lhraw(path) -> Reader:
         if header.startswith(b'\x1f\x8b'):
             stream.seek(0)
             try:
-                with gzip.GzipFile(fileobj=stream) as capture:
+                with inflated(stream) as capture:
                     header = capture.read(len(MAGIC))
             except (EOFError, gzip.BadGzipFile, zlib.error) as ex:
                 raise ValueError('invalid gzip capture: %s' % ex) from ex
@@ -131,27 +178,43 @@ def is_doorman(e):
     return e.vid == DOORMAN_VID and e.pid == DOORMAN_PID
 
 
-def read_records(path, *, raw_endpoints=False):
+def read_records(path, *, raw_endpoints=False, cut_off=None):
     """Yields ('endpoint', Endpoint) and ('report', host_time, ep, last_in_batch, bytes)
     in file order, as RawCaptureReader::ReadAll. Raises ValueError on a malformed file
     (after yielding everything before the error). Unlike the C++, an endpoint of a kind
     newer than KIND_BUTTONS is yielded rather than refused (the record carries its own
     lengths); Decoder skips it and its reports. With raw_endpoints, return every
-    endpoint as ('endpoint', number, original_record_bytes) for lossless cuts."""
+    endpoint as ('endpoint', number, original_record_bytes) for lossless cuts.
+
+    A capture that was cut off (SteamVR closed while openhouse wrote it) ends without the gzip end
+    marker, inside a record, or both. lhtool session replays every complete record of such a file
+    (ReplayMain ignores what ReadAll returns), so it is read the same way here: the complete records
+    are yielded, then cut_off() is called if one was given. A plain file that ends inside a record
+    counts too. Gzip that is damaged in any other way still raises."""
     with open(path, 'rb') as f:
         prefix = f.read(len(MAGIC))
-        if prefix.startswith(b'\x1f\x8b'):
-            f.seek(0)
-            try:
-                with io.BufferedReader(gzip.GzipFile(fileobj=f), 1 << 20) as stream:
+        raw = None
+        try:
+            if prefix.startswith(b'\x1f\x8b'):
+                f.seek(0)
+                try:
+                    with inflated(f) as stream:
+                        raw = stream.raw
+                        yield from _read_records(stream, raw_endpoints)
+                except (EOFError, gzip.BadGzipFile, zlib.error) as ex:
+                    raise ValueError('invalid gzip capture: %s' % ex) from ex
+            else:
+                if len(prefix) < len(MAGIC):
+                    raise ValueError('not an .lhraw file (too short)')
+                with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as stream:
                     yield from _read_records(stream, raw_endpoints)
-            except (EOFError, gzip.BadGzipFile, zlib.error) as ex:
-                raise ValueError('invalid gzip capture: %s' % ex) from ex
-            return
-        if len(prefix) < len(MAGIC):
-            raise ValueError('not an .lhraw file (too short)')
-        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as stream:
-            yield from _read_records(stream, raw_endpoints)
+        except _CutOff:
+            pass
+        else:
+            if raw is None or raw.cut is None:
+                return
+    if cut_off is not None:
+        cut_off()
 
 
 def _read_records(stream, raw_endpoints=False):
@@ -160,7 +223,7 @@ def _read_records(stream, raw_endpoints=False):
     def read_exact(size, field):
         data = read(size)
         if len(data) != size:
-            raise ValueError('truncated %s at byte %d' % (field, stream.tell() - len(data)))
+            raise _CutOff(field)
         return data
 
     _version_of(read(len(MAGIC)))
@@ -543,6 +606,7 @@ class Wv2Decoder:
 
 class Sink:
     """Receives decoded data. Every method gets the endpoint id and the report host time."""
+    cut_off = False  # decode_file sets it when the capture stopped early (see read_records)
 
     def on_endpoint(self, e): pass
     def on_attach(self, serial, ep, host): pass
@@ -849,12 +913,13 @@ class Decoder:
 
 
 def decode_file(path, sink, *, checkpoint=None):
-    """Decodes a whole recording into `sink`. Returns (capture_start_host_time, error or None)."""
+    """Decodes a whole recording into `sink`. Returns (capture_start_host_time, error or None).
+    A cut-off capture is no error: sink.cut_off says so."""
     dec = Decoder(sink)
     start = None
     error = None
     try:
-        for index, rec in enumerate(read_records(path)):
+        for index, rec in enumerate(read_records(path, cut_off=lambda: setattr(sink, 'cut_off', True))):
             if checkpoint is not None and index % 4096 == 0:
                 checkpoint()
             if rec[0] == 'report':

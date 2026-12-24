@@ -133,11 +133,26 @@ def test_three_stations_need_a_clearer_move(tmp_path):
 
 
 def test_unmeasured_saved_position_is_not_a_move(tmp_path):
+    for count in (1, sc.MEASURED - 1):
+        saved = room()
+        saved['bases'][2]['observations'] = count
+        result = check(tmp_path, saved, room(frame=FRAME, moved={2: (.12, 0, 0)}))
+        assert not result.moved
+        assert 'Station on channel 3: the map has no settled position to compare with' in result.lines()
     saved = room()
-    saved['bases'][2]['observations'] = 1
+    for base in saved['bases']:
+        base['observations'] = sc.MEASURED  # just enough: compared
     result = check(tmp_path, saved, room(frame=FRAME, moved={2: (.12, 0, 0)}))
-    assert not result.moved
-    assert 'Station on channel 3: the map has no measured position to compare with' in result.lines()
+    assert [s.text() for s in result.moved] == ['Station on channel 3: moved about 12 cm']
+
+
+def test_thin_map_says_it_is_the_map(tmp_path):
+    saved = room(4)
+    for base in saved['bases'][1:]:
+        base['observations'] = sc.MEASURED // 2
+    result = check(tmp_path, saved, room(4, frame=FRAME, moved={2: (.12, 0, 0)}), 4)
+    assert result.summary == sc.THIN_MAP and not result.moved
+    assert result.lines().count('Station on channel 3: the map has no settled position to compare with') == 1
 
 
 def test_station_without_a_channel_is_still_listed(tmp_path):

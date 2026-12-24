@@ -2,7 +2,6 @@
 import argparse
 from collections import defaultdict
 from datetime import datetime, timedelta
-import gzip
 from html import escape
 import json
 from pathlib import Path
@@ -14,6 +13,7 @@ from .body_roles import frame
 from .gaps import motion_measured
 from .report import angle, deg, fmt, groups, load, lower_priority, map_svg, pct, recording_time, table, wrap, write_report
 from .radio_log import DEVICE, LOG_INTERVAL, RESET_DONGLE, dongle_mapping, parse_driver_log, parse_logs
+from .recording import inflated
 
 CELL = .25
 SECTORS = 12
@@ -135,6 +135,8 @@ def recorded_receivers(path):
         # The sidecar and pose cache share a monotonic host clock. Adapt it to the
         # telemetry parser's timestamp syntax without assigning a wall-clock time.
         for line in stream:
+            if stream.raw.cut is not None and not line.endswith(b'\n'):
+                break  # a cut-off recording's sidecar is cut off too, inside its last line
             if b'"event"' not in line:
                 continue
             row = json.loads(line)
@@ -152,7 +154,7 @@ def recorded_receivers(path):
             stamp = HOST_EPOCH + timedelta(seconds=row['t'])
             yield f'{stamp.isoformat(sep=" ", timespec="microseconds")} [INFO] {event}'
 
-    with gzip.open(path, 'rb') as stream:
+    with open(path, 'rb') as file, inflated(file, least=0) as stream:
         logs = parse_logs(driver_lines(stream))
     for report in logs.links:
         end = (report.timestamp - HOST_EPOCH).total_seconds()

@@ -80,6 +80,13 @@ def _check_decoded(cache, recording_hash):
         raise replay.InputError(replay.INPUT_CHANGED)
 
 
+def _noted(inputs, cache):
+    """Carry the cut-off notice with the inputs. The decoder left it in the cache, so a saved analysis has it too."""
+    if cache is not None and report.load(cache)[0].get('cut_off'):
+        return replace(inputs, recording_note=replay.CUT_OFF_NOTE)
+    return inputs
+
+
 def analyze(source, scratch, tool, stage, cancel, room, *, anonymize=False, remembered=False,
             keep_scratch=False, no_cache=False, cache_root=None, need_arrays=True, expected_recording=None,
             expected_room=None, replay_priority='normal'):
@@ -128,7 +135,7 @@ def analyze(source, scratch, tool, stage, cancel, room, *, anonymize=False, reme
                 saved.verify_replay(identity, inputs, tool, replay.FULL_OPTIONS, anonymize, cancel)
                 pending = root, identity
             if hit:
-                return Analysis(inputs, tool, result, cache, pending, identity, anonymize)
+                return Analysis(_noted(inputs, cache), tool, result, cache, pending, identity, anonymize)
 
     room_digest = hashlib.sha256()
     seconds = replay.measure(inputs, scratch, stage, cancel)
@@ -149,4 +156,4 @@ def analyze(source, scratch, tool, stage, cancel, room, *, anonymize=False, reme
     saved.verify_replay(identity, inputs, tool, replay.FULL_OPTIONS, anonymize, cancel)
     if reuse:
         pending = root, identity
-    return Analysis(inputs, tool, result, cache, pending, identity, anonymize)
+    return Analysis(_noted(inputs, cache), tool, result, cache, pending, identity, anonymize)

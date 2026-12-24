@@ -1,5 +1,10 @@
 # What's new
 
+## Beta 11 (0.2.0b11)
+
+- A recording that was cut off because SteamVR closed or crashed while it was being saved now opens. Walkthrough uses the part that was saved, like openhouse's own replay tool, and tells you so: in the app, on the command line and on the overview page of the saved report. You can save clips from it too.
+- **Did a station move?** no longer reports a station as moved when the room map itself had seen too little of it. It now says the map has no settled position to compare with.
+
 ## Beta 10 (0.2.0b10)
 
 - **Room map > Did a station move?** checks whether a base station was bumped or remounted since your room map was saved. It replays up to 10 minutes of the recording without the map and lists each station that is somewhere else now, with how far it moved or turned. If the recording doesn't show enough, it says so instead of guessing.

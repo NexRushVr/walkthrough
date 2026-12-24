@@ -24,6 +24,8 @@ When `run` or `video` uses your saved room, Walkthrough compares its last write 
 
 Use the matching room map or the original bug-report zip when you can.
 
+If SteamVR closed or crashed while openhouse was still saving, the recording stops early. Walkthrough opens it anyway, uses the part that was saved and tells you that the recording was cut off: in the app, on the command line and on the overview page of the saved report.
+
 The desktop file picker starts in `Documents\openhouse reports` when that folder exists. Walkthrough can find `lhtool.exe` in Downloads even when Windows **Extract All** puts the release in a folder inside another folder.
 
 By default, `run` creates the report folder in the folder you run it from. Use `--out` to put it elsewhere. Replay needs about 2.2 GB of temporary disk space per recorded hour, plus space for input copies.

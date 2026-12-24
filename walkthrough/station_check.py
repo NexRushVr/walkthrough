@@ -20,8 +20,10 @@ OBSERVATIONS = 1000
 # The first learned station has no count of its own: its place is the room's origin. In past sessions a station
 # was in about six replayed device positions (20 a second) per observation.
 ORIGIN_ROWS = 6 * OBSERVATIONS
-# openhouse counts what it measured itself. Positions copied from a SteamVR room can be off by many centimetres.
-MEASURED = 30
+# The saved side needs as much. Positions copied from a SteamVR room (count 1) can be off by many centimetres, and
+# in tests with windows of one session a station saved after 75 to 400 observations was 1.5 to 2.3 cm from its
+# settled place: a false alarm. With 1000 on both sides there was none in 258 comparisons.
+MEASURED = OBSERVATIONS
 # Older versions stop counting once a station is settled, so nothing would ever look well measured.
 OLDEST_TOOL = 1, 0, 3
 # Fresh maps of an unchanged room agree within about 1 cm and 0.7 degrees.
@@ -37,7 +39,8 @@ DISAGREE = ('Could not tell which station moved. The stations do not agree with 
 AMBIGUOUS = 'Could not tell. The room map holds different layouts of the same stations.'
 OLD_TOOL = 'This check needs lhtool 1.0.3 or newer. Choose a newer openhouse release and try again.'
 LITTLE_LIGHT = 'not enough light to tell'
-NOT_MEASURED = 'the map has no measured position to compare with'
+NOT_MEASURED = 'the map has no settled position to compare with'
+THIN_MAP = 'Could not check the base stations. The room map has a settled position for fewer than three of them.'
 NO_ANSWER = 'could not tell'
 RELEARN = ('openhouse usually relearns a moved station by itself. If tracking is still off next time, '
            'use Reset room in openhouse.')
@@ -212,7 +215,8 @@ def _check(room, channels, learned, seen):
         else:
             cm, degrees, moved = found[key]
             stations.append(Station(channel, MOVED if moved else SAME, round(cm, 1), round(degrees, 1)))
-    return Check(tuple(stations), FEW if found is None else DISAGREE if not found else None)
+    few = THIN_MAP if len(learned.keys() & mapped) >= FEW_STATIONS else FEW  # which side saw too little
+    return Check(tuple(stations), few if found is None else DISAGREE if not found else None)
 
 
 def evaluate(saved_map, learned_map, stdout):
@@ -249,7 +253,7 @@ def run(source, scratch_dir=None, *, lhtool=None, room=None, progress=lambda *_:
         if ((expected_recording and extract.sha256(inputs.recording, cancel) != expected_recording)
                 or (expected_room and extract.sha256(inputs.room, cancel) != expected_room)):
             raise replay.InputError(replay.INPUT_CHANGED)
-        seconds = replay.measure(inputs, scratch, progress, cancel)
+        seconds = replay.measure(inputs, scratch, progress, cancel, lambda: progress(replay.CUT_OFF_NOTE, .06))
         result = replay.run(inputs, scratch, lhtool=tool, cancel=cancel, duration=seconds, progress=progress,
                             anonymize=anonymize, replay_priority=replay_priority, learn_room=LIMIT_S)
         progress('Comparing the base stations', .9)

@@ -971,8 +971,9 @@ class App:
             self._keep_tool_current()
             if event == 'loaded':
                 self.load(*value)
-                if self.result and self.result.room_note:
-                    self.status, self.error = self.result.room_note, False
+                if self.result and (self.result.room_note or self.result.recording_note):
+                    # The room note has its own banner, which hides a status line that repeats it.
+                    self.status, self.error = self.result.recording_note or self.result.room_note, False
             elif event == 'storage':
                 self.storage = value
                 self.error = None in value.values()
@@ -1382,7 +1383,7 @@ class App:
             from .home import footer
             footer(self)
         else:
-            warning = self.result is not None and self.status == self.result.room_note
+            warning = self.result is not None and self.status in (self.result.room_note, self.result.recording_note)
             color = theme.WARN if warning else theme.GOOD
             line = self.status.split('\n')[0]
             if imgui.calc_text_size(line).x > imgui.get_content_region_avail().x and '. ' in line:

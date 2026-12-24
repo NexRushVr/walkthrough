@@ -29,7 +29,7 @@ def test_wireless_zoom_stays_with_the_open_series(tmp_path, monkeypatch, switch)
     def load(first):
         data = panels.PanelData({}, wireless, {}, {}, {'Tracker 1': first, 'Tracker 2': large}, [], {}, {})
         data.default_wireless = 0
-        app.load(SimpleNamespace(synthetic=True, room_note=None), data)
+        app.load(SimpleNamespace(synthetic=True, room_note=None, recording_note=None), data)
         app.navigate('Wireless loss')
 
     limits = []

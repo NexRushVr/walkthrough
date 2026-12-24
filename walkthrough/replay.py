@@ -85,6 +85,9 @@ CLIP_ROOM_MARKER = 'Current saved room used. Check it matches this recording.'
 CLIP_ROOM_NOTE = 'Room map may not match. This clip uses a map saved separately from the original recording.'
 NEWER_ROOM_WARNING = ('Your saved room file is newer than this recording. '
                       'If you moved a base station since then, its position in this report may be wrong.')
+# Fixed text, with no name or path: it is shown in anonymous mode too.
+CUT_OFF_NOTE = ('This recording was cut off, probably because SteamVR closed while it was being saved. '
+                'Walkthrough uses the part that is there.')
 EXTENDED_DRIVE = re.compile(r'^\\\\\?\\[a-z]:\\', re.I | re.ASCII)
 VOLUME_ROOT = re.compile(r'^\\\\\?\\Volume\{[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}(?=\\|$)', re.I)
 
@@ -162,6 +165,7 @@ class Inputs:
     room: Path
     driver_log: Path | None = None
     room_note: str | None = None
+    recording_note: str | None = None  # CUT_OFF_NOTE once an analysis has read a recording that was cut off
     original_name: str | None = None
     openhouse_log: Path | None = None
     previous_log: Path | None = None
@@ -588,9 +592,12 @@ def estimate_scratch_bytes(seconds: float) -> int:
     return math.ceil(seconds / 3600 * SCRATCH_BYTES_PER_HOUR)
 
 
-def capture_duration(path, cancel=None):
+def capture_duration(path, cancel=None, cut_off=None):
+    """Seconds between the first and the last report. Of a cut-off recording: the last one that is there,
+    and cut_off() is called if one was given."""
     start, end = math.inf, -math.inf
-    for index, event in enumerate(open_lhraw(path)):
+    reader = open_lhraw(path)
+    for index, event in enumerate(reader):
         if cancel is not None and index % 4096 == 0:
             check_cancel(cancel)
         if event[0] == 'report':
@@ -601,6 +608,8 @@ def capture_duration(path, cancel=None):
     duration = end - start
     if not math.isfinite(duration):
         raise ValueError('The recording timestamps do not give a valid duration.')
+    if reader.cut_off and cut_off is not None:
+        cut_off()
     return duration
 
 
@@ -1184,11 +1193,11 @@ def prepare(source, scratch, tool, stage, cancel=None, room_override=None, *, an
     return inputs, tool
 
 
-def measure(inputs, scratch, stage, cancel):
+def measure(inputs, scratch, stage, cancel, cut_off=None):
     """Only a fresh replay needs the duration scan and space for a new capture copy."""
     stage('Measuring recording duration', .05)
     try:
-        duration = capture_duration(inputs.recording, cancel)
+        duration = capture_duration(inputs.recording, cancel, cut_off)
     except (ValueError, EOFError) as error:
         raise ValueError(f'{str(error).rstrip(".")}. Export a fresh report including a recording.') from error
     stage(f'Recording duration {duration:.2f} s ({duration / 60:.2f} min)', .06)

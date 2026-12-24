@@ -341,7 +341,8 @@ def _run(args):
         room_digest = hashlib.sha256() if saved_room and overlay else None
         sources.add(room=None if saved_room else inputs.room, capture=inputs.recording)
         print('Reading recording timestamps...', flush=True)
-        duration = replay.capture_duration(inputs.recording)
+        duration = replay.capture_duration(
+            inputs.recording, cut_off=lambda: print(replay.CUT_OFF_NOTE, file=sys.stderr, flush=True))
         capture_time = video_sync.clock(Path(inputs.original_name or inputs.recording),
                                         args.recording_start, 'recording', duration=duration)
         # OBS starts writing frames shortly after naming the file. Motion
