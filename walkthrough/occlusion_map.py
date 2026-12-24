@@ -9,7 +9,7 @@ import numpy as np
 from .body_roles import frame
 from .light_planes import LH2_REQUIRED
 from .replay import interruptible
-from .report import fmt, load, lower_priority, map_svg, pct, quat_to_matrix, table, walk_voxels, write_report
+from .report import fmt, load, lower_priority, map_svg, pct, quat_to_matrix, station_name, table, walk_voxels, write_report
 from .extract import SOB_PERIOD_TICKS
 
 VOXEL = .2
@@ -280,7 +280,7 @@ def ranked_stations(data, *, supported=True):
             rank, note = INCOMPLETE, 'Too little data for a full check'
         else:
             rank, note = CLEAR, 'No low coverage found'
-        label = f'Base station {base["channel"]}' if base.get('channel') else str(name).replace('Base ch ', 'Base station ')
+        label = f'Base station {base["channel"]}' if base.get('channel') else station_name(str(name))
         rows.append(((rank, min(ratios, default=1), i), (rank, i, label, note)))
     return [row for _, row in sorted(rows)]
 
@@ -309,7 +309,12 @@ def render(data, *, short_stations=True):
         dev = [(d['device'], d['expected'], d['seen'], d['adjusted_expected'], d['adjusted_seen'],
                 d['body_discount'], d['body_unseen_discount'], d['radio_discount'],
                 d['expected_without_head_pose']) for d in base['devices']]
-        sections.append(f'<section id="station-{i}"><h2>{escape(station)} · station channel {base["channel"] or "unmapped"}</h2>'
+        heading = station_name(station)
+        if not base['channel']:
+            heading += ' · channel unknown'
+        elif not heading.startswith('Base station '):
+            heading = f'Base station {base["channel"]} · {heading}'
+        sections.append(f'<section id="station-{i}"><h2>{escape(heading)}</h2>'
                         '<div class="maps"><div><h3>Top-down</h3>'
                         + projection(base, station, 0, 2, f, short_stations=short_stations)
                         + '</div><div><h3>Side view along z</h3>'
@@ -344,7 +349,7 @@ def render(data, *, short_stations=True):
             '<span class="key" style="background:var(--lit)"></span> Well-lit '
             '<span class="key" style="background:var(--hot)"></span> Shadowed '
             '<span class="key" style="background:var(--block)"></span> Possible blocker.</p>'
-            + table(['Base', 'Station channel', 'Expected', 'Seen %', 'Adjusted seen %', 'Unseen body removed',
+            + table(['Base station', 'Station channel', 'Expected', 'Seen %', 'Adjusted seen %', 'Unseen body removed',
                      'Share of raw misses %', 'Areas with very little detected light', 'Lit voxels', 'Carved voxels'], rows)
             + '<p>Shadows and obstacles are inferred. A single base can constrain a direction more tightly than '
             'a depth. Sensitive sensor orientations, missing motion samples and imperfect poses can resemble a shadow. '

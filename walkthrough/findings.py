@@ -2,17 +2,19 @@
 from dataclasses import dataclass, replace
 from html import escape
 
-from . import role_map, verdicts as v
+from . import driver_sidecar, health, radio_link, role_map, room_origin, verdicts as v
 from .body_roles import placement
-from .light_planes import LH2_REQUIRED, MIN_PAIRS, MIN_SWEEPS, base_name
+from .light_planes import (LH2_REQUIRED, MIN_CLEAN_SWEEPS, MIN_PAIRS, MIN_SWEEPS, OTHER_NEXT, UNDECIDED, base_name,
+                           clean_text, open_reason, other_text, part_time_next, part_time_text, split_advice, split_text,
+                           undecided)
 from .occlusion_map import INCOMPLETE, MIN_EXPECTED, SHADOW_MAX, ranked_stations
-from .report import SCHEMA_TAG, STYLE, load_optional, load_report_set, load_reports, recording_time, write_page
+from .report import SCHEMA_TAG, STYLE, load_optional, load_report_set, load_reports, recording_time, station_name, write_page
 from .timeline_page import summary as timeline_summary
 
 
 PAGES = (('body_roles.html', 'Tracker placement'), ('loss_map.html', 'Wireless details'),
          ('occlusion_map.html', 'Base-station coverage'), ('room3d.html', '3D room viewer'),
-         ('light_planes.html', 'Laser planes'), ('driver_log.html', 'Driver log and tracking interruptions'),
+         ('light_planes.html', 'Laser timing'), ('driver_log.html', 'Driver log and tracking interruptions'),
          ('timeline.html', 'Timeline'), ('role_map.html', 'Body-part map'))
 
 FINDING = 'Finding'
@@ -20,7 +22,10 @@ CLEAR = 'No finding'
 UNKNOWN = 'Insufficient evidence'
 CLOCKS = ('Recording time starts at the first captured report. Each live log starts at its own first minute. '
           'Do not align them without a shared marker. Replay cannot prove what a game saw.')
-LIMITS = f'Timing needs {MIN_SWEEPS} sweeps and {MIN_PAIRS} timed pairs per device and base.'
+LIMITS = (f'Timing needs {MIN_SWEEPS} sweeps and {MIN_PAIRS} timed pairs per device and base, '
+          f'or {MIN_CLEAN_SWEEPS:,} sweeps with next to no repeats.')
+ORIGIN_FIXED = 'openhouse always lists its origin with 0.0 mm and 1 keyframe. These are fixed values, not measurements.'
+ORIGIN_NOT_SEEN = ' '.join(room_origin.ABSENT_STEPS[:2])
 ANONYMOUS_COMPARISON = ('To compare, restart Walkthrough without --anonymize. Reopen your private original recordings '
                         'one at a time. For each, choose Advanced > Compare sessions > Add open recording to library.')
 
@@ -50,18 +55,15 @@ def role(body, device):
 
 
 def recovery_text(loss, plain=False):
+    name = room_origin.spoken if plain else str
     text = ''
     if trigger := loss.get('trigger'):
-        text = f" The driver announced a restart on {trigger['base']}"
+        text = f" The driver announced a restart on {name(trigger['base'])}"
         if trigger.get('contradicting') == trigger['base'] and trigger.get('primary'):
-            text += f", the contradicting base, after it disagreed with {trigger['primary']}"
+            text += f", the contradicting base, after it disagreed with {name(trigger['primary'])}"
         text += '.'
     if station := loss.get('reacquired_base'):
-        if plain:
-            station = station.replace('Base ch ', 'base station ').replace('Base ', 'base station ')
-            text += f' Tracking returned using {station}.'
-        else:
-            text += f" The device reacquired tracking on {station}."
+        text += f" {'Tracking returned using' if plain else 'The device reacquired tracking on'} {name(station)}."
     return text
 
 
@@ -80,7 +82,8 @@ def clock(key, section, t, plain=False):
     return name if t is None else f'{name} +{t:.3f} s'
 
 
-def tracking(key, section, plain=False):
+def tracking(key, section, plain=False, radio=()):
+    """radio: devices whose slips out of tracking follow missing radio data in the replay."""
     target = f'driver_log.html#{key}'
     replay = key == 'replay'
     if not section:
@@ -130,7 +133,26 @@ def tracking(key, section, plain=False):
             text += f' {sweeps:,} recorded {unit} in complete bins.'
     elif loss.get('full_windows'):
         text += f" The driver used about {loss['used']:,} of {loss['frames']:,} frames in fully contained windows."
-    return Finding(source, text + recovery_text(loss, plain), test, target, device)
+    # Motion samples travel over the same radio link as the light. When too few arrived during the loss, or this
+    # device's slips follow radio gaps, turning to face another way tests the wrong thing. One gap just before
+    # a loss is said, and changes no advice.
+    note = radio_link.loss_note(loss) if replay else ''
+    if (replay and radio_link.starved(loss)) or device in radio:
+        test = radio_link.ADVICE
+    return Finding(source, text + note + recovery_text(loss, plain), test, target, device)
+
+
+def radio_findings(section):
+    """One row for the pattern across the recording. A device can slip often without ever counting as lost."""
+    listed = radio_link.listed(section)
+    found = [(i, row) for i, row in enumerate(listed) if radio_link.follows(row)]
+    if not found:
+        return
+    i, lead = max(found, key=lambda pair: pair[1]['events'])
+    others = [row['device'] for _, row in found if row is not lead]
+    text = radio_link.pattern(lead) + (f' The same holds for {radio_link.names(others)}.' if others else '')
+    yield Finding(radio_link.SOURCE, f'{text} {radio_link.POINTS_TO}', radio_link.ADVICE,
+                  f'driver_log.html#replay-radio-{i}', lead['device'])
 
 
 def light_use(key, section, plain=False):
@@ -162,10 +184,16 @@ def light_use(key, section, plain=False):
 def plane_findings(planes):
     pairs = planes['pairs']
     if not pairs:
-        yield Finding('Laser planes', 'No raw Lighthouse 2.0 sweeps.', LH2_REQUIRED, 'light_planes.html', state=UNKNOWN)
+        yield Finding('Laser timing', 'No raw Lighthouse 2.0 sweeps.', LH2_REQUIRED, 'light_planes.html', state=UNKNOWN)
         return
-    for verdict in ('plane_split', 'spread_doubles', 'no_finding', None):
-        group = [(i, p) for i, p in enumerate(pairs) if p['verdict'] == verdict]
+    def result(p):
+        if part_time_text(p):
+            return 'part_time'
+        return 'no_repeats' if p.get('pair_verdict') == 'no_repeats' else p['verdict'] or undecided(p)
+    known = ('plane_split', 'not_other_plane', 'spread_doubles', 'part_time', 'no_finding', 'no_repeats', *UNDECIDED, None)
+    # A saved report can hold a result that this version has no text for. It still belongs in the summary.
+    for verdict in known + tuple(sorted({result(p) for p in pairs} - set(known))):
+        group = [(i, p) for i, p in enumerate(pairs) if result(p) == verdict]
         if not group:
             continue
         i, p = max(group, key=lambda pair: pair[1]['doubled_sweeps_pct'])
@@ -177,19 +205,45 @@ def plane_findings(planes):
             text = f'Plane split on {count}. Two distinct peaks fit both laser planes in one half turn.'
             test = ('Repeat at a different angle. If the loss persists without a split, '
                     'a split is not necessary for the loss.')
+            if split_text(p):
+                text = f'Plane split on {count}. {split_text(p)}'
+            test = split_advice(p) or test
+        elif verdict == 'not_other_plane':
+            text = f"A repeat that is not the station's other laser plane on {count}. {other_text(p) or ''}".strip()
+            test = OTHER_NEXT
         elif verdict == 'spread_doubles':
             text = 'Frequent repeats, but the timing or peak evidence is inconclusive.'
+            if open_reason(p):
+                text += f' The replayed position did not settle it: {open_reason(p)}.'
             test = 'Repeat at a different angle. A broad spread again argues against a stable split.'
+            state = UNKNOWN
+        elif verdict in UNDECIDED:
+            text = f'No result for {count}. {UNDECIDED[verdict][0]}'
+            test = UNDECIDED[verdict][1]
             state = UNKNOWN
         elif verdict is None:
             text = f'Limited evidence for {count}. {LIMITS}'
             test = 'Try a longer recording in view of that base. Rare repeats can leave too few pairs.'
             state = UNKNOWN
-        else:
+        elif verdict == 'no_finding':
             text = f'{count} stayed below 10% doubled sweeps.'
             test = 'Check a shorter capture around the symptom for a brief burst.'
             state = CLEAR
-        yield Finding('Laser planes, whole recording', prefix + text, test,
+        elif verdict == 'part_time':
+            text = f'Frequent repeats in only some minutes on {count}. {part_time_text(p)}'
+            test = part_time_next(p)
+            state = UNKNOWN
+        elif verdict == 'no_repeats':
+            prefix = ''
+            text = clean_text(sum(q['sweeps'] for _, q in group), sum(q['doubled_sweeps'] for _, q in group),
+                              f' of {count}')
+            test = 'Nothing to change here. For a very short problem, check a shorter capture around it.'
+            state = CLEAR
+        else:
+            text = f'{count} with a result this version has no text for ({verdict}).'
+            test = 'Analyze the recording again with this version of Walkthrough.'
+            state = UNKNOWN
+        yield Finding('Laser timing, whole recording', prefix + text, test,
                       f'light_planes.html#plane-{i}', p['device'], state)
 
 
@@ -220,32 +274,136 @@ def coverage(optical, *, has_sweeps=True):
                    f'occlusion_map.html#base-{i}-{j}', row['device'], FINDING if weak else CLEAR)
 
 
+def tracker_health(body):
+    """Stored sensor layouts, and only when trackers were compared. Too few of a model add no row at all."""
+    if not health.compared(body):
+        return None
+    result = health.layout_verdict(body)
+    return Finding(health.SOURCE, f'{result.headline} {result.meaning}', result.attempt, health.ANCHOR,
+                   result.device, FINDING if result.rating == v.CHECK else CLEAR)
+
+
+def origin_name(optical):
+    """Words for a stored station: "base station 9" when this recording knows its channel, else its name."""
+    def name(base):
+        row = optical.get('bases', {}).get(base)
+        channel = row.get('channel') if isinstance(row, dict) else None
+        return f'base station {channel}' if channel else room_origin.spoken(base)
+    return name
+
+
+def origin_rows(driver, optical):
+    """Rows about the room origin. A report made before the origin facts has the info.txt lists alone."""
+    target = 'driver_log.html#origin'
+    name = origin_name(optical)
+    facts = driver.get('room_origin')
+    told = room_origin.notices(facts, name)
+    found = [notice for notice in told if notice.check or notice.unsure]
+    rows = [Finding('Room origin', notice.text, ' '.join(notice.steps), target,
+                    state=UNKNOWN if notice.unsure else FINDING) for notice in found]
+    # Never rate the origin as fine when it was not seen, whichever source says so.
+    if (absent := driver.get('origin_not_seen')) and not room_origin.replay_saw_origin(facts) and not any(
+            notice.code in ('origin-not-heard', 'origin-not-seen') for notice in found):
+        rows.append(Finding('Room origin', f"openhouse did not see the origin base station of this room "
+                            f"({', '.join(map(name, absent))}) in this session.", ORIGIN_NOT_SEEN, target))
+    # These two are no warnings: the driver can take a station for bumped by mistake. But they bring a step to take.
+    noted = [Finding('Room origin', notice.text, ' '.join(notice.steps), target, state=UNKNOWN)
+             for notice in told if notice.code in ('origin-moved', 'room-reset')]
+    if rows:
+        return rows + noted
+    replay = (facts or {}).get('replay') or {}
+    if replay.get('heard') and replay.get('base'):
+        station = name(replay['base'])
+    elif origins := driver['origin_one_keyframe']:
+        station = ', '.join(map(name, origins))
+    else:
+        return noted
+    text = (f'{station[:1].upper()}{station[1:]} is the origin base station of this room. '
+            f'openhouse measures the whole room from it. {ORIGIN_FIXED}')
+    if noted:
+        return [Finding('Room origin', ' '.join((text, *(row.observation for row in noted))),
+                        ' '.join(row.test for row in noted), target, state=UNKNOWN)]
+    return [Finding('Room origin', text, 'Nothing to do. Keep that station switched on when you play.', target,
+                    state=CLEAR)]
+
+
+LIVE_TEST = ('A small difference between live and replay means nothing: replays vary a little from run to run. If both '
+             'show the problem, check what this device could see of the base stations, and its wireless link.')
+AWAY_TEST = ('Nothing to do if you switched it off or put it away yourself. If not, the Driver log page shows which '
+             'device and for how long. Check its battery, its wireless link and what it could see of the base '
+             'stations.')
+REST_TEST = 'The replay covers the whole recording. Use its results for the part that the driver log misses.'
+LIVE_SHOWN = 3  # devices that get their own line. The table on the Driver log page has them all.
+
+
+def while_recording(driver):
+    """What the driver did live, from the driver log saved with the recording. Nothing without that log."""
+    live = driver_sidecar.usable(driver.get('while_recording'))
+    if not live:
+        return
+    target = 'driver_log.html#while-recording'
+    worst = driver_sidecar.ranked(live)
+    order, shown, more = list(live['devices']), worst[:LIVE_SHOWN], len(worst) - LIVE_SHOWN
+    for device, row in shown:
+        text = driver_sidecar.statement(live, row) + driver_sidecar.replay_note(driver.get('replay'), device)
+        if more > 0 and device == shown[-1][0]:
+            text += f" {more} more device{'' if more == 1 else 's'} coasted, lost tracking or jumped too."
+        yield Finding(driver_sidecar.TITLE, text, LIVE_TEST, f'{target}-{order.index(device)}', device)
+    # A device that was off, out of reach or never found gets no clean bill. An affected one said it above.
+    n = sum(driver_sidecar.away(live, row) and not driver_sidecar.affected(row) for row in live['devices'].values())
+    rest = [] if worst else [driver_sidecar.CLEAN[:-1] + ' while it was on.' if n else driver_sidecar.CLEAN]
+    if n:
+        what = f"{n}{' other' if worst else ''} device{' was' if n == 1 else 's were'}"
+        rest.append(f"{what} off, out of wireless reach or searching for {'its' if n == 1 else 'their'} position for "
+                    'some or all of the recording.')
+    if driver_sidecar.gaps(live):
+        rest.append('The driver log has gaps, so part of the recording is not known.')
+    if early := driver_sidecar.stops_early(live):
+        rest.append(driver_sidecar.STOPS_EARLY)
+    if rest:
+        tests = [AWAY_TEST] * bool(n) + [REST_TEST] * early
+        yield Finding(driver_sidecar.TITLE, ' '.join(rest), ' '.join(tests) or
+                      'Nothing to do. This is what the driver reported live while you recorded.',
+                      target, state=CLEAR if rest == [driver_sidecar.CLEAN] else UNKNOWN)
+
+
 def summarize(body, radio, optical, planes, driver, *, plain=False):
-    """Keep source clocks independent. Never assign a whole-session pattern to a timed loss."""
-    rows = [tracking('replay', driver['replay'], plain), tracking('current', driver['current'], plain),
+    """Keep source clocks independent. Never assign a whole-session pattern to a timed loss.
+
+    The radio link test changes only the advice of a timed loss, never what the loss is said to be."""
+    radio_devices = radio_link.fired(driver['replay'])
+    rows = [tracking('replay', driver['replay'], plain, radio_devices),
+            tracking('current', driver['current'], plain, radio_devices), *radio_findings(driver['replay']),
             *plane_findings(planes), coverage(optical, has_sweeps=bool(planes['pairs']))]
+    if note := radio_link.group_note(radio, driver['replay']):
+        rows.insert(3, Finding(radio_link.GROUP_SOURCE, note, radio_link.GROUP_ADVICE, 'loss_map.html'))
+    if not driver['current'] and driver_sidecar.usable(driver.get('while_recording')):
+        del rows[1]  # what the driver did live is in this list, so it does not ask for a driver log
+    if thinned := radio_link.log_note(radio):
+        rows.append(Finding(radio_link.LOG_SOURCE, thinned[1], radio_link.LOG_ADVICE, 'loss_map.html', thinned[0]))
     for key in ('replay', 'current'):
         rows.extend(light_use(key, driver[key], plain))
+    rows.extend(while_recording(driver))
     previous = driver['previous']
     if previous and not previous['rejections']['counts_match']:
         rows.append(Finding('Previous log', 'The previous rejection count is incomplete.',
                             'Compare with the raw warning count.', 'driver_log.html#previous', state=UNKNOWN))
-    if origins := driver['origin_one_keyframe']:
-        rows.append(Finding('Room origin', ', '.join(origins) + ' anchors the room. One keyframe at 0.0 mm is normal.',
-                            'Check tracking separately.', 'driver_log.html#origin', state=CLEAR))
+    rows.extend(origin_rows(driver, optical))
     if driver['current'] and (slow := driver['current']['slow_runframe']):
         rows.append(Finding('Live log', f"Across {len(slow)} slow RunFrame calls, the stock display driver took "
                             f"{sum(s['stock_display_ms'] for s in slow):g} of {sum(s['total_ms'] for s in slow):g} ms.",
                             'Compare tracking transitions separately from display cost.', 'driver_log.html#current-slow-0'))
+    if layout := tracker_health(body):
+        rows.append(layout)
     for device, entry in body['devices'].items():
         if entry.get('demo_control'):
-            message = (f'Planted example. {rows[0].observation} The left foot ({device}) stayed tracked '
-                       'as a control. Compare both feet on Laser planes.')
+            message = (f'Demo example. {rows[0].observation} The left foot ({device}) was tracked the whole time. '
+                       'Compare both feet on Laser timing.')
             rows[0] = replace(rows[0], observation=message)
     rows.sort(key=lambda f: (FINDING, UNKNOWN, CLEAR).index(f.state))
     if plain:
         labels = {FINDING: 'Worth checking', UNKNOWN: "Can't tell from this recording", CLEAR: 'No issue detected'}
-        rows = [replace(row, state=labels[row.state], observation=row.observation
+        rows = [replace(row, state=labels[row.state], observation=station_name(row.observation)
                         .replace('Tracking losses', 'Tracking interruptions')
                         .replace('Insufficient evidence to count light', 'Too little data to count light')
                         .replace('sweeps seen', 'laser passes detected')) for row in rows]
@@ -266,7 +424,10 @@ def index_header(body):
 
 def notices(driver, planes, optical, roles):
     warnings = []
-    if not driver.get('current'):
+    live = driver.get('while_recording')
+    if driver_sidecar.failed(live):
+        warnings.append(driver_sidecar.UNREADABLE)
+    elif not driver.get('current') and not driver_sidecar.usable(live):
         warnings.append('No live driver log was included. Only replay tracking is shown.')
     if not planes.get('pairs'):
         warnings.append(LH2_REQUIRED)
@@ -275,6 +436,8 @@ def notices(driver, planes, optical, roles):
     if any((driver.get(k) or {}).get('rejections', {}).get('counts_match') is False
            for k in ('current', 'previous', 'replay')):
         warnings.append('Some driver events could not be counted. See the driver log.')
+    warnings.extend(notice.text for notice in room_origin.notices(driver.get('room_origin'), origin_name(optical))
+                    if notice.check)
     if roles is not None:
         if not role_map.usable(roles):
             warnings.append('Not enough data to show the body map.')
@@ -283,7 +446,7 @@ def notices(driver, planes, optical, roles):
     return warnings
 
 
-def _intro(result, timeline, body, roles=None):
+def _intro(result, timeline, body, roles=None, wireless=None):
     symbol, color = {v.GOOD: ('&#10003;', 'var(--lit)'), v.CHECK: ('&#9888;', 'var(--hot)'),
                      v.PROBLEM: ('&#10006;', '#e34545'), v.UNKNOWN: ('&minus;', 'var(--muted)')}[result.rating]
     facts = ''.join(f'<div><dt>{escape(key)}</dt><dd>{escape(value)}</dd></div>' for key, value in result.facts)
@@ -291,10 +454,12 @@ def _intro(result, timeline, body, roles=None):
     if result.device:
         link = role(body, result.device)[1]
         check = f' <a href="{link}">Check tracker placement</a>' if link else ''
+        if result.radio and wireless:
+            check = f' <a href="{wireless}">Check wireless details</a>'
         label = f' &middot; {escape(result.placement)}' if result.placement else ''
         who = f'<p><strong>{escape(result.device)}</strong>{label}{check}</p>'
     actions = []
-    if timeline:
+    if timeline and not result.live:
         link = f'#clip-{result.clip}' if result.clip else ''
         actions.append(f'<a href="timeline.html{link}">Show on timeline</a>')
     if result.spot:
@@ -302,7 +467,7 @@ def _intro(result, timeline, body, roles=None):
         actions.append(f'<a href="role_map.html#{target or "role-" + escape(result.spot)}">See last known spot</a>')
     warning = f'<p class="warn">{escape(result.warning)}</p>' if result.warning else ''
     return f"""<section class="answer">
-<span class="badge" style="color:{color}">{symbol} {result.rating}</span> &nbsp; Replay tracking
+<span class="badge" style="color:{color}">{symbol} {result.rating}</span> &nbsp; {'Live log' if result.live else 'Replay tracking'}
 <h1>{escape(result.headline)}</h1>{who}<dl>{facts}</dl>{warning}
 <h2>What this means</h2><p>{escape(result.meaning)}</p>
 <h2>What to try</h2><p>{escape(result.attempt)}</p><div class="actions">{''.join(actions)}</div></section>"""
@@ -314,8 +479,14 @@ def write_index(path, recording, note=None, recording_note=None):
     reports, timeline = load_report_set(path.parent)
     layer = load_optional(path.parent, 'role_map')
     body, radio, optical, planes, driver = reports
+    if recording_note is None and body.get('cut_off') is True:
+        from .replay import CUT_OFF_NOTE
+
+        recording_note = CUT_OFF_NOTE  # the report says it itself, also after anonymizing
     usable = layer if role_map.usable(layer) else None
     result = v.overview(body, driver, timeline, usable)
+    names = list(radio.get('devices') or ())
+    wireless = f'loss_map.html#wireless-{names.index(result.device)}' if result.device in names else None
     line = f'<p>{timeline_summary(timeline)}</p>' if timeline else ''
     if usable:
         line += f'<p>{escape(role_map.summary(usable))}</p>'
@@ -350,7 +521,7 @@ grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));padding:18px;
 dt{{color:var(--muted)}}dd{{font-size:1.4rem;font-weight:600;margin:0}}main{{overflow-wrap:anywhere}}
 #glossary dl{{display:block}}#glossary dt{{font-weight:bold}}#glossary dd{{font-size:1rem;margin:0 0 12px}}
 </style></head><body><main><header><p class="sub">{escape(recording)}</p></header>
-{annotate(_intro(result, timeline, body, usable))}{warning}
+{annotate(_intro(result, timeline, body, usable, wireless))}{warning}
 <nav aria-label="Analysis pages"><ul>{links}</ul></nav>
 <details><summary>Try this test</summary>
 <p>Keep the same trackers and room map. {comparison}</p>{tests}</details>

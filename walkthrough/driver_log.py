@@ -5,10 +5,13 @@ from html import escape
 import json
 import math
 import re
+import zlib
 
 import numpy as np
 
-from .replay import open_text
+from . import driver_sidecar, log_stretch, radio_link, room_origin
+from .recording import inflated
+from .replay import interruptible, open_text
 from .report import fmt, recording_time, table, write_report
 
 TITLE = 'Driver log and tracking interruptions'
@@ -33,7 +36,8 @@ VALUE = rf'[+-]?(?:{NUMBER}|inf(?:inity)?|nan(?:\((?:ind|snan)\))?)'
 REJECTION = re.compile(
     rf'base {BASE}: (\d+) {MARKER} \(([^,]+), (\d+) sensor rows?'
     rf'(?:; (?:{BASE}: )?correction ({VALUE}) (?P<unit>[^,\s]*), limit ({VALUE}) (?P=unit))?\)\s*$', re.I)
-LIGHT = re.compile(rf'light diagnostics \(({NUMBER}) s\): (\d+) frames, (\d+) used.*?(\d+) not used otherwise')
+LIGHT = re.compile(rf'light diagnostics \(({NUMBER}) s\): (\d+) frames, (\d+) used.*?(\d+) not used otherwise'
+                   r'(?:.*?; (\d+) IMU samples)?')
 SLOW = re.compile(rf'slow RunFrame:?\s+({NUMBER}) ms \(stock driver ({NUMBER}) ms\)')
 RESTART = re.compile(rf'reacquiring on {BASE}(?: \(attempt (\d+)\))?', re.I)
 CONFLICT = re.compile(rf"base {BASE}'s light keeps contradicting the pose from {BASE}", re.I)
@@ -144,7 +148,8 @@ def breakdown(rows, changes=None, *, span=math.inf):
         if not replay and (m := LIGHT.search(line)):
             seconds, frames, used, unused = float(m[1]), int(m[2]), int(m[3]), int(m[4])
             windows.append(dict(device=serial, t=t, seconds=seconds, frames=frames, used=used,
-                                unused_otherwise=unused, most_light_unused=unused > frames / 2))
+                                unused_otherwise=unused, most_light_unused=unused > frames / 2,
+                                motion_samples=int(m[5]) if m[5] else None))
         event = dict(device=serial, t=t)
         if m := RESTART.search(line):
             event.update(kind='reacquiring on', base=base(m[1]), attempt=int(m[2]) if m[2] else None)
@@ -238,15 +243,72 @@ def losses(timeline, windows, trace):
 
 
 def origin_keyframes(inputs):
+    """Origin stations of the room the session used, from a bug report: seen ones, and ones openhouse did not see.
+
+    openhouse lists the origin of its room with one keyframe at 0.0 mm whether the station is there or not.
+    """
     if not inputs.info:
-        return []
+        return [], []
     with open_text(inputs.info) as f:
-        singles = {m[1].upper() for m in re.finditer(r'(LHB-[0-9A-F]+) channel .*?\b0\.0 mm, 1 keyframes?\b',
-                                                    f.read(), re.I)}
+        info = room_origin.read_info(f.read())
     with open_text(inputs.room) as f:
         rooms = json.load(f).get('rooms', [])
-    return sorted(singles.intersection(f"LHB-{b['serial']:08X}" for room in rooms
-                                       for b in room.get('bases', []) if b.get('origin')))
+    if info['room'] is not None:  # older reports name no room: then any saved room's origin, as before
+        rooms = [room for room in rooms if str(room.get('id')) == info['room']]
+    origins = {f"LHB-{b['serial']:08X}" for room in rooms for b in room.get('bases', []) if b.get('origin')}
+    rows = {name: row for name, row in info['bases'].items() if name in origins}
+    return (sorted(name for name, row in rows.items() if row['seen'] and row['single']),
+            sorted(name for name, row in rows.items() if not row['seen']))
+
+
+def _sidecar_story(path):
+    """Room messages in the driver log saved beside a recording. It covers the time of the recording only."""
+    story = room_origin.Story()
+    try:
+        with path.open('rb') as file, inflated(file, least=0) as stream:
+            for line in interruptible(stream):
+                if b'"event"' in line and (b'oom' in line or b'rigin base' in line):
+                    try:
+                        row = json.loads(line)
+                    except (ValueError, RecursionError):
+                        continue  # the last line of a log that was cut off, or not a row of the driver
+                    if isinstance(row, dict) and isinstance(row.get('event'), str):
+                        story.read(row['event'])
+    except (OSError, EOFError, zlib.error):
+        return None  # a damaged log says nothing. The wireless page reports the damage.
+    return story
+
+
+def room_facts(inputs, heard, replay, live, *, length=None, mentioned=True):
+    """What the room map as it came, the replay and the session's own log say about the room and its origin.
+
+    length: seconds of the recording, when known. mentioned: the session's log names this recording.
+    None when that cannot be worked out: a report is never held up by this summary.
+    """
+    try:
+        with open_text(inputs.room) as f:
+            saved = json.load(f)
+        info = None
+        if inputs.info:
+            with open_text(inputs.info) as f:
+                info = room_origin.read_info(f.read())
+        log, own = inputs.driver_log, None
+        beside = log is not None and log.name.lower().endswith('.driver.jsonl.gz')
+        other_run = live is not None and not mentioned and not inputs.clip
+        if live is None and beside:
+            live = own = _sidecar_story(log)
+        facts = room_origin.facts(saved, heard, replay, live, info, own_map=not inputs.room_note, length=length)
+        if facts['same_room'] is False:
+            # A bug report saved without a recording running holds the newest recording, next to the log and info.txt
+            # of a later SteamVR run. These cannot say which room was in use while recording. Its own log can.
+            if not other_run and beside:
+                own = own or _sidecar_story(log)
+                other_run = own is not None and replay.rooms[-1][0] in dict(own.rooms)
+            if other_run:
+                facts['same_room'] = None
+        return facts
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError):
+        return None
 
 
 def recorded_light(cache, origin, intervals):
@@ -268,31 +330,55 @@ def recorded_light(cache, origin, intervals):
                 loss['recorded_sweeps'] = int(seen[start:stop, i].sum())
 
 
-def run(cache, out, recording, *, inputs=None, stdout=None, current_log=None):
-    data = dict(recording=recording, current=None, previous=None, replay=None, origin_one_keyframe=[])
+def run(cache, out, recording, *, inputs=None, stdout=None, current_log=None, sidecar=None):
+    data = dict(recording=recording, current=None, previous=None, replay=None, origin_one_keyframe=[],
+                origin_not_seen=[], room_origin=None)
+    live = told = length = None
+    heard = []
     if inputs:
-        data['origin_one_keyframe'] = origin_keyframes(inputs)
+        data['origin_one_keyframe'], data['origin_not_seen'] = origin_keyframes(inputs)
         current_log = inputs.openhouse_log
         if inputs.previous_log:
             data['previous'] = breakdown(log_rows(inputs.previous_log, True))
     if current_log:
-        data['current'] = breakdown(log_rows(current_log, False))
+        live = room_origin.Story()
+        data['current'] = breakdown(live.watch(log_rows(current_log, False)))
     if stdout:
         with np.load(cache, allow_pickle=False) as f:
             changes = json.loads(str(f['states']))
             # Allow samples just outside the capture. Older caches may lack a duration.
-            span = float(f['elapsed']) + 1 if 'elapsed' in f else math.inf
+            length = float(f['elapsed']) if 'elapsed' in f else None
+            span = math.inf if length is None else length + 1
             origin = changes[0][0] if changes else None
+            info = json.loads(str(f['info']))
+            heard = ((info.get('inputs') or {}).get('replay_events') or {}).get('stations') or []
             if changes:
-                start = json.loads(str(f['info'])).get('capture_start')
+                start = info.get('capture_start')
                 if (not all(type(t) in (int, float) and math.isfinite(t) and t > 0 for t in (start, origin))
                         or abs(origin - start) > span):
                     changes[0][0] = origin = None
-            data['replay'] = breakdown(replay_rows(stdout, origin, span), changes, span=span)
+            told = room_origin.Story()
+            data['replay'] = breakdown(told.watch(replay_rows(stdout, origin, span)), changes, span=span)
             if origin is not None:
                 data['replay']['recording_offset_s'] = round(origin - start, 6)
             if data['replay']['losses']:
                 recorded_light(f, origin, data['replay']['losses'])
+            if 'received' in f and 'missing' in f:
+                counts = f['received'], f['missing']
+                data['replay']['radio_link'] = radio_link.measure(info, *counts, changes)
+                radio_link.loss_motion(info, *counts, origin, data['replay']['losses'])
+    if current_log and inputs:
+        log_stretch.place_recording(data['current'], current_log, cache, inputs)
+    if inputs:
+        data['room_origin'] = room_facts(inputs, heard, told, live, length=length,
+                                         mentioned='recording_window' in (data['current'] or {}))
+    if sidecar:
+        # What the driver did live, from the driver log saved with the recording. Absent without usable rows.
+        with np.load(cache, allow_pickle=False) as f:
+            start = json.loads(str(f['info'])).get('capture_start')
+            elapsed = float(f['elapsed']) if 'elapsed' in f else None
+        if recorded := driver_sidecar.report(sidecar, start, elapsed):
+            data['while_recording'] = recorded
     return write_report(out, 'driver_log', TITLE, data, render(data))
 
 
@@ -305,16 +391,44 @@ def correction_detail(run):
     return f"{prefix}{run['correction']}{unit} (limit {run['limit']}{unit}) / {run['rows']}"
 
 
+def origin_section(data):
+    """The room origin: what it is, the facts of this report and what is worth checking."""
+    facts = data.get('room_origin')
+    origins, absent = data.get('origin_one_keyframe'), data.get('origin_not_seen')
+    if not (facts or origins or absent):
+        return ''
+    parts = [f'<section id="origin"><h2>Room origin</h2><p>{escape(room_origin.EXPLANATION)}</p>']
+    found = room_origin.notices(facts)
+    if facts:
+        parts.append(table(['Room origin', 'In this report'], room_origin.rows(facts)))
+        for notice in found:
+            steps = ''.join(f'<li>{escape(step)}</li>' for step in notice.steps)
+            parts.append(f'<p><strong>{escape(notice.text)}</strong></p><ul>{steps}</ul>')
+    if origins:
+        named = escape(', '.join(map(room_origin.spoken, origins)))
+        parts.append(f'<p>The bug report lists the origin ({named}) with one keyframe at 0.0 mm.</p>')
+    if absent and not room_origin.replay_saw_origin(facts) and not any(
+            notice.code in ('origin-not-heard', 'origin-not-seen') for notice in found):
+        named = escape(', '.join(map(room_origin.spoken, absent)))
+        parts.append(f'<p>openhouse did not see the origin base station of this room ({named}) in this session.</p>')
+    return ''.join(parts) + '</section>'
+
+
 def render(data):
     sections = ['<p>A tracking interruption lasts from the moment tracking stops until the device is tracked again. '
                 'It counts time without a tracked pose, separately from missing motion samples and failed radio exchanges. '
                 'Logs can cover more time than the recording. Log seconds start at the first '
                 'logged minute. Replay seconds start with the first trace sample. Compare devices '
                 'within each section.</p>']
-    if origins := data.get('origin_one_keyframe'):
-        sections.append(f'<p id="origin">One keyframe at 0.0 mm for the room origin ({escape(", ".join(origins))}).</p>')
+    sections.append(origin_section(data))
+    live = data.get('while_recording')
+    live = None if driver_sidecar.failed(live) else driver_sidecar.usable(live)
     for key, title in [('replay', 'Replay'), ('current', 'Current session'), ('previous', 'Previous session')]:
         section = data[key]
+        if key == 'current' and not section and live:
+            sections.append(f'<section id="{key}"><h2>{title}</h2><p>{escape(driver_sidecar.NO_SESSION_LOG)}</p>'
+                            '</section>')
+            continue
         if not section:
             sections.append(f'<section id="{key}"><h2>{title}</h2><p>We can’t tell from this recording. '
                             'Use a report zip with the recording and its driver logs.</p></section>')
@@ -324,6 +438,10 @@ def render(data):
                  '<strong>Counts differ. Some warnings or fields could not be parsed. The breakdown is incomplete.</strong>')
         sections.append(f'<section id="{key}"><h2>{title}</h2><p>{r["parsed"]:,} rejection runs parsed '
                         f'from {r["raw"]:,} matching messages. {check}</p>')
+        window = section.get('recording_window')
+        if isinstance(window, dict) and all(type(window.get(k)) in (int, float) for k in ('start_s', 'end_s')):
+            sections.append(f"<p>The recording covers +{recording_time(window['start_s'])} to "
+                            f"+{recording_time(window['end_s'])} of this log.</p>")
         if r['bases']:
             sections.append(table(['Reporting base', 'Rejection runs'], r['bases'].items()))
         if section['losses']:
@@ -352,6 +470,13 @@ def render(data):
             if rows:
                 sections.append(f'<details><summary>{label}</summary>{table(header, rows, anchor)}</details>')
 
+        detail('Missing motion samples before a device left tracking',
+               ['Device', 'Times it left tracking', 'Of these, after missing samples', 'Missing just before (%)',
+                'Missing otherwise (%)', 'Missing overall (%)', 'Follows missing radio data'],
+               [[row['device'], row['events'], row['events_after_gap'], fmt(row['before_pct'], 1),
+                 fmt(row['rest_pct'], 1), fmt(row['missing_pct'], 1), 'Yes' if radio_link.follows(row) else '']
+                for row in radio_link.listed(section)], f'{key}-radio')
+
         detail('Light windows that may overlap a loss (excluded from totals)', ['Device', 'Lost (s)', 'Window end (s)', 'Reason'],
                [[loss['device'], fmt(loss['start_s'], 3), fmt(w['end_s'], 3), w['note']]
                 for loss in section['losses'] for w in loss.get('overlapping_windows', [])])
@@ -374,4 +499,5 @@ def render(data):
         detail('Slow RunFrame calls', ['Time (s)', 'Total (ms)', 'Inside stock display driver (ms)'],
                [[fmt(e['t']), e['total_ms'], e['stock_display_ms']] for e in section['slow_runframe']], f'{key}-slow')
         sections.append('</section>')
+    sections.append(driver_sidecar.render(data))
     return ''.join(sections)

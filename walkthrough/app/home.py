@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from functools import lru_cache, partial
+from math import ceil, floor
 
 from imgui_bundle import IM_COL32, imgui
 
@@ -19,7 +20,7 @@ ADVANCED = ('Radio over time', 'Sessions', 'Base station details', 'Reflections'
             'Driver events', 'Replay settings')
 HELP = 'Help & glossary'
 ROOM = {'Base stations': 'Coverage', 'Body map': 'By tracker', '3D room': '3D', 'Reflections': 'Reflections'}
-TRACKERS = {'Body': 'Placement', 'Tracker map': 'By tracker'}
+TRACKERS = {'Body': 'Placement', 'Tracker map': 'By tracker', 'Tracker health': 'Health'}
 WIRELESS = {'Wireless loss': 'This recording', 'Radio over time': 'History'}
 VIEWS = {tab: group for group in (ROOM, TRACKERS, WIRELESS) for tab in group}
 
@@ -97,6 +98,21 @@ def icon(label, draw, x, y, size, color):
 def current(tab):
     """The sidebar row for a page. It has the same name as the page title."""
     return tab if tab in ADVANCED else parent(tab)
+
+
+def row_height(space, usual, gap, text):
+    """Height of every sidebar row: the usual one, or a lower one so that the whole list fits without scrolling.
+
+    space is the height left for the list and the two footer rows. The answer comes from the window height and
+    the display scaling alone, never from the page, its warnings or whether ADVANCED is open, so a row has the
+    same size on every page. Rows never get lower than their text. A window too short even for that scrolls.
+    """
+    rows = len(PRIMARY) + 1 + len(ADVANCED)  # the list with ADVANCED open
+    items = rows + 2 * len(GROUPS)  # each group name has a small gap above it
+    fixed = len(GROUPS) * (gap + ceil(text)) + (items - 1) * gap  # inside the list
+    fixed += 4 * gap + 1  # around the two footer rows, as App._sidebar lays them out
+    fitted = (floor(space) - fixed) // (rows + 2)
+    return max(min(usual, fitted), min(usual, ceil(text)))
 
 
 def navigate(tab, selected, width, height):
@@ -247,9 +263,10 @@ def _check(app, name, result, first, width):
     # Keep short messages on one line. Longer explanations remain available on focus and on the section.
     available = width-36*k
     size = max(.9, min(1., available / max(1, imgui.calc_text_size(text).x))) * font.font_size
-    if imgui.calc_text_size(text, wrap_width=available).y > 2*font.font_size:
-        while text and imgui.calc_text_size(text + '...', wrap_width=available).y > 2*font.font_size:
-            text = text[:48] if len(text) > 48 else text[:-1]
+    room = available * font.font_size / size  # text is measured at full size and drawn at this one
+    if imgui.calc_text_size(text, wrap_width=room).y > 2*font.font_size:
+        while text and imgui.calc_text_size(text + '...', wrap_width=room).y > 2*font.font_size:
+            text = text.rpartition(' ')[0] or text[:-1]
         text += '...'
     draw.add_text(font, size, (x+19*k, y+118*k), IM_COL32(214, 223, 238, 255) if result else MUTED,
                   text, None, available)
@@ -316,7 +333,11 @@ def _results(app, cards, priority, width):
         tips.text(f'At {when}, {result.device} stopped reporting a position.')
         if tips.button('Show on timeline'):
             app.show_moment(result.device, result.moment)
-        if result.device in app.data.body['devices']:
+        if result.radio and result.device in app.data.wireless_names:
+            theme.continue_row('Check wireless', button=True)
+            if tips.button('Check wireless'):
+                app.show_wireless(result.device)
+        elif result.device in app.data.body['devices']:
             theme.continue_row('Check placement', button=True)
             if tips.button('Check placement'):
                 app.show_placement(result.device)

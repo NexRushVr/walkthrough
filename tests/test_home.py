@@ -11,10 +11,9 @@ from test_app_safety import frames, press
 from walkthrough import verdicts
 from walkthrough.app import home, panels
 from walkthrough.app.main import App
-from walkthrough.app.demo import make_result
 
 
-def test_home_actions_and_routes(tmp_path, monkeypatch):
+def test_home_actions_and_routes(tmp_path, monkeypatch, demo_copy):
     app = App(tmp_path, tmp_path)
     assert app.tab == next(iter(panels.TABS)) == 'Home'
     opened = []
@@ -40,7 +39,7 @@ def test_home_actions_and_routes(tmp_path, monkeypatch):
         render()
         assert app.tab == 'Live overlay'
         assert app.wake.take()
-        app.load(make_result(tmp_path / 'example'))
+        app.load(demo_copy(tmp_path / 'example' / 'synthetic-report'))
         assert app.tab == 'Home'
         assert app.wake.take()
         assert app.data.cards['Tracking'].headline == 'Your right foot lost tracking for 4 seconds.'

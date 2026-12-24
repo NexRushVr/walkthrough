@@ -11,7 +11,7 @@ from tempfile import gettempdir
 
 import numpy as np
 
-from . import extract, replay, safe_tree
+from . import extract, replay, room_origin, safe_tree
 
 # In past sessions five minutes of moving around already gave the same answer as the whole evening.
 LIMIT_S = 600.
@@ -34,16 +34,23 @@ FEW_STATIONS, FEW_FACTOR = 3, 2.
 TURN_WEIGHT = .73
 SAME, MOVED, UNKNOWN = 'same', 'moved', 'unknown'
 FEW = 'Could not check the base stations. This needs three stations that several trackers saw while you moved around.'
-DISAGREE = ('Could not tell which station moved. The stations do not agree with each other. '
-            'If tracking is off, use Reset room in openhouse.')
+DISAGREE = 'Could not tell which station moved. The stations do not agree with each other.'
+# One station against two fits "it moved" and "the other two moved together" equally well. Only a third station
+# that agrees with one side can decide.
+THREE = ('Could not tell which station moved. One station does not fit the other two, and with three stations '
+         'nothing shows whether it moved or the other two did.')
+ODD, PAIR = 'does not fit the other two', 'fits one other station, which is too few to tell'
+MORE_STATIONS = 'If you have more base stations, record with all of them switched on and check again.'
+RESET = 'Only if tracking stays off after you restart SteamVR: ' + room_origin.RESET_ROOM_STEP
+ORIGIN_ABSENT = 'The origin station of the saved room was not seen in this recording, so it could not be checked.'
 AMBIGUOUS = 'Could not tell. The room map holds different layouts of the same stations.'
 OLD_TOOL = 'This check needs lhtool 1.0.3 or newer. Choose a newer openhouse release and try again.'
 LITTLE_LIGHT = 'not enough light to tell'
 NOT_MEASURED = 'the map has no settled position to compare with'
 THIN_MAP = 'Could not check the base stations. The room map has a settled position for fewer than three of them.'
 NO_ANSWER = 'could not tell'
-RELEARN = ('openhouse usually relearns a moved station by itself. If tracking is still off next time, '
-           'use Reset room in openhouse.')
+RELEARN = ('openhouse usually relearns a moved station by itself. Only if tracking is still off next time: '
+           + room_origin.RESET_ROOM_STEP)
 
 
 @dataclass(frozen=True)
@@ -53,9 +60,12 @@ class Station:
     cm: float | None = None
     degrees: float | None = None
     reason: str = NO_ANSWER
+    origin: bool = False  # the origin of the saved room
 
     def text(self):
-        name = f'Station on channel {self.channel}' if self.channel else 'Station with an unknown channel'
+        name = f'Base station {self.channel}' if self.channel else 'Base station with an unknown channel'
+        if self.origin:
+            name += ' (origin)'
         if self.state == UNKNOWN:
             return f'{name}: {self.reason}'
         if self.state == SAME:
@@ -72,10 +82,15 @@ class Station:
 class Check:
     stations: tuple
     problem: str | None = None
+    notes: tuple = ()  # what else to know or do, after the stations
 
     @property
     def moved(self):
         return [station for station in self.stations if station.state == MOVED]
+
+    @property
+    def warns(self):
+        return bool(self.moved or self.problem)
 
     @property
     def summary(self):
@@ -89,7 +104,8 @@ class Check:
         return f"{moved} of {checked} checked stations {'is' if moved == 1 else 'are'} not where the map says."
 
     def lines(self):
-        return [self.summary, *(station.text() for station in self.stations), *([RELEARN] if self.moved else [])]
+        return [self.summary, *(station.text() for station in self.stations), *self.notes,
+                *([RELEARN] if self.moved else [])]
 
 
 def _layout(room, enough, origin=True):
@@ -203,20 +219,34 @@ def _saved_rooms(saved_map, channels, learned):
 def _check(room, channels, learned, seen):
     saved = _layout(room, MEASURED)
     mapped = {extract.station_id(base['serial']) for base in room['bases']}
+    origin = next((extract.station_id(base['serial']) for base in room['bases'] if base.get('origin')), None)
     found = compare(saved, learned)
+    # Three compared stations: an outlier is seen, but not which side of it moved.
+    three = bool(found) and len(found) == FEW_STATIONS and any(moved for _, _, moved in found.values())
     stations = []
     order = {name: i for i, name in enumerate(extract.CHANNELS)}
     for key in sorted(mapped & seen, key=lambda i: (order.get(channels.get(i), len(order)), i)):
         channel = channels.get(key, '')
+        first = key == origin
         if key not in saved or key not in learned:
-            stations.append(Station(channel, UNKNOWN, reason=NOT_MEASURED if key in learned else LITTLE_LIGHT))
+            stations.append(Station(channel, UNKNOWN, reason=NOT_MEASURED if key in learned else LITTLE_LIGHT,
+                                    origin=first))
         elif not found:
-            stations.append(Station(channel, UNKNOWN))
+            stations.append(Station(channel, UNKNOWN, origin=first))
         else:
             cm, degrees, moved = found[key]
-            stations.append(Station(channel, MOVED if moved else SAME, round(cm, 1), round(degrees, 1)))
+            if three:
+                reason = f'{ODD}: about {cm:.0f} cm and {degrees:.0f} degrees off' if moved else PAIR
+                stations.append(Station(channel, UNKNOWN, round(cm, 1), round(degrees, 1), reason, first))
+            else:
+                stations.append(Station(channel, MOVED if moved else SAME, round(cm, 1), round(degrees, 1),
+                                        origin=first))
     few = THIN_MAP if len(learned.keys() & mapped) >= FEW_STATIONS else FEW  # which side saw too little
-    return Check(tuple(stations), few if found is None else DISAGREE if not found else None)
+    problem = few if found is None else DISAGREE if not found else THREE if three else None
+    notes = [RESET] if problem == DISAGREE else [MORE_STATIONS] if three else []
+    if origin is not None and origin not in seen:
+        notes.append(ORIGIN_ABSENT)  # it is not among the stations above
+    return Check(tuple(stations), problem, tuple(notes))
 
 
 def evaluate(saved_map, learned_map, stdout):
@@ -226,11 +256,13 @@ def evaluate(saved_map, learned_map, stdout):
     origin = next((extract.station_id(base['serial']) for base in room['bases'] if base.get('origin')), None)
     learned = _layout(room, OBSERVATIONS, origin is not None and _heard_rows(stdout, origin) >= ORIGIN_ROWS)
     seen = channels.keys() | {extract.station_id(base['serial']) for base in room['bases']}
-    # The file can hold several layouts of the same stations. Report a move only if it does not depend on the choice.
+    # The file can hold several layouts of the same stations. Report a move or a misfit only if it does not depend on
+    # the choice.
     checks = [_check(saved, channels, learned, seen) for saved in _saved_rooms(saved_map, channels, learned)]
     first = checks[0]
-    if first.moved and any(check.stations != first.stations for check in checks):
-        return Check(tuple(Station(station.channel, UNKNOWN) for station in first.stations), AMBIGUOUS)
+    if (first.moved or first.problem == THREE) and any(check.stations != first.stations for check in checks):
+        return Check(tuple(Station(station.channel, UNKNOWN, origin=station.origin) for station in first.stations),
+                     AMBIGUOUS)
     return first
 
 

@@ -14,7 +14,7 @@ from .app.safety import _private_directory
 
 
 # Bump when replay interpretation, decoded arrays or synthetic inputs change.
-ANALYSIS_VERSION = 1
+ANALYSIS_VERSION = 2
 MAX_BYTES = 4 * 1024**3
 _ENTRY = re.compile(r'[0-9a-f]{20}-[a-z0-9_]{8,12}')
 _MANIFEST = 'manifest.json'

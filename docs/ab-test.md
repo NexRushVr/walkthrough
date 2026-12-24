@@ -5,6 +5,8 @@ between drivers. `LH_STOCK_FILTER=1` still runs openhouse. In 1.0.5 that filter 
 light more than 20 ms late, while LH2 light can reach the filter about 56 ms behind
 the IMU. That combination can cause repeated losses. Use the real stock driver.
 
+Commands on this page start with `python`. If you installed Walkthrough as the [README](../README.md#get-the-app) shows, type `py -3.12` instead.
+
 ## Set up matched runs
 
 1. From the Walkthrough folder, install the optional recorder with `python -m pip install ".[ab]"`.

@@ -1,8 +1,9 @@
 """Self-contained Timeline report, rendered only from structured measurements."""
 
 from html import escape
+from itertools import groupby
 
-from .report import recording_time as clock, table
+from .report import recording_time as clock, station_name, table
 from .timeline import CLASSES
 from .verdicts import seconds
 
@@ -53,9 +54,9 @@ def evidence(row):
         kind = 'missing motion samples'
         detail = f'{row["missing"]} of {row["expected"]} missing'
     elif kind == 'rejection':
-        detail = f'{row["frames"]} frames, {row["base"]}'
+        detail = f'{row["frames"]} frames, {station_name(str(row["base"]))}'
     elif kind == 'split activity':
-        detail = (f'channel {row["channel"]}, {row["doubled"]}/{row["sweeps"]} doubled sweeps '
+        detail = (f'Base station {row["channel"]}, {row["doubled"]}/{row["sweeps"]} doubled sweeps '
                   f'in minute {row["minute"] + 1}')
     else:
         detail = f'{row["severity"]:.2f} times fast threshold'
@@ -81,15 +82,24 @@ def _bands(data, *, markers=False):
     for name, device in data['devices'].items():
         parts.append(f'<span>{escape(name)}<br><small>{escape(device["kind"])}</small></span>'
                      '<svg viewBox="0 0 1000 24" preserveAspectRatio="none">')
-        for i, b in enumerate(device['bins']):
-            level = b['activity']
-            details = [f'{clock(i)}, {level}']
+        # One block per run of equal seconds: a tracker at rest for an hour is one block, not 3,600.
+        for level, run in groupby(enumerate(device['bins']), key=lambda item: item[1]['activity']):
+            run = list(run)
+            first, count = run[0][0], len(run)
+            measured = []
             for field, unit in (('accel_g', 'g'), ('gyro_dps', 'deg/s gyro'),
                                 ('speed_mps', 'm/s'), ('angular_dps', 'deg/s replay')):
-                if b[field] is not None:
-                    details.append(f'{b[field]:.3f} {unit}')
-            parts.append(f'<rect x="{i * scale:.4f}" width="{scale + .05:.4f}" height="24" '
-                         f'fill="{COLORS[level]}"><title>{", ".join(details)}</title></rect>')
+                values = [b[field] for _, b in run if b[field] is not None]
+                if values:
+                    measured.append(f'{max(values):.3f} {unit}')
+            if count == 1:
+                title = ', '.join([f'{clock(first)}, {level}', *measured])
+            else:
+                title = f'{clock(first)} to {clock(min(first + count, duration))}, {level}'
+                if measured:
+                    title += ', highest ' + ', '.join(measured)
+            parts.append(f'<rect x="{first * scale:.4f}" width="{count * scale + .05:.4f}" height="24" '
+                         f'fill="{COLORS[level]}"><title>{title}</title></rect>')
         parts.append('</svg>')
     return ''.join(parts) + '</div>'
 
@@ -149,8 +159,9 @@ back to the recording start if needed. The command reports the warm-up saved in 
 This extra time does not change clip numbers or merge clips.</p>
 </details></section>
 <section><h2>Motion by second</h2><p>{key}</p>{_bands(data)}
-<p class="sub">Hover for sensor and replay measurements. Split markers show peak doubled sweeps in a minute
-on a pair flagged by Laser planes.</p>
+<p class="sub">Hover for sensor and replay measurements. A block of equal seconds shows its highest values.
+Split markers show peak doubled sweeps in a minute
+on a pair flagged by Laser timing.</p>
 <details><summary>Time in each class</summary>{shares}</details></section>
 <section id="fast"><h2>Fast movement</h2><p>Highlights are ranked separately and can overlap problem clips.</p>
 <details><summary>Fastest one-second windows</summary>{fastest}</details>

@@ -95,16 +95,15 @@ def test_advanced_replay_speed_control(tmp_path, analysis, monkeypatch):
     assert App(tmp_path, tmp_path, settings=settings).replay_priority == 'fast'
 
 
-def test_report_schema_gate_for_app_overview_share_and_room(tmp_path, analysis, monkeypatch):
+def test_report_schema_gate_for_app_overview_share_and_room(tmp_path, analysis, monkeypatch, demo_copy):
     pytest.importorskip('imgui_bundle')
     from walkthrough import findings, report, room3d
     from walkthrough.app import share
-    from walkthrough.app.demo import make_result
     from walkthrough.app.main import App
     from walkthrough.app.panels import PanelData
 
     cli, _, scratch, _, _ = analysis
-    result = make_result(tmp_path)
+    result = demo_copy(tmp_path / 'synthetic-report')
     app = App(tmp_path, scratch, anonymize=True)
     app.load(result)
     assert app.data and app.data.timelines
@@ -132,13 +131,12 @@ def test_report_schema_gate_for_app_overview_share_and_room(tmp_path, analysis, 
     assert not dest.exists() and not page.exists()
 
 
-def test_mixed_report_set_rejects_stale_copies(tmp_path, analysis):
+def test_mixed_report_set_rejects_stale_copies(tmp_path, analysis, demo_copy):
     pytest.importorskip('imgui_bundle')
     from walkthrough import findings, report
     from walkthrough.app import share
-    from walkthrough.app.demo import make_result
 
-    result = make_result(tmp_path)
+    result = demo_copy(tmp_path / 'synthetic-report')
     result.index.write_text('<p>No finding</p>', encoding='utf-8')
     with pytest.raises(report.OldReport):
         share.export(result, tmp_path / 'dest', tmp_path)
@@ -147,11 +145,12 @@ def test_mixed_report_set_rejects_stale_copies(tmp_path, analysis):
         findings.load_summary(result.out)
 
 
-@pytest.mark.parametrize(('names', 'message'), [
-    (['a.lhraw', 'b.lhraw'], 'Drop one bug-report zip, or one recording together with its roommap.json.'),
-    (['unsupported.txt'], 'Select an .lhraw, .lhraw.gz or bug-report .zip.'),
+@pytest.mark.parametrize(('names', 'message', 'paired'), [
+    (['a.lhraw', 'b.lhraw'], 'Drop one bug-report zip, or one recording together with its roommap.json.', True),
+    # No name here can be a recording: answered at once, without a worker and without closing an open report.
+    (['unsupported.txt'], 'Select an .lhraw, .lhraw.gz or bug-report .zip.', False),
 ])
-def test_drop_pair_validation_runs_on_worker(tmp_path, analysis, monkeypatch, names, message):
+def test_drop_pair_validation_runs_on_worker(tmp_path, analysis, monkeypatch, names, message, paired):
     pytest.importorskip('imgui_bundle')
     glfw = pytest.importorskip('glfw')
     from walkthrough.app.main import App, _run_window
@@ -173,13 +172,12 @@ def test_drop_pair_validation_runs_on_worker(tmp_path, analysis, monkeypatch, na
     monkeypatch.setattr(glfw, 'set_drop_callback', exercise_drop)
     _run_window(app, smoke=True)
     assert (app.status, app.error) == (message, True)
-    assert threads == ['walkthrough-worker']
+    assert threads == (['walkthrough-worker'] if paired else [])
 
 
 @pytest.mark.parametrize('action', ['recording', 'demo', 'share'])
-def test_app_rejects_reports_junction(tmp_path, analysis, monkeypatch, action):
+def test_app_rejects_reports_junction(tmp_path, analysis, monkeypatch, action, demo_copy):
     pytest.importorskip('imgui_bundle')
-    from walkthrough.app.demo import make_result
     from walkthrough.app.main import App
 
     _, _, scratch, source, tool = analysis
@@ -201,7 +199,7 @@ def test_app_rejects_reports_junction(tmp_path, analysis, monkeypatch, action):
     else:
         from walkthrough.app import share
 
-        app.load(make_result(tmp_path))
+        app.load(demo_copy(tmp_path / 'synthetic-report'))
         monkeypatch.setattr(share, 'find_edge', lambda: None)
         app._start_share(tmp_path / 'shared')
 
@@ -458,16 +456,15 @@ def test_anonymizing_twice_changes_nothing(tmp_path, analysis):
         assert first == second, path.name
 
 
-def test_share_refuses_report_files_from_different_sessions(tmp_path, monkeypatch, analysis):
+def test_share_refuses_report_files_from_different_sessions(tmp_path, monkeypatch, analysis, demo_copy):
     pytest.importorskip('websocket')
     from walkthrough.app import share
     from walkthrough.report import OldReport
 
     cli, replay, scratch, source, tool = analysis
-    from walkthrough.app.demo import make_result
 
     one = cli.run_all(source, tmp_path / 'one', True, lhtool=tool, scratch_dir=scratch)
-    demo = make_result(tmp_path / 'demo')
+    demo = demo_copy(tmp_path / 'demo' / 'synthetic-report')
     monkeypatch.setattr(share, 'find_edge', lambda: None)
     body = one.out / 'body_roles.json'
     original = body.read_bytes()

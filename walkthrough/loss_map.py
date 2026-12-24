@@ -6,14 +6,17 @@ from html import escape
 import json
 from pathlib import Path
 import re
+import zlib
 
 import numpy as np
 
 from .body_roles import frame
-from .gaps import motion_measured
+from . import radio_link
+from .gaps import LINK_STOCK, LINK_WIRED, motion_measured
 from .report import angle, deg, fmt, groups, load, lower_priority, map_svg, pct, recording_time, table, wrap, write_report
 from .radio_log import DEVICE, LOG_INTERVAL, RESET_DONGLE, dongle_mapping, parse_driver_log, parse_logs
 from .recording import inflated
+from .replay import interruptible
 
 CELL = .25
 SECTORS = 12
@@ -123,7 +126,11 @@ def fit_residuals(t, x, y, weight, coverage, midpoint):
             'usable_bins': int(len(t))}
 
 
-def recorded_receivers(path):
+def recorded_receivers(path, incomplete=None):
+    """Receiver links and radio reports from the driver log beside a recording.
+
+    The log is optional, and a crash that cuts a recording off cuts or damages its log too. A log that stops
+    early or is damaged never fails the report: its rows up to there are used, and incomplete() is called."""
     links = defaultdict(set)
     slots = defaultdict(list)
     if not path:
@@ -134,28 +141,41 @@ def recorded_receivers(path):
     def driver_lines(stream):
         # The sidecar and pose cache share a monotonic host clock. Adapt it to the
         # telemetry parser's timestamp syntax without assigning a wall-clock time.
-        for line in stream:
-            if stream.raw.cut is not None and not line.endswith(b'\n'):
-                break  # a cut-off recording's sidecar is cut off too, inside its last line
-            if b'"event"' not in line:
-                continue
-            row = json.loads(line)
-            event = row['event']
-            if match := stock.match(event):
+        lines = interruptible(stream)
+        while True:
+            try:
+                line = next(lines, None)
+                if line is None or stream.raw.cut is not None and not line.endswith(b'\n'):
+                    break  # a cut-off recording's sidecar is cut off too, inside its last line
+                if b'"event"' not in line:
+                    continue
+                row = json.loads(line)
+                event, at = row['event'], row['t']
+                stamp = HOST_EPOCH + timedelta(seconds=at)
+                text = f'{stamp.isoformat(sep=" ", timespec="microseconds")} [INFO] {event}'
+                found = stock.match(event), DEVICE.fullmatch(event), RESET_DONGLE.fullmatch(event)
+            except (OSError, EOFError, zlib.error, ValueError, LookupError, TypeError, AttributeError, OverflowError,
+                    RecursionError):
+                damaged.append(True)  # not gzip any more, or not a row of the log: the rows before it stand
+                break
+            if match := found[0]:
                 links[match[1]].add(match[2])
-            if match := DEVICE.fullmatch(event):
+            if match := found[1]:
                 device, action, receiver, number = match.groups()
                 link = f'{receiver.upper()} slot {int(number)}'
-                changes[link].append(row['t'])
+                changes[link].append(at)
                 if action.lower() == 'connected on':
                     links[device.upper()].add(link)
-            elif match := RESET_DONGLE.fullmatch(event):
-                changes[match[1].upper()].append(row['t'])
-            stamp = HOST_EPOCH + timedelta(seconds=row['t'])
-            yield f'{stamp.isoformat(sep=" ", timespec="microseconds")} [INFO] {event}'
+            elif match := found[2]:
+                changes[match[1].upper()].append(at)
+            yield text
 
+    damaged = []
     with open(path, 'rb') as file, inflated(file, least=0) as stream:
         logs = parse_logs(driver_lines(stream))
+        # An empty log, or one that is all unwritten space, stopped before its first row.
+        if incomplete is not None and (damaged or stream.raw.cut is not None or not stream.raw.sent):
+            incomplete()
     for report in logs.links:
         end = (report.timestamp - HOST_EPOCH).total_seconds()
         for sample in report.slots:
@@ -277,7 +297,7 @@ def align_radio(info, device, t, loc, position, bearing, angle_good, links, diag
     return result, fit_rows
 
 
-def analyze(info, a, reference=None, receivers=None, diagnostics=None, later=None):
+def analyze(info, a, reference=None, receivers=None, diagnostics=None, later=None, stock=None):
     valid, static, head, _, _, yaw, yaw_good, yaw_info = frame(info, a)
     t = np.arange(len(valid)) * info['bin_s']
     diagnostics = diagnostics or {}
@@ -361,8 +381,15 @@ def analyze(info, a, reference=None, receivers=None, diagnostics=None, later=Non
         if captured_slots and diagnostics:
             assigned = set(seen_in_log or ([dongle] if dongle in candidates else []))
             radio_devices[d] = (i, loc, bearing, geometry, assigned)
+        if not dongle and {link for link, _, _ in meta['endpoints']} - {LINK_WIRED} == {LINK_STOCK}:
+            # A stock receiver sends no slot reports to match. The logs say which one the device connected to.
+            if named := (stock or {}).get(d):
+                dongle, receiver_source = named
+            elif later_receiver and str(later_receiver.get('source', '')).endswith('connected to receiver'):
+                dongle, receiver_source = later_receiver['dongle'], 'later driver log'
         data['devices'][d] = {'model': meta['model'], 'receiver': dongle,
                               'receiver_source': receiver_source,
+                              'receiver_kind': radio_link.receiver_kind(meta['endpoints'], dongle),
                               'receiver_curve_checks': comparisons,
                               'later_receiver': later_receiver,
                               'recorded_endpoints': meta['endpoints'],
@@ -407,12 +434,12 @@ def timeline_svg(rows):
     x = 540 / max(1, len(rows))
     ymax = max((100*m/(m+r) for _, r, m in rows if m+r), default=0)
     scale = 85 / max(.01, ymax)
-    rects = ''.join(f'<rect class="loss" x="{43+i*x:.2f}" y="{105-100*m/(m+r)*scale:.2f}" '
+    rects = ''.join(f'<rect class="loss" x="{72+i*x:.2f}" y="{105-100*m/(m+r)*scale:.2f}" '
                     f'width="{x:.2f}" height="{100*m/(m+r)*scale:.2f}"><title>{i}:00, {m:,} missing '
                     f'of {m+r:,} ({pct(m, m+r):.2f}%)</title></rect>' for i, r, m in rows if m+r)
-    return (f'<svg class="map" role="img" aria-label="Minute by minute missing sample percentage" viewBox="0 0 610 144">'
-            f'<path d="M43,105 h540 M43,105 v-85"/><text x="4" y="24">{ymax:.3g}%</text>'
-            f'<text x="35" y="122">0</text><text x="545" y="122">{len(rows)}:00</text>{rects}</svg>')
+    return (f'<svg class="map" role="img" aria-label="Minute by minute missing sample percentage" viewBox="0 0 639 144">'
+            f'<path d="M72,105 h540 M72,105 v-85"/><text x="65" y="24" text-anchor="end">{ymax:.3g}%</text>'
+            f'<text x="64" y="122">0</text><text x="574" y="122">{len(rows)}:00</text>{rects}</svg>')
 
 
 def radio_timeline(rows, duration, *, rssi=False):
@@ -431,16 +458,16 @@ def radio_timeline(rows, duration, *, rssi=False):
             value = row['rssi_dbm'][index] if rssi else row['loss_pct']
             if value is None:
                 continue
-            start = 55 + 528 * max(0, row['start_s']) / duration
-            end = 55 + 528 * row['end_s'] / duration
+            start = 84 + 528 * max(0, row['start_s']) / duration
+            end = 84 + 528 * row['end_s'] / duration
             y = 105 - 85 * (value - low) / (high - low)
             tooltip = escape(f'{name}: {value:g}{unit}, report at {recording_time(row["end_s"], 2)} ({row["receiver_slot"]})')
             lines.append(f'<path d="M{start:.2f},{y:.2f} H{end:.2f}" '
                          f'style="stroke:var(--{color});stroke-width:2"><title>{tooltip}</title></path>')
-    return (f'<svg class="map" role="img" aria-label="{label}" viewBox="0 0 620 144">'
-            f'<path d="M55,105 h528 M55,105 v-85"/><text x="3" y="24">{high:g}{unit}</text>'
-            f'<text x="3" y="108">{low:g}{unit}</text><text x="50" y="124">0</text>'
-            f'<text x="583" y="124" text-anchor="end">{recording_time(duration)}</text>' + ''.join(lines) + '</svg>')
+    return (f'<svg class="map" role="img" aria-label="{label}" viewBox="0 0 649 144">'
+            f'<path d="M84,105 h528 M84,105 v-85"/><text x="77" y="24" text-anchor="end">{high:g}{unit}</text>'
+            f'<text x="77" y="108" text-anchor="end">{low:g}{unit}</text><text x="79" y="124">0</text>'
+            f'<text x="612" y="124" text-anchor="end">{recording_time(duration)}</text>' + ''.join(lines) + '</svg>')
 
 
 def shown_bearing(fit):
@@ -630,7 +657,8 @@ def render(data, *, short_stations=True):
             + ''.join(parts) + DEVICE_LINKS + '<details><summary>Details · All devices</summary>'
             + table(['Device', 'Receiver', 'Received', 'Missing', 'Missing motion samples (%)', 'First half %', 'Second half %',
                      'Fit bearing', 'Fit confidence'], summary)
-            + '</details></section><details><summary>Expert · Receiver measurements</summary>'
+            + '</details>' + radio_link.log_table(data)
+            + '</section><details><summary>Expert · Receiver measurements</summary>'
             + radio_section + '<section><h2>How to read the bearings</h2><p>Both bearings point from the head '
             'toward the device. Room 0° is −z and 90° is +x. Body 0° is forward and 90° is to the player’s right. '
             'The fit looks for fewer missing samples when the device is on the receiver-facing side of the player. '
@@ -650,12 +678,17 @@ def main(*, priority=lower_priority):
     run(args.cache, args.out, args.driver_sidecar, reference=args.reference, receiver_log=args.receiver_log)
 
 
-def run(cache, out, driver_log=None, *, reference=None, receiver_log=None):
+def run(cache, out, driver_log=None, *, reference=None, receiver_log=None, live_log=None, summary=None,
+        previous_log=None, incomplete=None):
+    """live_log: the session's openhouse.txt. summary: the bug report's info.txt. Both name stock receivers.
+    live_log and previous_log, the session before, also count the motion samples of their whole session."""
     info, arrays = load(cache, 'pos', 'quat', 'kind', 'motion', 'base_pos', 'received', 'missing', 'unplaced')
     ref = json.loads(Path(reference).read_bytes()) if reference else None
-    receivers, diagnostics = recorded_receivers(driver_log)
+    receivers, diagnostics = recorded_receivers(driver_log, incomplete)
     logs = parse_driver_log([receiver_log], info['recording']) if receiver_log else {}
-    data = analyze(info, arrays, ref, receivers, diagnostics, dongle_mapping(logs, None))
+    data = analyze(info, arrays, ref, receivers, diagnostics, dongle_mapping(logs, None),
+                   radio_link.stock_receivers(live_log, summary))
+    radio_link.add_log_motion(data, info, live_log, previous_log)
     data['driver_sidecar'] = Path(driver_log).name if driver_log else None
     data['receiver_log'] = Path(receiver_log).name if receiver_log else None
     return write_report(Path(out), 'loss_map', TITLE, data, render(data))

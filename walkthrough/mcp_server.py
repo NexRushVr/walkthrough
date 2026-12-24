@@ -29,7 +29,7 @@ from mcp.types import CallToolResult, TextContent
 from pydantic import ConfigDict, Field, ValidationError, create_model
 
 from . import ab, anonymize, catalog, cli, compare, demo, findings, inventory, replay, report, safe_tree
-from . import radio_history, radio_page, saved
+from . import mcp_help, radio_history, radio_page, saved
 from . import timeline as activity, trim as cutting
 from .report import REPORTS
 
@@ -49,7 +49,7 @@ ANONYMIZED = ('An anonymized report cannot be linked to the catalog. Link a priv
               'runs with --show-identifiers, or by walkthrough run without --anonymize.')
 GENERIC = 'Invalid input or analysis failed. Check the arguments and rebuild incomplete reports.'
 # The server's own messages. They name no path, recording or device.
-FIXED = {REFUSED, CLIPS, MOVED, UNVERIFIABLE, ANONYMIZED, GENERIC}
+FIXED = {REFUSED, CLIPS, MOVED, UNVERIFIABLE, ANONYMIZED, GENERIC, mcp_help.STILL_RUNNING, mcp_help.STOPPED}
 MODE = {True: 'anonymized', False: 'show-identifiers'}
 SHARED = 'Shared session'
 
@@ -317,6 +317,15 @@ class Paths:
             self.check(path / name)
         return path
 
+    def found(self, path, argument='report'):
+        """A checked report path that holds no report file at all is a wrong name: answer with the reports that exist."""
+        if not any(replay._physical_entry(path / name, stat.S_ISREG) for name in inventory.DATA):
+            raise mcp_help.report_not_found(self.out, argument)
+        return path
+
+    def report(self, folder, argument='report'):
+        return self.found(self.report_path(folder), argument)
+
 
 class _Call(local):
     """Names one tool call must never echo in an anonymous error: its device arguments and private rosters."""
@@ -356,7 +365,7 @@ def _fields(names='', **children):
     return dict.fromkeys(names.split()) | children
 
 
-_HEADER = _fields('walkthrough_sha256 schema_version session_id run_id recording anonymized')
+_HEADER = _fields('walkthrough_sha256 schema_version session_id run_id recording anonymized cut_off')
 _FLOOR = _fields('y_m evidence device low_plateau_s weak')
 _YAW = _fields('method controller_overlap_s agreement yaw_offset_deg axis usable')
 _BODY = _fields('guess confirmed_role confidence score_type thirds alternatives model hardware_class '
@@ -368,9 +377,11 @@ _BODY = _fields('guess confirmed_role confidence score_type thirds alternatives 
 _FIT = _fields('confidence reason bearing_deg opposite_deg fitted_best_to_worst_pp split_bearings_deg '
                'split_difference_deg bootstrap_90_abs_deg informative_minutes covered_sectors usable_bins usable_windows')
 _WIRELESS = _fields(
-    'model receiver receiver_source recorded_endpoints motion_measured received missing missing_pct first_half_pct '
-    'second_half_pct mapped_missing long_gap_missing room_bearing_counts body_bearing_counts time_counts '
-    'minute_counts floor_cells cell_median_pct hotspot_threshold_pct reference_missing reference_received',
+    'model receiver receiver_source receiver_kind recorded_endpoints motion_measured received missing missing_pct '
+    'first_half_pct second_half_pct mapped_missing long_gap_missing room_bearing_counts body_bearing_counts time_counts '
+    'minute_counts floor_cells cell_median_pct hotspot_threshold_pct reference_missing reference_received '
+    'motion_rate_hz',
+    log_motion={'*': _fields('seconds rate low_rate low_start_s high_rate high_start_s')},
     direction=_FIT, receiver_curve_checks={'*': _fields('correlation windows')},
     later_receiver=_fields('dongle source others'),
     radio_exchange=_fields('window_s median_cadence_s mean_loss_pct floor_cells', receiver_directions={'*': _FIT},
@@ -385,28 +396,47 @@ _BASE = _fields('channel base_xyz_m active_s carved lit_voxels shadow_voxels rot
                                  'devices confidence compatible_depth_range_m'))
 _PAIR = _fields('device base channel sweeps doubled_sweeps doubled_sweeps_pct sensors doubled_sensors '
                 'doubled_sensors_pct hits doubled_hits_pct lobes margins pair_lobes pairs gap_ms pair_verdict '
-                'verdict near_half', phase=_fields('all first second'))
+                'verdict near_half', phase=_fields('all first second'),
+                predicted=_fields('result reason kept posed judged planes_pct other_pct map_check elevation_deg '
+                                  'azimuth_deg predicted_gap_turns predicted_gap_ms station_tilt_deg station_roll_deg '
+                                  'station_upright'),
+                part_time=_fields('minutes judged_minutes worst_minute worst_pct position'))
 _EVENT = _fields('device t kind base attempt contradicting primary previous')
 _GROUP = _fields('device base reason count', runs=_fields('t frames rows correction_base correction unit limit'))
 _LOG = _fields(
-    'recording_offset_s light_window_clock', timeline=_EVENT,
+    'recording_offset_s light_window_clock clock_s', timeline=_EVENT, recording_window=_fields('start_s end_s'),
     rejections=_fields('raw parsed counts_match', bases={'*': None}, groups=_GROUP),
     events_per_minute=_fields('minute events'), slow_runframe=_fields('t total_ms stock_display_ms'),
-    light_windows=_fields('device t seconds frames used unused_otherwise most_light_unused'),
+    light_windows=_fields('device t seconds frames used unused_otherwise most_light_unused motion_samples'),
     losses=_fields('device start_s end_s duration_s disconnected_s reacquired_base full_windows frame_totals_note '
-                   'frames used recording_s recorded_sweeps', trigger=_EVENT, overlapping_windows=_fields('end_s note')))
+                   'frames used recording_s recorded_sweeps motion_before_pct motion_received motion_expected',
+                   trigger=_EVENT, overlapping_windows=_fields('end_s note')),
+    radio_link=_fields('device events events_after_gap before_pct rest_pct missing_pct'))
+_EPISODE = _fields('t duration_s')
+_LIVE = _fields('failed span_s recording_offset_s uncovered_s complete pose_rows',
+                room=_fields('solves largest_move_mm largest_turn_deg largest_rms_urad frame_changes'),
+                devices={'*': _fields('pose_rows tracking_s coasting_s coasting_episodes longest_coasting_s lost_s '
+                                      'lost_episodes starting_s off_s unknown_s jumps largest_jump_m',
+                                      longest_coasting=_EPISODE, longest_lost=_EPISODE,
+                                      largest_jumps=_fields('t distance_m'))})
 _CLIP = _fields('start_s end_s severity',
                 evidence=_fields('kind device start_s end_s recovered duration_s severity base frames channel '
                                  'minute sweeps doubled distance_m missing expected'))
 _SECTIONS = {
-    'body_roles': _fields('head_device head_reason', floor=_FLOOR, head_yaw=_YAW, devices={'*': _BODY}),
+    'body_roles': _fields('head_device head_reason', floor=_FLOOR, head_yaw=_YAW, devices={'*': _BODY},
+                          health=_fields('min_units', devices={'*': _fields(
+                              'model sensors units layout_mm layout_max_mm limit_mm result')})),
     'loss_map': _fields('cell_m bearing_step_deg time_bin_s duration_s motion_signal doorman_signal position_note',
                         head_yaw=_YAW, devices={'*': _WIRELESS}, stations={'*': None},
                         doorman_receivers={'*': _fields('trackers trackers_with_bearings', direction=_FIT)}),
     'occlusion_map': _fields('voxel_m min_facing_sensors base_hfov_deg base_vfov_deg body_radius_m head_reason '
                              'head_device minimum_expected shadow_max_pct lit_min_pct', floor=_FLOOR, bases={'*': _BASE}),
     'light_planes': _fields(pairs=_PAIR),
-    'driver_log': _fields('origin_one_keyframe', current=_LOG, previous=_LOG, replay=_LOG),
+    'driver_log': _fields('origin_one_keyframe origin_not_seen', current=_LOG, previous=_LOG, replay=_LOG,
+                          while_recording=_LIVE, room_origin=_fields(
+                              'rooms sharing same_room own_map', replay=_fields('room kind base heard stale_deg rooms_used'),
+                              session=_fields('room base seen settled ever_settled waiting_level stale_deg knocked '
+                                              'replaced resets rooms_used other_rooms'))),
     'timeline': _fields('duration_s pre_roll_s post_roll_s unplaced_problems quiet_pct quiet active',
                         clips=_CLIP, highlights=_CLIP, fastest=_fields('device start_s end_s score'),
                         devices={'*': _fields('kind', share_pct=dict.fromkeys(activity.CLASSES),
@@ -527,6 +557,8 @@ def _public(text, names=()):
 
 
 def _message(error, anonymous, tool=None):
+    if isinstance(error, mcp_help.ReportNotFound):
+        return str(error)  # only names of report folders this server made itself
     if isinstance(error, replay.LHToolError):
         text = error.recovery if anonymous else str(error)
     elif isinstance(error, (OSError, replay.SteamVRRunning, replay.RoomChanged)):
@@ -652,22 +684,27 @@ class Jobs:
             # the step right before publication check it and the working folder again.
             with self.paths.folder(out) as verify, self.paths.work() as (scratch, check):
                 watch = Watch(verify, check, cancel=job.cancel.is_set)
+                messages = []  # fixed sentences: the recording was cut off, or only its driver log is incomplete
 
                 def progress(label, fraction):
                     if fraction < 1:
                         replay.check_cancel(watch)
                     update(state='running', stage=_wording(label, 'run_report')[:512], progress=fraction)
+                    if label == replay.DRIVER_LOG_NOTE:
+                        messages.append(label)  # the next stage replaces it in a moment
 
                 if source == 'demo':
                     demo.run(out, progress, watch, scratch_dir=scratch, no_cache=self.paths.no_cache,
                              cache_root=self.paths.cache_root)
                 else:
                     path, selected = self.paths.capture(source, room)
-                    cli.run_all(path, out, self.anonymous, progress, watch, room=selected,
-                                lhtool=self.paths.executable(), scratch_dir=scratch, pre_roll=pre, post_roll=post,
-                                no_cache=self.paths.no_cache, cache_root=self.paths.cache_root,
-                                replay_priority=replay_priority)
-            update(state='complete', report=out.name, index=f'{out.name}/index.html', progress=1.0)
+                    ran = cli.run_all(path, out, self.anonymous, progress, watch, room=selected,
+                                      lhtool=self.paths.executable(), scratch_dir=scratch, pre_roll=pre,
+                                      post_roll=post, no_cache=self.paths.no_cache, cache_root=self.paths.cache_root,
+                                      replay_priority=replay_priority)
+                    if ran.recording_note == replay.CUT_OFF_NOTE:
+                        messages.append(ran.recording_note)
+            update(state='complete', report=out.name, index=f'{out.name}/index.html', progress=1.0, messages=messages)
         except replay.RunCancelled:
             if watch is not None and watch.moved:
                 update(state='failed', error=MOVED)
@@ -769,8 +806,8 @@ class Library:
         room = self.paths.check(room) if room is not None else None
         stem = replay._capture_stem(path.name) or path.stem
         # catalog.add also links a report beside the source when none was supplied.
-        candidate = self.paths.report_path(report_dir if report_dir is not None
-                                           else path.with_name(stem + '-walkthrough'))
+        candidate = (self.paths.report(report_dir) if report_dir is not None
+                     else self.paths.report_path(path.with_name(stem + '-walkthrough')))
         if report_dir is not None and inventory.report_set(candidate)[0].get('anonymized'):
             raise replay.InputError(ANONYMIZED)
         # Refuse a linked catalog before writing, then keep the folder held through the CLI's writer.
@@ -791,8 +828,11 @@ class Library:
         missing = any(item['map_source'] == 'missing' for item in entry['copies'])
         if missing:
             warnings.append('A copy lacks a matching room map. Supply one before replay.')
-        if message := catalog.warning(catalog.status(key, masked[key])):
+        state = catalog.status(key, masked[key])
+        if message := catalog.warning(state):
             warnings.append(message)
+        if state.get('cut_off'):
+            warnings.append(replay.CUT_OFF_CARD)
         result = dict(session=number, duplicate=duplicate, map_mismatch=entry['map_mismatch'],
                       map_invalid=catalog.invalid_map(entry), map_missing=missing, warnings=warnings)
         if not self.anonymous:
@@ -856,7 +896,22 @@ def _sampling(run, number):
     return dict(duration_s=duration, hz=hz, warning=warning, summary=summary)
 
 
-def _server(paths, anonymous, jobs, wire=None):
+def _inventory(roots, cancel):
+    return inventory.inventory(list(roots), cancel)
+
+
+def _request_cancelled():
+    """Raise inside a tool's worker thread once the client has cancelled that request."""
+    from anyio import from_thread
+
+    try:
+        from_thread.check_cancelled()
+    except (AttributeError, RuntimeError):
+        pass  # an older SDK stack, or a direct call outside the SDK's worker thread
+
+
+def _server(paths, anonymous, jobs, wire=None, scans=None):
+    scans = scans or mcp_help.Scans(_inventory, listing=inventory.listing)
     responses = Responses(anonymous)
     library = Library(paths, anonymous)
     schemas = {}
@@ -877,9 +932,10 @@ def _server(paths, anonymous, jobs, wire=None):
                 if name in schemas:
                     schemas[name].model_validate(arguments)
                 return await super().call_tool(name, arguments, context)
-            except (ToolError, ValidationError):
-                # SDK validation errors can contain the raw argument, even on anonymous calls.
-                return responses.error('Unknown tool or invalid arguments. Check the tool schema.')
+            except (ToolError, ValidationError) as error:
+                # SDK validation errors can contain the raw argument, even on anonymous calls. Name only
+                # this server's own tools, arguments and limits.
+                return responses.error(mcp_help.argument_error(name, schemas, error))
 
     server = Server('Walkthrough', log_level='WARNING', instructions=(
         f'Results use {responses.mode} mode. Use closed copies only. Relative paths start at the output root. '
@@ -904,7 +960,7 @@ def _server(paths, anonymous, jobs, wire=None):
         return server.tool(structured_output=False)(run)
 
     def load(folder, timeline=False):
-        data = _snapshot(paths.report_path(folder), anonymous)
+        data = _snapshot(paths.report(folder), anonymous)
         if timeline and data.timeline is None:
             raise replay.InputError('No matching Timeline. Build a fresh report.')
         return data
@@ -932,7 +988,7 @@ def _server(paths, anonymous, jobs, wire=None):
 
     @tool
     def job_status(job_id: str):
-        """Return state, stage, fractional progress and final paths relative to the output root."""
+        """Return state, stage, fractional progress, final paths relative to the output root, and messages about the recording, such as that it was cut off."""
         return jobs.status(job_id)
 
     @tool
@@ -981,10 +1037,16 @@ def _server(paths, anonymous, jobs, wire=None):
         # The destination folder stays held and is checked on every poll, including right before each rename.
         with paths.folder(target if active_only else target.parent) as verify, paths.work() as (work, check):
             watch = Watch(verify, check)
+
+            def progress(label, fraction):
+                watch.progress(label, fraction)
+                if label == replay.CUT_OFF_NOTE:
+                    messages.append(label)  # the command line prints it too
+
             with watch.stopping():
                 result = cutting.trim(path, target, start=start, end=end, clip=clip, active_only=active_only,
                                       pre_roll=pre_roll, post_roll=post_roll, room=selected, no_validate=no_validate,
-                                      scratch_dir=work, lhtool=tool_path, progress=watch.progress, cancel=watch,
+                                      scratch_dir=work, lhtool=tool_path, progress=progress, cancel=watch,
                                       announce=messages.append, anonymize=anonymous, no_cache=paths.no_cache,
                                       cache_root=paths.cache_root, replay_priority=replay_priority)
         clips = [_clip_result(message, start, end) for message in messages if message.startswith('Clip ')]
@@ -1015,6 +1077,9 @@ def _server(paths, anonymous, jobs, wire=None):
         """Compare report directories. Confirm each pair as A:device=B:device or a unique role. Never infer identity from alias order. Optional out saves compare.json and compare.html in a new folder."""
         folders = [paths.report_path(folder) for folder in (a, b)]
         target = paths.check(out, output=True) if out is not None else None
+        # Only after every path has passed its checks.
+        for folder, argument in zip(folders, 'ab'):
+            paths.found(folder, argument)
         sides = [_snapshot(folder, anonymous, verdict=True) for folder in folders]
         pairs = mappings or []
         if anonymous and pairs:
@@ -1034,8 +1099,8 @@ def _server(paths, anonymous, jobs, wire=None):
 
     @tool
     def disk_inventory(folders: Annotated[list[str], Field(min_length=1)], cursor: str | None = None):
-        """Dry run only. Group equal file and capture contents. Never delete or move anything."""
-        rows = inventory.inventory([paths.check(folder) for folder in folders])
+        """Dry run only. Group equal file and capture contents. Never delete or move anything. Reads every file, so a large folder takes minutes: an identical call joins the pass that is already running or reuses its result for a minute, and cancelling the request stops the pass."""
+        rows = scans.rows([paths.check(folder) for folder in folders], _request_cancelled)
         groups = {}
 
         def group(digest):
@@ -1159,9 +1224,11 @@ def serve(args):
             # Snapshots and other temporary files go to the held scratch, and working folders below it.
             stack.enter_context(paths.hold(Path(tempfile.gettempdir())))
             paths.scratch = scratch
+            scans = mcp_help.Scans(_inventory, listing=inventory.listing)
             try:
-                _server(paths, anonymous, jobs, wire).run(transport='stdio')
+                _server(paths, anonymous, jobs, wire, scans).run(transport='stdio')
             finally:
+                scans.close()
                 jobs.close()
     except KeyboardInterrupt:
         return 130

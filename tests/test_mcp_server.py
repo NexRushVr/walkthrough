@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+import gzip
 import json
 import os
 from pathlib import Path
@@ -469,9 +470,10 @@ def test_closed_copies_catalog_and_trim(tmp_path):
         async with client(root, *args) as (_, call):
             assert (await call('preflight', source=str(source)))['duration_s'] == 30
             done = await finish(call, await call('run_report', source=str(source), replay_priority='fast'))
-            assert done['state'] == 'complete'
+            assert done['state'] == 'complete' and done['messages'] == []  # nothing to say about a complete recording
             body = await call('get_section', report=done['report'], section='body_roles')
             assert body['anonymized'] and 'inputs' not in body and body['recording'] == 'Shared session'
+            assert 'cut_off' not in body
             options = dict(source=str(source), out='clips/clip.zip', start=0, end=1, no_validate=True)
             assert (await call('trim', **options))['private_recordings'] == 1
             clip = root / 'clips' / 'clip.zip'
@@ -528,6 +530,75 @@ def test_closed_copies_catalog_and_trim(tmp_path):
             failed = await finish(call, await call('run_report', source=str(source)))
             assert failed['state'] == 'failed' and failed['error'] == replay.STEAMVR_MESSAGE
         assert before == snapshot(source.parent)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize('private', [False, True])
+def test_cut_off_recording_is_said_in_every_answer(tmp_path, private):
+    from walkthrough import mcp_server as adapter, recording
+
+    source, fake = replay_inputs(tmp_path / 'input')
+    with source.open('ab') as capture:
+        capture.write(b'\x02' + bytes(5))  # the file stops inside a record
+    root = tmp_path / 'out'
+    args = ('--root', source.parent, '--lhtool', fake, *(['--show-identifiers'] if private else []))
+    side = ('Recording {} was cut off, probably because SteamVR closed while it was being saved. '
+            'The comparison uses the part that is there.')
+
+    async def exercise():
+        async with client(root, *args) as (_, call):
+            ready = await call('preflight', source=str(source))
+            assert ready['duration_s'] == 30 and ready['checks'].count(replay.CUT_OFF_NOTE) == 1
+            done = await finish(call, await call('run_report', source=str(source), replay_priority='fast'))
+            assert done['state'] == 'complete' and done['messages'] == [replay.CUT_OFF_NOTE]
+            body = await call('get_section', report=done['report'], section='body_roles')
+            assert body['cut_off'] is True
+            assert 'cut_off' not in await call('get_section', report=done['report'], section='loss_map')
+            cut = await call('trim', source=str(source), out='clips/clip.zip', start=0, end=1, no_validate=True)
+            assert cut['private_recordings'] == 1 and cut['messages'] == [replay.CUT_OFF_NOTE]
+            alias = next(iter(body['devices']))
+            compared = await call('compare_sessions', a=done['report'], b=done['report'],
+                                  mappings=[f'A:{alias}=B:{alias}'])
+            assert compared['warnings'] == [side.format('A'), side.format('B')]
+            if private:  # only a private report can be linked to the library
+                added = await call('catalog_add', source=str(source), report=done['report'])
+                assert replay.CUT_OFF_CARD in added['warnings']
+                assert (await call('catalog_show', session=added['session']))['cut_off'] is True
+                assert (await call('catalog_list'))[0]['cut_off'] is True
+                # Nothing new is stored: beta 11 refuses a library file with a field it does not know.
+                stored = json.loads((root / 'catalog' / 'sessions.json').read_bytes())['sessions']
+                assert not any('cut_off' in entry or any('cut_off' in copy for copy in entry['copies'])
+                               for entry in stored.values())
+
+    asyncio.run(exercise())
+    # Refusals of a recording are fixed text: the same in both modes.
+    for error in (recording.Unusable(recording.EMPTY), recording.Unusable(recording.CUT_AT_START),
+                  recording.Unusable(recording.DAMAGED),
+                  recording.Damaged(49, 100), recording.Damaged(0, 100)):
+        assert adapter._message(error, True) == adapter._message(error, False) == str(error)
+    for text in (replay.CUT_OFF_NOTE, replay.CUT_OFF_CARD, replay.DRIVER_LOG_NOTE, side.format('A')):
+        assert adapter._public(text)
+
+
+@pytest.mark.parametrize('private', [False, True])
+def test_job_says_what_is_damaged(tmp_path, private):
+    from walkthrough import recording
+
+    source, fake = replay_inputs(tmp_path / 'input')
+    log = source.with_suffix('.driver.jsonl.gz')
+    log.write_bytes(log.read_bytes()[:-8])  # the recording is complete, its driver log is not
+    broken = source.with_name('broken.lhraw')
+    packed = gzip.compress(source.read_bytes(), mtime=0)
+    broken.write_bytes(packed[:-8] + bytes(4) + packed[-4:])
+    args = ('--root', source.parent, '--lhtool', fake, *(['--show-identifiers'] if private else []))
+
+    async def exercise():
+        async with client(tmp_path / 'out', *args) as (_, call):
+            done = await finish(call, await call('run_report', source=str(source), replay_priority='fast'))
+            assert done['state'] == 'complete' and done['messages'] == [replay.DRIVER_LOG_NOTE]
+            done = await finish(call, await call('run_report', source=str(broken), replay_priority='fast'))
+            assert done['state'] == 'failed' and done['error'] == recording.DAMAGED
 
     asyncio.run(exercise())
 
@@ -970,3 +1041,20 @@ def test_version_file_help_is_worded_for_the_server():
     note = f'{replay.DRIVER_NO_VERSION} {replay.VERSION_FILE_HELP}'
     text = server._wording(note, 'run_report')
     assert replay.VERSION_FILE_HELP not in text and 'person running the server' in text
+
+
+def test_room_origin_facts_are_listed_field_by_field():
+    from walkthrough import mcp_server, room_origin
+
+    told = room_origin.Story()
+    for line in ("host frame: our room's, pinned to its origin base", 'Using room room-1700000000 (base 12345678)',
+                 'room not settled: placed LHB-12345678 (1.7 mm); waiting for its level (epoch 2)'):
+        told.read(line)
+    rooms = dict(rooms=[dict(id='room-1700000000', source='lh', bases=[dict(serial=0x12345678, origin=True)])])
+    info = dict(room='room-1700000000', settled=False, bases={'LHB-12345678': dict(seen=True, single=True)})
+    facts = room_origin.facts(rooms, ['LHB-12345678'], told, told, info)
+    assert facts['replay'] and facts['session'] and facts['same_room'] is True
+    data = dict(room_origin=dict(facts, note='x', replay=dict(facts['replay'], id='room-1700000000')), origin_not_seen=[])
+    shown = mcp_server._project(data, mcp_server._SECTIONS['driver_log'])
+    assert shown == dict(room_origin=facts, origin_not_seen=[])
+    assert mcp_server._project(dict(room_origin=None), mcp_server._SECTIONS['driver_log']) == dict(room_origin=None)

@@ -48,7 +48,7 @@ def error_message(error, anonymize, *, sharing=False):
     """Never interpolate OS errors, decoder text or tool output into anonymous messages."""
     if anonymize and isinstance(error, replay.MissingLHTool):
         return error.recovery
-    if not (anonymize or sharing) or isinstance(error, replay.InputError):
+    if not (anonymize or sharing) or isinstance(error, (replay.InputError, replay.Unusable)):
         return str(error)
     if sharing:
         return 'Share failed. Check the report and choose a writable local export folder.'
@@ -117,10 +117,13 @@ def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, stdo
     stage('Analyzing body roles', 0.70)
     body_roles.run(cache, staged, entries=entries)
     stage('Analyzing wireless loss', 0.76)
+    named = dict(live_log=inputs.openhouse_log, summary=inputs.info, previous_log=inputs.previous_log) if inputs else {}
     if log is not None and log.suffix.lower() == '.gz':
-        loss_path = loss_map.run(demo_route or cache, staged, log)
+        said = inputs is None or inputs.recording_note  # a cut-off recording has said why its log stops early
+        loss_path = loss_map.run(demo_route or cache, staged, log,
+                                 incomplete=None if said else lambda: stage(replay.DRIVER_LOG_NOTE, .76), **named)
     else:
-        loss_path = loss_map.run(cache, staged, receiver_log=log)
+        loss_path = loss_map.run(cache, staged, receiver_log=log, **named)
     stage('Analyzing base station coverage', 0.82)
     occlusion_map.run(cache, staged)
     stage('Building 3D room', 0.90)
@@ -129,7 +132,8 @@ def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, stdo
     info, _ = load(cache)
     stage('Checking laser planes and driver events', .92)
     light_planes.run(cache, staged, info['recording'], inputs.info if inputs else None)
-    driver_log.run(cache, staged, info['recording'], inputs=inputs, stdout=stdout, current_log=current_log)
+    driver_log.run(cache, staged, info['recording'], inputs=inputs, stdout=stdout, current_log=current_log,
+                   sidecar=log if log is not None and log.suffix.lower() == '.gz' else None)
     section = json.loads((staged / 'driver_log.json').read_bytes())['replay']
     activity = timeline.build(cache, section, pre_roll, post_roll)
     write_report(staged, 'timeline', timeline_page.TITLE, activity, timeline_page.render(activity))
@@ -142,6 +146,9 @@ def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, stdo
     for stem in DATA_STEMS:
         data = documents[stem] = json.loads((staged / f'{stem}.json').read_bytes())
         data['session_id'] = session
+        if stem == 'body_roles' and inputs and inputs.recording_note == replay.CUT_OFF_NOTE:
+            # The library, comparisons and the MCP tools read reports, not recordings. Older versions ignore it.
+            data['cut_off'] = True
         if stem == 'body_roles' and inputs and data.get('inputs'):
             # The replay tool can rewrite its working copy of the room.
             data['inputs']['source_room'] = {'sha256': inputs.room_hash or extract.sha256(inputs.room)}
@@ -337,6 +344,11 @@ def main(argv=None):
 
             result = run_demo(args.out, progress, no_cache=args.no_cache)
         else:
+            # Typed paths of optional inputs: name a mistake now, not after the replay or never.
+            if args.reflections is not None and not args.reflections.is_file():
+                raise replay.InputError('Reflections file not found. Check the path given with --reflections.')
+            if args.catalog:
+                catalog.check_library(args.catalog)
             out = args.out or _default_output(args.source, anonymous)
             result = run_all(args.source, out, args.anonymize, progress, lhtool=args.lhtool, room=args.room,
                              keep_scratch=args.keep_scratch, reflections=args.reflections, scratch_dir=args.scratch_dir,

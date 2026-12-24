@@ -9,6 +9,8 @@ from . import safety, theme, tips
 
 LABEL = 'Hide device IDs and locations'
 REPORTS = 'Close the report windows first. It may take a minute to verify that they closed.'
+# A report opens in Edge from its own folder, so the browser can show that folder's path.
+STILL_VISIBLE = 'Windows file pickers, folders you open and report windows can still show paths.'
 
 
 def _blocked(app):
@@ -75,7 +77,7 @@ def draw(app):
         else:
             tips.text('Walkthrough will hide device IDs and local file locations. '
                       'Room layouts and movement remain visible.')
-            tips.text('Windows file pickers and folders you open can still show paths.')
+            tips.text(STILL_VISIBLE)
         blocked = _blocked(app)
         if blocked:
             tips.colored(theme.WARN, blocked)

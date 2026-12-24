@@ -20,7 +20,7 @@ VIDEO_FORMATS = {'.mp4': 'mov', '.m4v': 'mov', '.mov': 'mov', '.mkv': 'matroska'
 AUDIO_FORMATS = {'.wav': 'wav', '.m4a': 'mov', '.mp3': 'mp3', '.flac': 'flac'}
 SEARCH = 6 * FPS
 COVERAGE = ('The recording does not cover the video at those times. Check the capture start, '
-            'choose a shorter cut with --start and --end or film again using Record Session.')
+            'choose a shorter cut with --start and --end or film again using Record session.')
 WEAK = ('The video and tracking do not line up clearly. Pick visible movement with '
         '--sync-from and --sync-to or use --accept-sync to preview the estimate.')
 

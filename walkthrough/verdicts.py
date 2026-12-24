@@ -4,13 +4,16 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 import math
 
-from .body_roles import places, placement
+from . import driver_sidecar, log_stretch, radio_link
+from .body_roles import not_worn, places, placement
 from .report import recording_time
 
 
 GOOD, CHECK, PROBLEM, UNKNOWN = 'Good', 'Check', 'Problem', 'Not enough data'
 CARDS = ('Tracking', 'Timeline', 'Room coverage', 'Trackers', 'Wireless', 'Reflections')
 SHUTDOWN_SECONDS = 5
+LIVE_ONLY = ('The Driver log page shows when it happened. Check if something blocked the base stations at that time, '
+             'and check the wireless link.')
 
 
 # Short controlled repeats. Keep the movement and tracker fixed while changing one condition.
@@ -61,10 +64,14 @@ class Verdict:
     spot: str = ''
     warning: str = ''
     moment: float | None = None
+    radio: bool = False  # radio data was missing before or during it: point to Wireless, not to placement
+    live: bool = False  # from the live log, outside the recording: the timeline cannot show it
+    standing: bool = False  # the same in every recording of this tracker, so it never leads Home
 
 
 def first(cards):
-    return next((name for level in (PROBLEM, CHECK) for name in CARDS if cards[name].rating == level), None)
+    return next((name for level in (PROBLEM, CHECK) for name in CARDS
+                 if cards[name].rating == level and not cards[name].standing), None)
 
 
 def _dict(value):
@@ -88,7 +95,9 @@ def seconds(value):
         return 'Unknown'
     if 0 < value < 1:
         ms = value * 1000
-        return f'{ms:.3g} milliseconds' if ms < 100 else f'{ms:.0f} milliseconds'
+        text = f'{ms:.3g}' if ms < 100 else f'{ms:.0f}'
+        if float(text) < 1000:  # 999.6 ms rounds to a full second: say "1 second" below
+            return f'{text} millisecond' + ('' if float(text) == 1 else 's')
     value = round(value, 2)  # Replay times carry microseconds.
     return f'{value:g} second' + ('' if value == 1 else 's')
 
@@ -341,7 +350,31 @@ def tracking(section, body=None, activity=None, roles=None):
                'Repeat the move facing another way, then face the original direction and try again.')
     facts = (('Time in recording', recording_time(moment, 2)), ('Time until tracking returned', seconds(duration)),
              ('Last known position', age))
-    return Verdict(rating, headline, meaning, attempt, facts, device, placement, clip, spot, warning, moment)
+    link = radio_link.rows(section)
+    radio = radio_link.follows(link.get(device))
+    if radio:
+        # The device's slips out of tracking follow gaps in its radio data. Facing another way cannot test that.
+        affected = list(dict.fromkeys(x['device'] for x in losses))
+        others = [name for name in affected if name != device and radio_link.follows(link.get(name))]
+        rest = [name for name in affected if name != device and name not in others]
+        # The headline counts every interruption. Every device in it must show the pattern, and no interruption
+        # may have counts that say otherwise.
+        if not rest and not any(map(radio_link.heard, losses)):
+            headline += ' Missing radio data comes first.'
+        meaning = radio_link.pattern(link[device], device if len(losses) > 1 else 'this device')
+        if len(losses) > 1:
+            meaning = ('Affected devices include ' + ', '.join(affected) + '. ' + meaning
+                       + (f' The same holds for {radio_link.names(others)}.' if others else ''))
+        elif duration is not None and duration < 1:
+            meaning = 'Tracking came back quickly. ' + meaning
+        meaning += ' ' + radio_link.POINTS_TO
+        meaning = ' '.join(filter(None, (meaning, *(radio_link.measured(link.get(name)) for name in rest))))
+        attempt = radio_link.ADVICE
+    elif radio_link.starved(lead):
+        # Too few slips for the pattern, but the radio was silent during this one. Details says the same.
+        meaning += radio_link.loss_note(lead, recording_time(moment, 2) if len(losses) > 1 else '')
+        attempt, radio = radio_link.ADVICE, True
+    return Verdict(rating, headline, meaning, attempt, facts, device, placement, clip, spot, warning, moment, radio)
 
 
 def _rejections_match(section, events):
@@ -442,17 +475,35 @@ def measured_passes(row):
             and type(seen) is int and 0 <= seen <= expected)
 
 
+NO_PLACEMENTS = 'No usable tracker placements.'
+
+
 def trackers(body):
+    result = _trackers(body)
+    # A tracker that looks not worn has no placement to check. Say so instead of rating it.
+    spare = sum(map(not_worn, _dict(_dict(body).get('devices')).values()))
+    if not spare or result.headline == NO_PLACEMENTS:
+        return result
+    note = ('1 tracker hardly moved and looks not worn, so it is left out. If you wore it, confirm its placement.'
+            if spare == 1 else
+            f'{spare} trackers hardly moved and look not worn, so they are left out. '
+            'If you wore one, confirm its placement.')
+    return replace(result, meaning=f'{result.meaning} {note}')
+
+
+def _trackers(body):
     by_role = defaultdict(list)
     missing = 0
     for device, row in _dict(_dict(body).get('devices')).items():
+        if not_worn(row):
+            continue
         role, confirmed = _role(row)
         if role:
             by_role[role].append((str(device), confirmed))
         else:
             missing += 1
     if not by_role:
-        return Verdict(UNKNOWN, 'No usable tracker placements.', 'The recording has too little position data.',
+        return Verdict(UNKNOWN, NO_PLACEMENTS, 'The recording has too little position data.',
                        'Record a few steps with the trackers visible.')
     for conflict in (True, False):
         for role, group in by_role.items():
@@ -476,6 +527,20 @@ def trackers(body):
                        'Check which side you wore each tracker on.')
     return Verdict(GOOD, 'No duplicate placements found.', 'Each known body position has a different device.',
                    'Check guessed placements against what you wore.')
+
+
+def tracker_card(body):
+    """The Trackers card. It rates the placements, unless only a stored sensor layout is worth checking.
+
+    The Trackers page and the saved report show that check too, so the card must not say Good beside it.
+    """
+    from . import health
+
+    placed = trackers(body)
+    layout = health.layout_verdict(body)
+    if layout.rating != CHECK or placed.rating in (CHECK, PROBLEM):
+        return placed
+    return replace(layout, standing=True)
 
 
 def wireless(radio):
@@ -522,22 +587,110 @@ def reflections(layer):
                    'Include the problem area when recording again.')
 
 
-def overview(body, driver, activity, roles):
+def _lost_inside(row, offset, length):
+    """Seconds a device was lost live in the recorded time, and whether that was more than one loss. A clip or a
+    cut-off recording is shorter than its log."""
+    end = length if _valid(length) else math.inf
+    spans = [(offset + loss['t'], offset + loss['t'] + loss['duration_s']) for loss in row['longest_lost']]
+    if all(a >= 0 and b <= end for a, b in spans):
+        return row['lost_s'], row['lost_episodes'] > 1  # with the short losses that the report does not list
+    inside = [t for a, b in spans if (t := min(b, end) - max(a, 0)) > 0]
+    return sum(inside), len(inside) > 1
+
+
+def _live_only(result, driver, activity):
+    """Say when the driver lost a device while recording and the replay did not. The rating stays the replay's.
+
+    Nothing is said when the replay could not be judged, when it never found the device, or when the driver log has
+    no place in the recording. A real replay lists a device that it never found only as disconnected, or not at all."""
+    live, replay = driver_sidecar.usable(driver.get('while_recording')), _dict(driver.get('replay'))
+    offset = live.get('recording_offset_s') if live else None
+    if offset is None or result.rating == UNKNOWN:
+        return result
+    held = {event.get('device') for event in map(_dict, _rows(replay.get('timeline')))
+            if event.get('kind') == 'tracking' and isinstance(event.get('device'), str)}
+    held -= {row['device'] for row in replay['losses']}
+    length = _dict(activity).get('duration_s')
+    lost = {device: _lost_inside(row, offset, length) for device, row in live['devices'].items() if device in held}
+    lost = {device: found for device, found in lost.items() if driver_sidecar._clearly(live, found[0])}
+    if not lost:
+        return result
+    device, more = max(lost, key=lost.get), len(lost) - 1
+    seconds_lost, several = lost[device]
+    total = driver_sidecar._length(seconds_lost) + (' in all' if several else '')
+    others = f" {more} more device{'' if more == 1 else 's'} lost tracking too." if more else ''
+    line = (f'While you recorded, {device} lost tracking for {total}.{others} The replay does not show it. '
+            f'See {driver_sidecar.TITLE} in Details.')
+    # The recording does include such a moment, so do not ask for that.
+    attempt = LIVE_ONLY if result.rating == GOOD else result.attempt
+    return replace(result, attempt=attempt, warning=' '.join(filter(None, (result.warning, line))))
+
+
+def _replay_overview(body, driver, activity, roles):
     result = tracking(_dict(driver).get('replay'), body, activity, roles)
     if result.facts:
-        return result
+        return _live_only(result, _dict(driver), activity)
     duration = _dict(activity).get('duration_s')
     devices = _dict(_dict(body).get('devices'))
     facts = (('Recording length', recording_time(duration) if _valid(duration) else 'Unknown'),
              ('Devices', str(len(devices)) if devices else 'Unknown'),
              ('Tracking interruptions', '0' if result.rating in (GOOD, CHECK) else 'Unknown'))
-    return replace(result, facts=facts)
+    return _live_only(replace(result, facts=facts), _dict(driver), activity)
+
+
+def _placed(body, device):
+    role, confirmed = _role(_dict(_dict(body).get('devices')).get(device))
+    return f'Confirmed {role}' if confirmed else f'Possibly your {role}' if role else 'Placement unknown'
+
+
+def _radio_lead(result, link, line, body):
+    """A device that keeps slipping after radio gaps, in a replay without an interruption. The live-log line follows."""
+    row = max((row for row in link.values() if radio_link.follows(row)), key=lambda row: row['events'], default=None)
+    if row is None:
+        return None
+    device = row['device']
+    own = 'In this recording: ' + result.headline if result.rating == CHECK else ''
+    return replace(
+        result, rating=CHECK, device=device, placement=_placed(body, device), radio=True, attempt=radio_link.ADVICE,
+        headline=f"{device} left tracking {row['events']} times. Missing radio data comes first.",
+        meaning='The driver bridged these moments, so they do not count as tracking interruptions. '
+                f'{radio_link.pattern(row, device)} {radio_link.POINTS_TO}',
+        facts=tuple(fact for fact in result.facts if fact[0] != 'Disconnected at' or device == result.device),
+        warning=' '.join(filter(None, (own, result.warning, line))))
+
+
+def outside_recording(result, section, body=None, replay=None):
+    """Lead with long losses that the live log shows outside the recorded minutes: the replay cannot show them.
+
+    A recording with an interruption of its own keeps its headline, time and advice and gets the note as a warning.
+    So does a replay that could not be judged, which must stay marked as such, and any recording when no
+    device lost a minute in that stretch. Missing radio data in the replay goes first too, also when the driver
+    bridged every gap: it has a cause and something to try."""
+    found = log_stretch.find(section)
+    if not found:
+        return result
+    line = log_stretch.headline(found, own=result.moment is not None)
+    if (result.rating in (PROBLEM, UNKNOWN) or result.moment is not None or result.radio
+            or not log_stretch.leads(found)):
+        return replace(result, warning=' '.join(filter(None, (result.warning, line))))
+    if lead := _radio_lead(result, radio_link.rows(replay), line, body):
+        return lead
+    device = found['device']
+    warning = ' '.join(filter(None, ('In this recording: ' + result.headline, result.warning)))
+    return Verdict(CHECK, line, log_stretch.meaning(found), log_stretch.ADVICE, log_stretch.facts(found), device,
+                   _placed(body, device), warning=warning, live=True)
+
+
+def overview(body, driver, activity, roles):
+    result = _replay_overview(body, driver, activity, roles)
+    return outside_recording(result, _dict(driver).get('current'), body, _dict(driver).get('replay'))
 
 
 def checks(body, radio, optical, planes, driver, activity, roles, layer, *, paired=True):
     section = _dict(driver).get('replay')
-    result = overview(body, driver, activity or radio, roles)
+    result = _replay_overview(body, driver, activity or radio, roles)
+    lead = outside_recording(result, _dict(driver).get('current'), body, section)
     paired = paired and not _dict(_dict(body).get('inputs')).get('current_room')
     room = coverage(optical, bool(_rows(_dict(planes).get('pairs'))), paired)
-    return dict(zip(CARDS, (result, timeline(activity, section, result),
-                            room, trackers(body), wireless(radio), reflections(layer) if paired else room)))
+    return dict(zip(CARDS, (lead, timeline(activity, section, result),
+                            room, tracker_card(body), wireless(radio), reflections(layer) if paired else room)))

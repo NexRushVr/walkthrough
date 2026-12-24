@@ -89,7 +89,7 @@ def _noted(inputs, cache):
 
 def analyze(source, scratch, tool, stage, cancel, room, *, anonymize=False, remembered=False,
             keep_scratch=False, no_cache=False, cache_root=None, need_arrays=True, expected_recording=None,
-            expected_room=None, replay_priority='normal'):
+            expected_room=None, replay_priority='normal', duration_check=None):
     # Reading the recording and the replay takes a while too. One app runs several analyses.
     replay.full_speed(on=replay_priority != 'background')
     archive_hash = None
@@ -138,7 +138,10 @@ def analyze(source, scratch, tool, stage, cancel, room, *, anonymize=False, reme
                 return Analysis(_noted(inputs, cache), tool, result, cache, pending, identity, anonymize)
 
     room_digest = hashlib.sha256()
-    seconds = replay.measure(inputs, scratch, stage, cancel)
+    cut = []  # found by the scan, and said later, once, by whoever shows the result
+    seconds = replay.measure(inputs, scratch, stage, cancel, lambda: cut.append(True))
+    if duration_check is not None:
+        duration_check(seconds, bool(cut))  # may refuse before the replay starts
     # Join on every exit and preserve replay-first error ordering, including trim retries.
     with extract.decoding(inputs.recording, cancel) if need_arrays else nullcontext() as decoded:
         result = replay.run(inputs, scratch, lhtool=tool, cancel=cancel, duration=seconds, progress=stage,

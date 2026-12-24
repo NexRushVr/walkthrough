@@ -5,7 +5,7 @@ import json
 import numpy as np
 import pytest
 
-from walkthrough import anonymize, demo, inventory, report, role_map
+from walkthrough import anonymize, inventory, report, role_map
 
 HEAD, HAND, FOOT = 'LHR-00000000', 'LHR-11223344', 'LHR-12345678'
 BASES = ['LHB-ABCDEF01', 'LHB-DEADBEEF']
@@ -148,14 +148,14 @@ def test_anonymize_rebuilds_from_data(tmp_path):
     html = (tmp_path / 'role_map.html').read_text(encoding='utf-8')
     assert data['roles']['hands']['devices'] == {'Tracker 2': 'left hand'}
     assert data['losses']['placed'][0]['device'] == 'Tracker 2' and list(data['stations']) == ['Base ch 1', 'Base ch 2']
-    assert 'Base ch 2' in html and not anonymize.SERIAL.search(html + json.dumps(data))
+    assert 'Base station 2' in html and not anonymize.SERIAL.search(html + json.dumps(data))
     (tmp_path / 'role_map.json').unlink()
     with pytest.raises(ValueError, match='Body-part map data missing'):
         anonymize.apply(tmp_path, {}, shared_recording='Shared session')
 
 
-def test_demo_report_set(tmp_path):
-    out = demo.run(tmp_path / 'demo').out
+def test_demo_report_set(tmp_path, demo_copy):
+    out = demo_copy(tmp_path / 'demo').out
     data = json.loads((out / 'role_map.json').read_bytes())
     assert role_map.reconcile(data)[3] and data['losses']['total'] == 1
     assert all(role_map.totals(data, role)['matches'] for role in role_map.ROLES)

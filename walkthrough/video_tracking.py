@@ -14,7 +14,7 @@ from .video_sync import COVERAGE, FPS
 
 def stations(room_map, events, *, station_ids=None):
     """Prefer the solve containing the stations heard during this replay."""
-    lines = (line.decode('utf-8', 'replace') for line in events if b'"channel"' in line)
+    lines = (line.decode('utf-8', 'replace') for line in events if b'"channel"' in line or b'"event"' in line)
     room, channels, known, _ = extract.select_room(room_map, lines)
     solved = {_key(b['serial']): b['pose'] for b in room['bases']}
     # A replay may identify only some channels. Without an active station

@@ -2,6 +2,8 @@
 
 Put a small view of your tracking over your game or camera. The area outside the panel is transparent. You need one OBS Browser source. You can leave your game and camera sources as they are.
 
+![The Live overlay page with Start (live), Start demo and a preview of where the overlay sits in OBS](images/app-live-overlay.png)
+
 Open the [Walkthrough desktop app](desktop-app.md) and choose **Live overlay**. You can start here without opening a recording.
 
 **Try it first.** Press **Start demo (no trackers needed)** and wait for **Demo**. Press **Open preview in browser**. You should see a walking figure marked DEMO. The walk is synthetic. It uses no VR hardware and leaves your floor calibration alone. Press **Stop** before you start live tracking.
@@ -59,9 +61,11 @@ The leg lines estimate joint positions. After you move a strap, press **Recalibr
 - **Port busy.** Only one overlay can use the address. Check for another app or command window already serving the page. Stop your previous copy before starting a new one.
 - **Moved your setup or changed the floor?** Open **More detail** and use **Forget saved floor**. While tracking live, press this button (**Forget floor** in a narrow window) to delete the old fit. Then stand still with both feet flat on the new floor.
 - **Numbered trackers or a standing prompt that stays up.** Check your SteamVR tracker assignments. Restart the overlay after changing them. The floor fit needs the head, waist, both knees and both feet tracking steadily. Unassigned devices can still appear as Tracker 1, Tracker 2 and so on.
-- **Timing.** Record a short test with a knee lift or a kick. Play it back beside the game capture. Check the start of the movement and when your foot lands before you stream. The fast knee mode below reduces smoothing delay. Smooth adds delay to steady the lines.
+- **Timing.** Record a short test with a knee lift or a kick. Play it back beside the game capture. Check the start of the movement and when your foot lands before you stream. If the figure moves late, open **More detail** and set **Motion** to **Fast**. If the lines shake, set it to **Smooth**, which adds delay to steady them.
 
 ## From a command window
+
+Commands on this page start with `python`. If you installed Walkthrough as the [README](../README.md#get-the-app) shows, type `py -3.12` instead.
 
 Run one of these commands instead of pressing Start in the app. The command reads your saved defaults once at startup. Flags override those defaults. Press Ctrl+C to stop it.
 

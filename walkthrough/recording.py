@@ -49,7 +49,6 @@ SOFTWARE.
 import gzip
 import io
 import math
-import mmap
 from pathlib import Path
 import struct
 import zlib
@@ -71,10 +70,39 @@ _REPORT = struct.Struct('<dHBH')
 _ENDPOINT = struct.Struct('<HHHBBI')
 _RANGES = struct.Struct('<bbI')
 _MAX_CAPTURE_STRING = 64 << 20  # RawCaptureReader's string bound
+_PIECE = 1 << 16
+_LARGEST_REPORT = 0xffff  # a report's length has two bytes
+_UNWRITTEN = 512  # one disk sector: this many zero bytes at the end of a plain file were never written
+_UNWRITTEN_GZIP = 16  # a gzip stream ends in a checksum and a length, eight bytes: it cannot end in this many zeros
 
 
 class UnsupportedRecording(ValueError):
     """The input is an LHRAW capture from an unsupported format version."""
+
+
+class Unusable(ValueError):
+    """A recording that holds nothing Walkthrough can use. The text is fixed, with one whole number at most, and
+    says what to do, so anonymous output and the app show it as it is."""
+
+
+EMPTY = 'This recording file is empty. Nothing was saved to it. Choose another recording.'
+CUT_AT_START = ('This recording was cut off at the very start, before any tracking data was saved. '
+                'Choose another recording.')
+DAMAGED = ('This recording is damaged, so Walkthrough cannot use it. '
+           'Copy it again from the PC that recorded it, or use another recording.')
+
+
+def _refused(error):
+    """What a gzip error means: the stream stops before its first bytes come out, or it is damaged."""
+    return Unusable(CUT_AT_START if isinstance(error, EOFError) else DAMAGED)
+
+
+def _check_rest(stream, checkpoint=None):
+    """Read a gzip capture to its end after a record in it was refused. gzip raises if the stream or its checksum is
+    broken: then the file is damaged. Otherwise the refusal of the record stands, for example of a newer format."""
+    while stream.read1(_PIECE):
+        if checkpoint is not None:
+            checkpoint()
 
 
 def _version_of(header, bad_magic='not an .lhraw file (bad magic)'):
@@ -88,15 +116,78 @@ def _version_of(header, bad_magic='not an .lhraw file (bad magic)'):
     raise ValueError(bad_magic)
 
 
+def _written(stream, least=_UNWRITTEN):
+    """Where the written part of an open file ends. Leaves the file at its start.
+
+    When the PC itself crashes or loses power while openhouse records, Windows can keep the end of the file
+    allocated but never written. It reads as zero bytes. No recording ends in a sector of zeros and no gzip
+    stream in sixteen, so such a file is read as if it ended where the zeros begin: a cut-off recording.
+    A report's own data can be zeros, so a plain file needs the longer run."""
+    size = end = stream.seek(0, 2)
+    while end:
+        start = max(0, end - (1 << 16))
+        stream.seek(start)
+        kept = len(stream.read(end - start).rstrip(b'\0'))
+        end = start + kept
+        if kept:
+            break
+    stream.seek(0)
+    return end if size - end >= least else size
+
+
+def _plain_header(header, stream):
+    """Where the written part of a plain file ends. Without a whole header in it the file is refused,
+    saying why: empty, cut inside the header, or not a recording."""
+    end = _written(stream)
+    header = header[:end]
+    if not header:
+        raise Unusable(EMPTY)  # no bytes, or only space the PC never wrote
+    if len(header) < len(MAGIC):
+        if MAGIC.startswith(header):
+            raise Unusable(CUT_AT_START)
+        raise ValueError('not an .lhraw file (too short)')
+    return end
+
+
+class _Before(io.RawIOBase):
+    """The first `end` bytes of an open file, read from its start."""
+
+    def __init__(self, stream, end, digest=None):
+        self.stream, self.end, self.digest, self.served = stream, end, digest, 0
+
+    def readable(self):
+        return True
+
+    def tell(self):
+        return self.stream.tell()
+
+    def readinto(self, buffer):
+        room = self.end - self.stream.tell()
+        # 8 KB at a time. Python 3.12 asks for 128 KB, and one damaged byte in there would cost all of it.
+        data = self.stream.read(min(len(buffer), room, 1 << 13)) if room > 0 else b''
+        if self.digest is not None:
+            self.digest.update(data)  # a hash of the file, taken on the way (see capture_scan)
+        self.served += len(data)
+        buffer[:len(data)] = data
+        return len(data)
+
+
 class _Inflated(io.RawIOBase):
     """A gzip capture that ends where its file ends, as zlib's gzread gives it to lhtool.
 
     openhouse compresses a recording while it writes it. If SteamVR closes or crashes first, the stream has no
     end marker. Everything before the cut is still good. `cut` then holds gzip's error. Other damage raises.
+    Zero bytes the PC never wrote (see _written) are not part of the stream.
     """
 
-    def __init__(self, stream, least):
-        self.gz, self.cut, self.sent, self.least = gzip.GzipFile(fileobj=stream), None, 0, least
+    def __init__(self, stream, least, digest=None):
+        size = stream.seek(0, 2)
+        self.file, self.end = stream, _written(stream, _UNWRITTEN_GZIP)
+        self.source = _Before(stream, self.end, digest)
+        self.gz = gzip.GzipFile(fileobj=self.source)
+        self.cut, self.sent, self.least = None, 0, least
+        self.zeros = self.end < size  # the file ends in zeros: see _closed
+        self.ended = False
 
     def readable(self):
         return True
@@ -110,25 +201,69 @@ class _Inflated(io.RawIOBase):
 
     def readinto(self, buffer):
         # read1 asks gzip once. A longer read that fails at the cut would drop the bytes it had already collected.
+        # It first allocates what it is asked for, so ask for no more than gzip has ready after one piece of file.
         try:
-            data = self.gz.read1(len(buffer)) if self.cut is None else b''
+            data = self.gz.read1(min(len(buffer), _PIECE)) if self.cut is None and not self.ended else b''
         except EOFError as ex:
-            if self.sent < self.least:
+            data = b''
+            if self._closed():
+                self.ended = True  # complete after all: the end of the stream, not a cut
+            elif self.sent < self.least:
                 raise  # not even a header: nothing to use
-            self.cut, data = ex, b''
+            else:
+                self.cut = ex
         buffer[:len(data)] = data
         self.sent += len(data)
         return len(data)
 
+    def _closed(self):
+        """True for a complete stream with zeros behind it (a padded or preallocated file, not a crash).
 
-def inflated(stream, size=1 << 20, least=len(MAGIC)):
+        Its end marker, a checksum and a length, can end in zero bytes of its own. They were taken for unwritten
+        space with the rest, so gzip missed the marker. Look for the whole marker where the written part ends.
+        openhouse joins several gzip parts when it saves the last minutes. Each part has its own marker, so this
+        takes the checksum and length gzip keeps for the part it is in. No bytes in that part yet: its marker would
+        be zeros only, which proves nothing, so it counts as cut off. So does a Python that keeps them elsewhere."""
+        part = getattr(getattr(self.gz, '_buffer', None), 'raw', None)
+        crc, size = getattr(part, '_crc', None), getattr(part, '_stream_size', 0)
+        if not self.zeros or crc is None or not size:
+            return False
+        self.file.seek(max(0, self.end - 8))
+        return struct.pack('<II', crc, size & 0xffffffff) in self.file.read(16)
+
+
+def inflated(stream, size=1 << 20, least=len(MAGIC), digest=None):
     """Read a gzip stream up to its end, or up to where a cut-off file stops. .raw.cut tells which.
-    A file that stops before `least` bytes are out is refused like any other damage."""
-    return io.BufferedReader(_Inflated(stream, least), size)
+    A file that stops before `least` bytes are out is refused like any other damage.
+    digest, a hashlib object, is fed the file bytes as they are read (.raw.source.served says how many)."""
+    return io.BufferedReader(_Inflated(stream, least, digest), size)
 
 
 class _CutOff(Exception):
-    """The capture ends inside a record."""
+    """The capture ends inside a record. Arguments: the field that ran out, and how many of its bytes are there."""
+
+    def damage(self, raw):
+        """Damaged if the capture is not cut off but damaged in the middle, else None. raw: its gzip stream, or None.
+
+        A stream with its end marker was closed properly. It can still end inside its last record: if one write
+        fails, for example on a full disk, openhouse stops recording and then closes the file. What is left over
+        is then shorter than the largest report. More than that means a length in the middle is wrong."""
+        left = self.args[1]
+        if raw is not None and raw.cut is None and left > _LARGEST_REPORT:
+            return Damaged(raw.sent - left, raw.sent)
+        return None
+
+
+class Damaged(Unusable):
+    """A record of a properly closed capture runs far past its end. A length in it is wrong: the capture is damaged
+    partway through, not cut off. See _CutOff.damage."""
+
+    def __init__(self, readable, size):
+        share = int(100 * readable / size) if size else 0
+        part = f'Only about the first {share} percent of it can be read.' if share else 'Almost none of it can be read.'
+        super().__init__('This recording is damaged partway through, not just cut off at the end, so Walkthrough '
+                         f'cannot use it. {part} Copy it again from the PC that recorded it, or use another recording.')
+        self.readable, self.size = readable, size
 
 
 class Reader:
@@ -161,7 +296,9 @@ def open_lhraw(path) -> Reader:
                 with inflated(stream) as capture:
                     header = capture.read(len(MAGIC))
             except (EOFError, gzip.BadGzipFile, zlib.error) as ex:
-                raise ValueError('invalid gzip capture: %s' % ex) from ex
+                raise _refused(ex) from ex
+        else:
+            _plain_header(header, stream)
     return Reader(path, _version_of(header))
 
 
@@ -190,28 +327,45 @@ def read_records(path, *, raw_endpoints=False, cut_off=None):
     marker, inside a record, or both. lhtool session replays every complete record of such a file
     (ReplayMain ignores what ReadAll returns), so it is read the same way here: the complete records
     are yielded, then cut_off() is called if one was given. A plain file that ends inside a record
-    counts too. Gzip that is damaged in any other way still raises."""
+    counts too, and so does a file that ends in zero bytes the PC never wrote (see _written): it is
+    read up to where they start. Gzip that is damaged in any other way still raises.
+
+    Cut off at the end or damaged in the middle? A gzip stream that has its end marker and passed its
+    checksum was closed properly. If more is left at its end than one record can hold, a length is wrong: that
+    raises Damaged (after the records before it), not the cut-off notice. A record that makes no sense counts as
+    damage only if the checksum or the stream is broken too (see _check_rest). A plain file has no end marker and no
+    checksum. There a record that runs past the end still counts as cut off, whatever the reason."""
     with open(path, 'rb') as f:
         prefix = f.read(len(MAGIC))
         raw = None
+        unwritten = False  # a plain file that ends in space the PC never wrote
         try:
             if prefix.startswith(b'\x1f\x8b'):
                 f.seek(0)
                 try:
                     with inflated(f) as stream:
                         raw = stream.raw
-                        yield from _read_records(stream, raw_endpoints)
+                        try:
+                            yield from _read_records(stream, raw_endpoints)
+                        except ValueError:
+                            if stream.tell() > len(MAGIC):  # a wrong file header needs no second opinion
+                                _check_rest(stream)
+                            raise
                 except (EOFError, gzip.BadGzipFile, zlib.error) as ex:
-                    raise ValueError('invalid gzip capture: %s' % ex) from ex
+                    raise _refused(ex) from ex
             else:
-                if len(prefix) < len(MAGIC):
-                    raise ValueError('not an .lhraw file (too short)')
-                with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as stream:
+                end = _plain_header(prefix, f)
+                unwritten = end < f.seek(0, 2)
+                f.seek(0)
+                # Not mapped: every page of a mapped file stays in the process until the pass ends, 7 GB for
+                # a 7 GB recording, and a mapping blocks whoever still writes the file.
+                with io.BufferedReader(_Before(f, end), 1 << 20) as stream:
                     yield from _read_records(stream, raw_endpoints)
-        except _CutOff:
-            pass
+        except _CutOff as stop:
+            if damaged := stop.damage(raw):
+                raise damaged from None
         else:
-            if raw is None or raw.cut is None:
+            if not unwritten and (raw is None or raw.cut is None):
                 return
     if cut_off is not None:
         cut_off()
@@ -223,7 +377,7 @@ def _read_records(stream, raw_endpoints=False):
     def read_exact(size, field):
         data = read(size)
         if len(data) != size:
-            raise _CutOff(field)
+            raise _CutOff(field, len(data))
         return data
 
     _version_of(read(len(MAGIC)))

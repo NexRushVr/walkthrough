@@ -781,16 +781,15 @@ def test_app_keeps_unremembered_choice_for_the_session(app_module, tmp_path):
     assert json.loads(settings.read_text()) == {}
 
 
-def test_overview_shows_tool_and_note(tmp_path, monkeypatch):
+def test_overview_shows_tool_and_note(tmp_path, monkeypatch, demo_copy):
     pytest.importorskip('imgui_bundle')
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
     monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path / 'home'))
     from imgui_bundle import imgui
     from walkthrough.app import main as app_module
-    from walkthrough.app.demo import make_result
 
     app = app_module.App(tmp_path, tmp_path)
-    app.load(make_result(tmp_path))
+    app.load(demo_copy(tmp_path / 'synthetic-report'))
     app.lhtool = tmp_path / 'lhtool.exe'
     app.tool_info = 'Replay tool (selected): lhtool 1.2.3 (modified)'
     app.tool_note = 'Using this tool until Walkthrough closes. Could not save the choice.'

@@ -20,8 +20,9 @@ from typing import Callable
 import zipfile
 import zlib
 
-from . import safe_tree
-from .recording import open_lhraw
+from . import known_folders, safe_tree
+from .capture_scan import scan
+from .recording import CUT_AT_START, Unusable, open_lhraw
 
 
 CAPTURE_SUFFIXES = ('.lhraw', '.lhraw.gz')
@@ -79,6 +80,10 @@ VERSION_FILE_HELP = ('Put the BUILD.json or VERSION.txt from the same build besi
                      'or in the folder above its apps folder.')
 CAPTURE_MESSAGE = ('lhtool could not open the recording. This lhtool may be older than the recording. '
                    'Update openhouse, or pass --lhtool with a newer lhtool.exe.')
+MARKED_ROOM = ('The room map is not plain UTF-8 text. Save roommap.json as UTF-8 without a byte order mark (BOM), '
+               'or use the roommap.json from a fresh report.')
+NO_TRACKING_MESSAGE = ('The replay finished without tracking data. The recording may be too short, or no device '
+                       'was tracked in it. Record for longer with the trackers in view of a base station.')
 SAVED_ROOM_NOTE = ('Room map: your current saved room, not one stored with this recording. '
                    'If you ran room setup again since, positions may not match.')
 CLIP_ROOM_MARKER = 'Current saved room used. Check it matches this recording.'
@@ -86,8 +91,13 @@ CLIP_ROOM_NOTE = 'Room map may not match. This clip uses a map saved separately 
 NEWER_ROOM_WARNING = ('Your saved room file is newer than this recording. '
                       'If you moved a base station since then, its position in this report may be wrong.')
 # Fixed text, with no name or path: it is shown in anonymous mode too.
-CUT_OFF_NOTE = ('This recording was cut off, probably because SteamVR closed while it was being saved. '
-                'Walkthrough uses the part that is there.')
+CUT_OFF_CAUSE = 'This recording was cut off, probably because SteamVR closed while it was being saved.'
+CUT_OFF_NOTE = CUT_OFF_CAUSE + ' Walkthrough uses the part that is there.'
+# A saved report keeps the fact as "cut_off": true in body_roles.json. Whatever reads the report says it from there.
+CUT_OFF_CARD = 'This recording was cut off. The report uses the part that is there.'
+# Fixed text as well. Said while the report is built, unless the recording itself was cut off: then that is why.
+DRIVER_LOG_NOTE = ('The driver log beside this recording is incomplete. '
+                   'Walkthrough uses the part of it that can be read.')
 EXTENDED_DRIVE = re.compile(r'^\\\\\?\\[a-z]:\\', re.I | re.ASCII)
 VOLUME_ROOT = re.compile(r'^\\\\\?\\Volume\{[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}(?=\\|$)', re.I)
 
@@ -107,6 +117,10 @@ class LHToolError(RuntimeError):
         super().__init__(message)
         # Recovery text is written here, never taken from the tool's logs.
         self.recovery = recovery or f'Replay failed. Check the recording and room map. {TOOL_HELP}'
+
+
+class EmptyReplay(LHToolError):
+    """The replay tool ran to its end, reported no error and placed no device."""
 
 
 class InsufficientSpace(OSError):
@@ -316,7 +330,7 @@ def _lhtool_candidates():
         if candidate.is_file():
             found.append((candidate, False))
     try:
-        downloads = local_path(Path.home() / 'Downloads')
+        downloads = local_path(known_folders.downloads())
     except (OSError, ValueError, RuntimeError):
         downloads = None  # an unusable Downloads folder must not hide an installed tool
     if downloads is not None:
@@ -595,20 +609,16 @@ def estimate_scratch_bytes(seconds: float) -> int:
 def capture_duration(path, cancel=None, cut_off=None):
     """Seconds between the first and the last report. Of a cut-off recording: the last one that is there,
     and cut_off() is called if one was given."""
-    start, end = math.inf, -math.inf
-    reader = open_lhraw(path)
-    for index, event in enumerate(reader):
-        if cancel is not None and index % 4096 == 0:
-            check_cancel(cancel)
-        if event[0] == 'report':
-            timestamp = event[1]
-            start, end = min(start, timestamp), max(end, timestamp)
-    if start == math.inf:
+    # One pass, which also leaves the hash of the capture for the report (see capture_scan).
+    found = scan(path, None if cancel is None else lambda: check_cancel(cancel))
+    if not found.reports:
+        if found.cut_off:
+            raise Unusable(CUT_AT_START)
         raise ValueError('The recording contains no reports. Select a recording with captured tracking data.')
-    duration = end - start
+    duration = found.last - found.first
     if not math.isfinite(duration):
         raise ValueError('The recording timestamps do not give a valid duration.')
-    if reader.cut_off and cut_off is not None:
+    if found.cut_off and cut_off is not None:
         cut_off()
     return duration
 
@@ -1145,7 +1155,7 @@ def preflight(source, scratch, tool, stage, cancel=None, room_override=None, *, 
     """Check the selected copies once and pass the measured duration to the replay."""
     inputs, tool = prepare(source, scratch, tool, stage, cancel, room_override, anonymize=anonymize,
                            remembered=remembered)
-    return inputs, tool, measure(inputs, scratch, stage, cancel)
+    return inputs, tool, measure(inputs, scratch, stage, cancel, lambda: stage(CUT_OFF_NOTE, .06))
 
 
 def prepare(source, scratch, tool, stage, cancel=None, room_override=None, *, anonymize=False, remembered=False):
@@ -1167,6 +1177,10 @@ def prepare(source, scratch, tool, stage, cancel=None, room_override=None, *, an
         origin = 'selected with recording' if paired or room_override else 'beside recording'
         # The file name only: a transcript of a failed check that follows may be pasted somewhere public.
         stage(f'Room map {origin}' if anonymize else f'Room map {origin} ({inputs.room.name})', .02)
+    with inputs.room.open('rb') as stream:
+        # The report reads the replay's copy of the map as plain UTF-8. Find a marked file now, not after the replay.
+        if stream.read(3).startswith((b'\xef\xbb\xbf', b'\xff\xfe', b'\xfe\xff')):
+            raise InputError(MARKED_ROOM)
     try:
         with open_text(inputs.room) as stream:
             if not isinstance(json.load(stream), dict):
@@ -1198,6 +1212,8 @@ def measure(inputs, scratch, stage, cancel, cut_off=None):
     stage('Measuring recording duration', .05)
     try:
         duration = capture_duration(inputs.recording, cancel, cut_off)
+    except Unusable:
+        raise  # says what to do by itself. A fresh export of the same file would not help
     except (ValueError, EOFError) as error:
         raise ValueError(f'{str(error).rstrip(".")}. Export a fresh report including a recording.') from error
     stage(f'Recording duration {duration:.2f} s ({duration / 60:.2f} min)', .06)
@@ -1298,7 +1314,7 @@ def _last_error_event(stdout):
     return last
 
 
-def _failure_message(stderr, stdout, exit_code, keep_scratch, used=None):
+def _failure_message(stderr, stdout, exit_code, keep_scratch, used=None, *, empty=False):
     # Universal newlines handle CR progress updates as well as LF and CRLF.
     # Only classify the diagnostic. Even fragments can contain private data.
     # lhtool may put a routine line on stderr and the real error as an ERR event on stdout, so check both.
@@ -1310,6 +1326,10 @@ def _failure_message(stderr, stdout, exit_code, keep_scratch, used=None):
     phrase = r'(?<![\\/:\w])cannot (?:open|read)(?: (?:the|a|file|for))* capture(?![\\/:\w])'
     if any(re.search(phrase, text) for text in texts):
         message = CAPTURE_MESSAGE
+    elif empty and not exit_code and not texts[1]:
+        # Exit 0 and no error event: the tool did its work. "Stopped with an error (exit 0)" would send
+        # the user after versions when the recording simply holds nothing to place.
+        message = NO_TRACKING_MESSAGE
     else:
         message = (f'lhtool stopped with an error (exit {exit_code}). '
                    'Check the recording, room map and openhouse version.')
@@ -1492,7 +1512,10 @@ def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, pro
         build = lhtool_build(tool)
         # The recovery text is shown in anonymous mode: version only, never the hash or the path.
         used = build.name(anonymize=anonymize) + ('' if anonymize else f' at {tool}')
-        message = _failure_message(stderr, result.stdout, exit_code, keep_scratch, used)
+        empty = not (result.trace.is_file() and result.trace.stat().st_size)
+        message = _failure_message(stderr, result.stdout, exit_code, keep_scratch, used, empty=empty)
+        if message.startswith(NO_TRACKING_MESSAGE):
+            raise EmptyReplay(message, recovery=NO_TRACKING_MESSAGE)
         recovery = None
         if message.startswith(CAPTURE_MESSAGE):
             recovery = (f'Cannot open capture with {build.name(anonymize=True)}. If lhtool is older, '

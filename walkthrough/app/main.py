@@ -95,6 +95,20 @@ SETTINGS_BYTES = 64 * 1024
 ZIP_PICK = ('A bug-report zip prefers an exact build match, then the newest unmodified and then the newest '
             'modified tool at least as new as its recording, then a tool of unknown version, and stops only '
             'if every found tool is older.')
+NO_BUG_REPORTS = ('There is no bug reports folder yet. Choose Save last 5 minutes in the openhouse overlay, '
+                  'then try again.')
+BAD_REFLECTIONS = ('The reflections file is missing or not usable. On the Reflections page, choose another file or '
+                   'choose Remove selected file. Then open the recording again.')
+
+
+def _reflections_usable(path):
+    """True if the 3D room can read this reflections file: an existing JSON object. Read on a worker."""
+    from walkthrough import room3d
+
+    try:
+        return room3d.read_json(Path(path)) is not None
+    except (OSError, ValueError, RecursionError):
+        return False
 
 
 def settings_path():
@@ -134,6 +148,25 @@ def stored_lhtool(value):
     return path if replay._physical_entry(path, stat.S_ISREG) else None
 
 
+PATH_CHOICES = ('scratch', 'reflections', 'catalog')  # remembered as plain text, checked again at every start
+
+
+def stored_path(value):
+    """A remembered folder or file as a local absolute path, or None. Never probes a network path."""
+    from walkthrough import replay
+
+    if not isinstance(value, str) or not 0 < len(value) < 32768 or '\0' in value:
+        return None
+    path = Path(value)
+    try:
+        if not path.is_absolute():
+            return None
+        replay.local_path(path)
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return path
+
+
 def load_settings(path):
     from walkthrough import replay
 
@@ -160,6 +193,10 @@ def save_settings(path, data):
         data.pop('replay_priority', None)
     if not isinstance(data.get('use_saved'), bool):
         data.pop('use_saved', None)
+    for key in PATH_CHOICES:
+        # Kept even while it is missing: a drive that is unplugged today is not a broken choice.
+        if not isinstance(data.get(key), str):
+            data.pop(key, None)
     try:
         payload = json.dumps(data, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
     except (ValueError, RecursionError) as error:
@@ -193,7 +230,7 @@ def update_setting(path, key, value):
 
 class App:
     def __init__(self, reports, scratch, *, anonymize=False, settings=None):
-        from walkthrough import replay
+        from walkthrough import known_folders, replay
         from .live import Overlay
 
         self.anonymize = anonymize
@@ -203,7 +240,7 @@ class App:
         self.storage = None
         self.scratch = scratch
         self.recordings = replay._local_appdata() / 'openhouse' / 'recordings'
-        self.bug_reports = Path.home() / 'Documents' / 'openhouse reports'
+        self.bug_reports = known_folders.documents() / 'openhouse reports'  # where openhouse saves them
         # Only the desktop launch passes a settings file. Smoke runs and tests remember nothing.
         self.settings = settings
         self.replay_priority = 'normal'
@@ -286,6 +323,91 @@ class App:
         self.room_check = None  # hold the queued recording until the user continues
         self.shortcut_confirm = False  # About asks once more before writing to the Start menu
         self.shortcut_note = None
+        self.catalog_folder = None  # the library folder chosen in Compare sessions, if not the default
+        self._missing = {}  # what the start-up message says about each remembered choice that is gone
+        self._restore_paths()
+
+    def _restore_paths(self):
+        """Use the scratch folder, reflections file and library folder chosen in an earlier run, if still there."""
+        from walkthrough import replay
+
+        if self.settings is None:
+            return
+        preferences, missing = load_settings(self.settings), self._missing
+        if (value := preferences.get('scratch')) is not None:
+            folder = stored_path(value)
+            try:
+                folder = replay._scratch_location(folder) if folder is not None and folder.is_dir() else None
+            except (OSError, ValueError, RuntimeError):
+                folder = None
+            if folder is not None:
+                self.scratch = folder
+            else:
+                missing['scratch'] = ('The remembered scratch folder is not available. Temporary files go to the '
+                                      'default folder until you choose another in Replay settings.')
+        if (value := preferences.get('reflections')) is not None:
+            # Kept while its file is missing, so that the Reflections page names it and offers to remove it.
+            self.reflections = stored_path(value)
+            if self.reflections is None:
+                missing['reflections'] = ('The remembered reflections file is not available. '
+                                          'No reflections file is used.')
+            elif not self.reflections.is_file():
+                missing['reflections'] = ('The remembered reflections file is not available. Choose another one or '
+                                          'choose Remove selected file on the Reflections page.')
+        if (value := preferences.get('catalog')) is not None:
+            folder = stored_path(value)
+            if folder is not None and folder.is_dir():
+                self.catalog_folder = folder
+            elif not self.anonymize:  # Compare sessions is not shown while IDs are hidden
+                missing['catalog'] = ('The remembered library folder is not available. Compare sessions shows the '
+                                      'default library until you choose a folder there.')
+        if missing:
+            self.status, self.error = ' '.join(missing.values()), True
+
+    def _chosen(self, key):
+        """The user chose again: take that sentence out of the start-up message, if it still shows."""
+        note = ' '.join(self._missing.values())
+        if self._missing.pop(key, None) and self.status == note:
+            self.status, self.error = ' '.join(self._missing.values()) or 'Ready', bool(self._missing)
+
+    def _remember(self, key, value, what):
+        """Store a chosen path for the next start, or forget it. Only a path on a local disk is stored."""
+        if self.settings is None:
+            return
+        self._chosen(key)
+        if self.anonymize and value is not None:  # a path can hold a name; an entry stored earlier stays as it is
+            self.status, self.error = (f'Using this {what} until Walkthrough closes. '
+                                       'Folders are not remembered while IDs are hidden.'), False
+            return
+        kept = None if value is None or stored_path(str(value)) is None else str(value)
+        try:
+            update_setting(self.settings, key, kept)
+        except OSError as error:
+            safety.record(what, error)
+            self.show_error(f'Could not save the {what}. This choice applies until Walkthrough closes.')
+        else:
+            if value is not None and kept is None:
+                self.status, self.error = (f'Using this {what} until Walkthrough closes. '
+                                           'Only a file or folder on a local disk is remembered.'), False
+
+    @safety.action('picker')
+    def choose_scratch(self, folder):
+        from walkthrough import replay
+
+        self.scratch = replay._scratch_location(folder)
+        self._remember('scratch', self.scratch, 'scratch folder')
+
+    @safety.action('picker')
+    def choose_reflections(self, path):
+        """Use this reflections file for new recordings, or none, and remember that."""
+        self.reflections = path
+        self._remember('reflections', path, 'reflections file')
+
+    @safety.action('sessions')
+    def remember_library(self, folder):
+        """The library folder just chosen in Compare sessions. The default one needs no entry."""
+        self.catalog_folder = None if folder == self.reports / 'catalog' else folder
+        self._remember('catalog', self.catalog_folder, 'library folder')
 
     def show_error(self, message):
         self.status, self.error = message, True
@@ -350,6 +472,13 @@ class App:
             else:
                 self.start_radio_update([Path(path) for path in paths])
         else:
+            from walkthrough import replay
+
+            names = [Path(path).name.lower() for path in paths]
+            if not any(replay._capture_stem(name) is not None or name.endswith('.zip') for name in names):
+                # None of these names can be a recording. Say so here: starting an analysis closes the open report.
+                self.show_error('Select an .lhraw, .lhraw.gz or bug-report .zip.')
+                return
             self.start_recording(paths)
 
     def _start_queued(self):
@@ -395,6 +524,11 @@ class App:
         self.expanded.add('Body')
         self.navigate('Body')
 
+    def show_wireless(self, device):
+        self.expanded.add('Wireless loss')
+        self.navigate('Wireless loss')
+        self.radio_device = self.data.wireless_names.index(device)  # from Home, navigate picks another one
+
     def cleanup_note(self, message):
         from walkthrough import safe_tree
 
@@ -425,7 +559,8 @@ class App:
         self.expanded.clear()
         self.placement_device = None
         lead = data.cards.get('Tracking')
-        self.focus_device = self.map_device = lead.device if lead and lead.device else None
+        # The live log can name a tracker that was off while these minutes were recorded. The maps have no path for it.
+        self.focus_device = self.map_device = lead.device if lead and lead.device in data.body['devices'] else None
         self.focus_time = self.map_moment = lead.moment if lead else None
         self.focus_evidence, self.focus_group = None, 'clips'
         self.map_mode = 0
@@ -534,6 +669,9 @@ class App:
             if (isinstance(recording, Path) and replay._capture_stem(recording.name) is None
                     and recording.suffix.lower() != '.zip'):
                 raise replay.InputError('Select an .lhraw, .lhraw.gz or bug-report .zip.')
+            if reflections is not None and not _reflections_usable(reflections):
+                # Otherwise the whole replay runs first and the 3D room fails at the end, for every recording.
+                return 'error', BAD_REFLECTIONS
 
             if room is not None:
                 # Keep the explicit pair in RunResult.source for later trims and rebuilds.
@@ -605,9 +743,26 @@ class App:
         return bool(self.result and self.result.source and not self.anonymize and not self.result.anonymized
                     and not self.result.synthetic)
 
+    @property
+    def too_few_stations(self):
+        """The sentence to show in place of the moved-station check, or None when the room has enough stations.
+
+        The check lines the stations up against each other and needs three for that. The open report already
+        lists the stations of its room map, so the extra replay is not started just to find that out.
+        """
+        from walkthrough.station_check import FEW_STATIONS
+
+        count = len(self.data.coverage['bases']) if self.data else FEW_STATIONS
+        if count >= FEW_STATIONS:
+            return None
+        return f'This check needs three base stations. The room map of this recording has {count}.'
+
     @safety.action('stations')
     def check_stations(self):
         if self.busy or self.dialog is not None or not self.can_check_stations:
+            return
+        if few := self.too_few_stations:
+            self.status, self.error = few, False
             return
         self._keep_tool_current()
         source, priority, tool = self.result.source, self.replay_priority, self.lhtool
@@ -654,6 +809,9 @@ class App:
 
     def keep_choices(self, last):
         """Carry this run's Replay settings into the view that replaces the last one."""
+        for key in ('scratch', 'reflections'):
+            if getattr(last, key) != getattr(self, key):
+                self._chosen(key)  # chosen in the last view, so this view's start-up message is wrong about it
         for name in ('scratch', 'reflections', 'use_saved', 'replay_priority',
                      'lhtool', 'lhtool_remembered', 'tool_note'):
             setattr(self, name, getattr(last, name))
@@ -703,8 +861,10 @@ class App:
 
     @safety.action('picker')
     def pick_lhtool(self):
+        from walkthrough import known_folders
+
         # Where the README tells players to extract the openhouse release.
-        downloads = Path.home() / 'Downloads'
+        downloads = known_folders.downloads()
         self._pick_file('Choose lhtool.exe', downloads if downloads.is_dir() else Path.home(),
                         ['Replay tool', 'lhtool.exe'], self.choose_lhtool)
 
@@ -851,15 +1011,14 @@ class App:
     @safety.action('picker')
     def pick_reflections(self):
         self._pick_file('Choose reflections file', Path.home(), ['Reflections report', '*.json'],
-                        lambda path: setattr(self, 'reflections', path))
+                        self.choose_reflections)
 
     @safety.action('picker')
     def pick_scratch(self):
-        from walkthrough import replay
         from imgui_bundle import portable_file_dialogs
 
         self.dialog = portable_file_dialogs.select_folder('Choose a local folder for temporary files', str(self.scratch))
-        self.dialog_action = lambda path: setattr(self, 'scratch', replay._scratch_location(path))
+        self.dialog_action = self.choose_scratch
 
     @safety.action('picker')
     def pick_share_folder(self):
@@ -874,6 +1033,15 @@ class App:
             raise FileNotFoundError(f'Folder unavailable: {folder}')
         os.startfile(folder)
 
+    @safety.action('folder')
+    def open_bug_reports(self):
+        """The bug reports folder, or the recordings folder. Neither exists before openhouse has saved something."""
+        folder = next((folder for folder in (self.bug_reports, self.recordings) if folder.is_dir()), None)
+        if folder is None:
+            self.show_error(NO_BUG_REPORTS)
+        else:
+            self.open_folder(folder)
+
     def create_shortcut(self):
         """Add Walkthrough to the user's Start menu Programs folder. Never replaces an existing file."""
         from . import shell
@@ -886,7 +1054,18 @@ class App:
         except (Exception, SystemExit) as error:
             self.shortcut_note = safety.failure('shortcut', error)
         else:
-            self.shortcut_note = 'Added Walkthrough to the Start menu. Pin it from there to keep its icon.'
+            self.shortcut_note = ('Added Walkthrough to the Start menu. Pin it from there to keep its icon. '
+                                  'It starts this copy of Walkthrough, so keep the folder it is in.')
+
+    @safety.action('folder')
+    def open_start_menu(self):
+        """Show where an older Walkthrough shortcut is, so the player can delete it. Walkthrough never does."""
+        from . import shell
+
+        folder = shell.programs_folder()
+        if folder is None:
+            raise FileNotFoundError(shell.NO_FOLDER)
+        self.open_folder(folder)
 
     @safety.action('folder')
     def open_details(self):
@@ -917,7 +1096,11 @@ class App:
     @safety.action('background')
     def poll(self):
         safety.guard(self, 'overlay', self.overlay.poll)
+        waited = self.dialog is not None
         self._poll_dialog()
+        if (waited and self.dialog is None and self.queued is not None and not self.busy and not self.room_check
+                and (self._radio is None or self._radio.loading is None)):
+            self._start_queued()  # a drop that waited for radio history and then for this file dialog
         while True:
             try:
                 event, value = self.events.get_nowait()
@@ -943,7 +1126,11 @@ class App:
 
                 safety.guard(self, 'radio', radio.handle, self, event, value)
                 if event == 'radio_background' and self.queued is not None and not self.busy and not self.room_check:
-                    self._start_queued()
+                    if self.dialog is None:
+                        self._start_queued()
+                    else:
+                        # No job starts beside an open file dialog. The drop waits for it too.
+                        self.status, self.error = 'Close the open file dialog to import the dropped files.', False
                 continue
             if event == 'progress':
                 if not self.cancel.is_set():
@@ -1004,6 +1191,9 @@ class App:
             failure = self.status if self.error else None
             self.draw_notice = None if self.note or self.error else next(iter(self.pending_draw), None)
             notice = self.note or self.pending_draw.get(self.draw_notice)
+            if (notice and event == 'loaded' and self.result and self.result.recording_note
+                    and self._radio is not None and notice == self._radio.error):
+                notice = None  # The cut-off note stays. The Radio history page shows its own failure.
             self.pending_draw.clear()
             if notice and not self.error:
                 self.status, self.error = notice, True
@@ -1056,7 +1246,8 @@ class App:
             warnings.append(self.data.cards['Tracking'].warning)
         if self.result and self.result.room_note and self.tab in (
             'Home', 'Overview', 'Timeline', 'Base stations', 'Base station details', '3D room', 'Reflections',
-            'Body', 'Body map', 'Tracker map', 'Wireless loss', 'Laser timing', 'Driver events', 'Export/Share'
+            'Body', 'Body map', 'Tracker map', 'Wireless loss', 'Laser timing', 'Driver events', 'Export/Share',
+            'Tracker health'
         ):
             from walkthrough.replay import CLIP_ROOM_NOTE
 
@@ -1068,6 +1259,12 @@ class App:
                                 'before judging coverage.')
         status = not warnings or self.busy or self.error or self.status not in (
             'Ready', 'Reports ready', self.result.room_note)
+        if (self.tab == 'Overview' and self.data and self.status == self.result.recording_note and not self.busy
+                and not self.error and self.tab not in self.draw_failures):
+            # Imported only here: a page module that cannot load stops its own page, not the whole window.
+            from .sessions import pending_placements
+
+            status = pending_placements(self)  # The page shows this note itself, except when it asks for a rebuild.
         mark_size = imgui.get_font_size() * 2
         imgui.push_font(title_font)
         title_width = imgui.calc_text_size('Walkthrough').x
@@ -1292,6 +1489,8 @@ class App:
         k = theme.scale()
         font = imgui.get_font_size()
         row, gap = round(27 * k), round(2 * k)
+        # Lower rows where the window is too short for the open list, so it does not have to scroll.
+        row = home.row_height(imgui.get_content_region_avail().y, row, gap, imgui.get_text_line_height())
         width = imgui.get_content_region_avail().x
         gutter = style.window_padding.x - 2
         muted = imgui.IM_COL32(163, 181, 209, 255)
@@ -1345,9 +1544,9 @@ class App:
 
         if self.tab not in ('Home', 'Overview'):
             theme.heading(panels.home.title(self.tab), title_font)
-            if self.tab not in ('Live overlay', 'Radio over time') and self.result is not None and self.result.synthetic:
-                theme.continue_row('Demo recording')
-                imgui.text_colored(theme.ACCENT, 'Demo recording')
+            if (self.tab not in ('Live overlay', 'Radio over time', panels.home.HELP)
+                    and self.result is not None and self.result.synthetic):
+                theme.beside_heading('Demo recording', title_font)
             imgui.spacing()
         if self.tab == 'Replay settings':
             from . import privacy
@@ -1383,7 +1582,9 @@ class App:
             from .home import footer
             footer(self)
         else:
-            warning = self.result is not None and self.status in (self.result.room_note, self.result.recording_note)
+            check = self.station_check
+            warning = (self.result is not None and self.status in (self.result.room_note, self.result.recording_note)
+                       or check is not None and check.warns and self.status == check.summary)
             color = theme.WARN if warning else theme.GOOD
             line = self.status.split('\n')[0]
             if imgui.calc_text_size(line).x > imgui.get_content_region_avail().x and '. ' in line:
@@ -1399,7 +1600,8 @@ class App:
 
         theme.heading('Walkthrough', title_font)
         imgui.text_unformatted('A walkthrough of your openhouse sessions.')
-        imgui.text_unformatted('for openhouse, not affiliated')
+        imgui.text_unformatted('Made for openhouse. Not an official openhouse project.')
+        imgui.text_unformatted(f'Version {safety.version_text()}')
         if imgui.button('Open details folder'):
             self.open_details()
         if shell.available():
@@ -1419,6 +1621,8 @@ class App:
                 imgui.push_text_wrap_pos(imgui.get_font_size() * 24)
                 imgui.text_unformatted(self.shortcut_note)
                 imgui.pop_text_wrap_pos()
+                if self.shortcut_note == shell.EXISTS and imgui.button('Open Start menu folder'):
+                    self.open_start_menu()
 
 
 def _save_frame(path, width, height):

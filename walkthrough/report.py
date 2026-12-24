@@ -58,6 +58,27 @@ def load_optional(folder, stem):
     return check_report(json.loads(path.read_bytes())) if path.is_file() else None
 
 
+def shared_session(session):
+    """The session ID of an anonymized copy.
+
+    One way: the shared ID does not give the private one, so a shared report no longer carries the ID that
+    the private report shows. Fixed, so the same inputs still build the same shared report. Whoever holds
+    the private report can still match the two by the tracked positions themselves.
+    """
+    return hashlib.sha256(f'walkthrough shared copy\0{session}'.encode()).hexdigest()[:16]
+
+
+def same_session(a, b):
+    """Whether two report files come from the same tracked positions, also when one is the shared copy."""
+    def shared(data):
+        session = data.get('session_id')
+        return session if data.get('anonymized') is True or not isinstance(session, str) else shared_session(session)
+
+    first, second = a.get('session_id'), b.get('session_id')
+    # Shared copies made before they had their own ID carry the private one.
+    return bool(first) and bool(second) and (first == second or shared(a) == shared(b))
+
+
 def load_timeline(folder):
     return load_optional(folder, 'timeline')
 
@@ -80,7 +101,7 @@ def validated_reports(folder, *, pages=()):
         raise OldReport()
     checked = [*reports, *(data for data in extras.values() if data is not None)]
     if len({(data.get('session_id'), data.get('run_id'), data.get('recording')) for data in checked}) != 1:
-        if (len({data.get('session_id') for data in checked}) == 1
+        if (all(same_session(checked[0], data) for data in checked)
                 and len({data.get('anonymized') is True for data in checked}) != 1):
             raise OldReport(MIXED_COPY)
         raise OldReport(OTHER_SESSIONS)
@@ -221,12 +242,17 @@ def fmt(x, places=2):
     return '—' if x is None else f'{x:,.{places}f}'
 
 
+def station_name(text):
+    """Name base stations by channel as people read it: "Base station 9". Report data keeps its label "Base ch 9"."""
+    return re.sub(r'\bBase ch (?=\d)', 'Base station ', text)
+
+
 def table(head, rows, anchor=None):
     header = ''.join(f'<th scope="col">{escape(str(h))}</th>' for h in head)
     parts = []
     for i, row in enumerate(rows):
         marker = f' id="{escape(anchor)}-{i}"' if anchor else ''
-        parts.append(f'<tr{marker}>' + ''.join(f'<td>{escape(str(v))}</td>' for v in row) + '</tr>')
+        parts.append(f'<tr{marker}>' + ''.join(f'<td>{escape(station_name(str(v)))}</td>' for v in row) + '</tr>')
     body = ''.join(parts)
     return f'<div class="scroll"><table><thead><tr>{header}</tr></thead><tbody>{body}</tbody></table></div>'
 
@@ -265,8 +291,12 @@ def map_svg(series, markers, labels, flip_y=False, *, spots=()):
                          f'width="{side:.1f}" height="{side:.1f}" opacity="{opacity:.2f}">'
                          f'<title>{escape(description)}</title></rect>')
     for x, y, label in markers:
-        parts.append(f'<circle class="base" cx="{px(x):.1f}" cy="{py(y):.1f}" r="5">'
-                     f'<title>{escape(label)}</title></circle><text class="base-label" x="{px(x)+8:.1f}" '
+        label = station_name(label)
+        # To the right of its dot. To the left where it would leave the picture (about 7 px a letter) and has more room.
+        at, left = px(x), px(x) + 8 + 7.2 * len(label) > width + 90 and px(x) > width / 2 + 45
+        anchor = f'x="{at-8:.1f}" text-anchor="end"' if left else f'x="{at+8:.1f}"'
+        parts.append(f'<circle class="base" cx="{at:.1f}" cy="{py(y):.1f}" r="5">'
+                     f'<title>{escape(label)}</title></circle><text class="base-label" {anchor} '
                      f'y="{py(y)-7:.1f}">{escape(label)}</text>')
     for i, x, y, label, old in spots:
         cx, cy = px(x), py(y)

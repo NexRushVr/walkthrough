@@ -14,7 +14,7 @@ import time
 from uuid import uuid4
 import zipfile
 
-from . import anonymize, extract, inventory, recording, replay, report, saved, verdicts
+from . import anonymize, capture_scan, extract, inventory, replay, report, saved, verdicts
 from .body_roles import ROLES
 from .safe_tree import TemporaryFolder
 
@@ -110,22 +110,14 @@ def inspect(source, room=None, cancel=None):
             inputs = None
         path = inputs.recording if inputs else source
         before = path.stat()
-        start, last_bin = None, 0
-        names = {}
-        for i, (kind, value, *_) in enumerate(recording.open_lhraw(path)):
-            if cancel and i % 4096 == 0:
-                replay.check_cancel(cancel)
-            if kind == 'endpoint' and value.serial:
-                names.setdefault(value.serial, None)
-            if kind == 'report' and value > 0:
-                # Match the report's first positive timestamp and inclusive final bin.
-                if start is None:
-                    start = value
-                last_bin = max(last_bin, int((value - start) / extract.BIN))
-        if start is None:
+        # One pass gives the device names, the times and the hash of the file.
+        found = capture_scan.scan(path, (lambda: replay.check_cancel(cancel)) if cancel else None)
+        if found.start is None:
             raise replay.InputError('No usable recording timestamps. Choose a finished recording.')
-        duration = (last_bin + 1) * extract.BIN
-        digest = extract.sha256(path)
+        # Match the report's first positive timestamp and inclusive final bin.
+        duration = (max(0, int((found.last_positive - found.start) / extract.BIN)) + 1) * extract.BIN
+        names = dict.fromkeys(found.serials)
+        digest = found.sha256
         after = path.stat()
         if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
             raise replay.InputError('The recording changed. Wait for it to close and try again.')
@@ -296,6 +288,12 @@ def check_location(folder, *, forbid_catalog=False):
         directory = pending.pop()
         pending.extend(check_contents(directory, descend=True, forbid_catalog=forbid_catalog))
     return folder
+
+
+def check_library(folder):
+    """A folder typed after --catalog must hold a library. Without one the run would quietly apply nothing."""
+    if not (Path(folder) / 'sessions.json').is_file():
+        raise replay.InputError('No private library in that folder. Check the path given with --catalog.')
 
 
 def existing(path):
@@ -616,8 +614,16 @@ def linked_report(key, item):
     return None
 
 
-def copy_status(key, entry, cancel=None):
-    """Count distinct physical copies with matching recording bytes."""
+QUIET_NS = 120 * 10**9  # a file changed in the last two minutes may still be written: never remember its hash
+
+
+def copy_status(key, entry, cancel=None, known=None):
+    """Count distinct physical copies with matching recording bytes.
+
+    Every source is hashed on every call. A caller that asks again and again, like the app's library page, can
+    pass one dict as known: the hash of a file is then remembered for as long as its place, size and
+    modified time stay the same, and the file was not changed in the last two minutes. Only pass it for
+    showing the list. What is exported or compared is always read again."""
     verified, stale = set(), []
     for path in sorted({Path(item['source']) for item in entry['copies']}):
         replay.check_cancel(cancel)
@@ -626,12 +632,20 @@ def copy_status(key, entry, cancel=None):
                 file_id = inventory.identity(path)
                 if file_id in verified:
                     continue
-                if path.suffix.lower() == '.zip':
+                info = path.stat()
+                mark = str(path), replay.file_signature(info)
+                if known is not None and mark in known:
+                    digest = known[mark]
+                elif path.suffix.lower() == '.zip':
                     digest = inventory.member_hash(path, cancel)
                 elif replay._capture_stem(path.name):
                     digest = extract.sha256(path, cancel)
                 else:
                     digest = None
+                if (known is not None and digest and mark not in known
+                        and time.time_ns() - info.st_mtime_ns > QUIET_NS
+                        and replay.file_signature(path.stat()) == mark[1]):
+                    known[mark] = digest
                 if digest == key:
                     verified.add(file_id)
                     continue
@@ -641,18 +655,27 @@ def copy_status(key, entry, cancel=None):
     return len(verified), stale
 
 
-def status(key, entry, cancel=None, *, on_report=None):
-    count, stale = copy_status(key, entry, cancel)
+def status(key, entry, cancel=None, *, on_report=None, known=None):
+    """Check the copies and linked reports of one recording. cut_off is only there, and true, when a
+    verified report says the recording was cut off: the library file itself does not store it.
+    known: see copy_status."""
+    count, stale = copy_status(key, entry, cancel, known)
     reports = {}
+    cut = False
     for item in entry['copies']:
         if 'report' in item:
             replay.check_cancel(cancel)
             linked = linked_report(key, item)
             reports[item['report']] = linked is not None
-            if linked is not None and on_report:
-                on_report(item['report'], linked)
-    return dict(copies=count, stale_sources=stale,
-                unverifiable_reports=[path for path, valid in reports.items() if not valid])
+            if linked is not None:
+                cut = cut or linked[0].get('cut_off') is True
+                if on_report:
+                    on_report(item['report'], linked)
+    state = dict(copies=count, stale_sources=stale,
+                 unverifiable_reports=[path for path, valid in reports.items() if not valid])
+    if cut:
+        state['cut_off'] = True
+    return state
 
 
 def warning(state):
@@ -678,6 +701,8 @@ def summary(entries, first=1):
                    map_invalid=invalid_map(entry), reports=len({c['report'] for c in entry['copies'] if 'report' in c}))
         if message := warning(state):
             row['warning'] = message
+        if state.get('cut_off'):
+            row['cut_off'] = True
         if row['map_invalid']:
             row['map_invalid_reason'] = map_reason(entry)
         row['map_sources'] = sorted({item['map_source'] for item in entry['copies']
@@ -716,8 +741,11 @@ def run(args):
             print('WARNING: this recording has an invalid room map on file.', map_reason(entry))
         if any(item['map_source'] == 'missing' for item in entry['copies']):
             print('A copy lacks a matching room map. Supply one before replay.')
-        if message := warning(status(key, entry)):
+        state = status(key, entry)
+        if message := warning(state):
             print(message)
+        if state.get('cut_off'):
+            print(replay.CUT_OFF_CARD)
     elif args.operation == 'unlink':
         key, entry = unlink(folder, args.hash, args.report)
         print('Removed report link from catalog.')
@@ -746,7 +774,10 @@ def run(args):
                 flags = ' MAP MISMATCH' if entry['map_mismatch'] else ''
                 if invalid_map(entry):
                     flags += ' INVALID MAP'
-                if message := warning(status(key, entry)):
+                state = status(key, entry)
+                if state.get('cut_off'):
+                    flags += ' CUT OFF'
+                if message := warning(state):
                     flags += ' ' + message
                 links = ', '.join(c['report'] for c in entry['copies'] if 'report' in c)
                 print(f"{key[:12]}  {stamp:19} {entry['duration_s']:8.2f}  {len(entry['devices']):7}  "

@@ -1,4 +1,4 @@
-"""Display rules use structured report data, never symptom wording or live logs."""
+"""Display rules use structured report data, never symptom wording. Live-log rules: test_log_stretch.py."""
 
 import pytest
 

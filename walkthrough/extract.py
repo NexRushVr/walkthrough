@@ -5,6 +5,7 @@ import bisect
 import collections
 from collections import defaultdict
 from contextlib import contextmanager
+import gzip
 import hashlib
 import json
 import math
@@ -12,10 +13,11 @@ from pathlib import Path
 import signal
 import sys
 import threading
+import zlib
 
 import numpy as np
 
-from . import gaps, light_planes, recording as lhraw
+from . import capture_scan, gaps, light_planes, recording as lhraw, room_origin
 from .report import lower_priority, quat_to_matrix
 from .replay import ReplayResult, check_cancel, open_text
 
@@ -409,6 +411,8 @@ class AnalysisSink(lhraw.Sink):
     def on_lh2_sensor(self, serial, ep, host, t, channel, sensor):
         raw = self.planes.get((serial, channel))
         if raw is not None:
+            # The plane check joins repeated hits to the replayed pose of this 0.1 s bin.
+            raw.phases.now = self.report_bin if self.t0 is not None and host >= self.t0 else -1
             raw.hit(t, sensor, self.report_bin // 10)
         sw = self.optical.get(serial, {}).get(channel)
         if sw is not None and host >= self.t0:
@@ -468,17 +472,26 @@ def station_id(value):
 
 
 def select_room(room_map, events):
-    """Use the stations heard during replay, then the paired stations, in both reports and video."""
+    """The room the replay says it tracked in. An older lhtool does not say: then the room with the most stations
+    heard during replay, then the paired stations. The same choice in both reports and video."""
     rooms = [room for room in room_map.get('rooms', []) if room.get('bases')]
     if not rooms:
         raise ValueError('No solved room in the recording. Include its matching room map.')
     channels = {}
+    told = None
     for line in events:
         if '"channel"' in line and '"base"' in line:
             event = json.loads(line)
             channel = CHANNEL_NAMES.get(str(event.get('channel')).strip().lower())
             if channel and event.get('base') is not None:
                 channels[station_id(event['base'])] = channel
+        elif '"event"' in line and ' room ' in line:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue  # a message that cannot be read names no room
+            text = event.get('event') if isinstance(event, dict) else None
+            told = isinstance(text, str) and room_origin.named_room(text) or told
     known = {station_id(b['serial']) for b in room_map.get('bluetooth', [])}
 
     def score(room):
@@ -494,6 +507,10 @@ def select_room(room_map, events):
     # same stations, so name the tied layouts: two recordings with the same ones make the same choice.
     tied = {json.dumps(sorted(layout(other).items())) for other in rooms if score(other)[:2] == score(room)[:2]}
     ambiguous = hashlib.sha256('\n'.join(sorted(tied)).encode()).hexdigest() if len(tied) > 1 else None
+    # The count above can prefer a large old room over the small one in use. The replay's last word decides.
+    named = [other for other in rooms if told is not None and str(other.get('id')) == told]
+    if named:
+        room = max(named, key=score)
     return room, channels, known, ambiguous
 
 
@@ -563,16 +580,22 @@ def sha256(path, cancel=None):
 
 
 def recording_content(path, digest, cancel=None):
-    """Match the same recording across gzip wrappers, including compressed .lhraw members."""
+    """Match the same recording across gzip wrappers, including compressed .lhraw members.
+    digest is the hash of the file. The scan that measured the recording has the answer for it already."""
+    if (known := capture_scan.content_of(digest)) is not None:
+        return known
     with path.open('rb') as stream:
         if stream.read(2) != b'\x1f\x8b':
             return digest
         stream.seek(0)
         h = hashlib.sha256()
-        with lhraw.inflated(stream) as capture:  # of a cut-off recording: the bytes before the cut
-            for chunk in iter(lambda: capture.read(1 << 20), b''):
-                check_cancel(cancel)
-                h.update(chunk)
+        try:
+            with lhraw.inflated(stream) as capture:  # of a cut-off recording: the bytes before the cut
+                for chunk in iter(lambda: capture.read(1 << 20), b''):
+                    check_cancel(cancel)
+                    h.update(chunk)
+        except (EOFError, gzip.BadGzipFile, zlib.error) as error:
+            raise lhraw._refused(error) from error  # as the record reader says it
         return h.hexdigest()
 
 
@@ -732,16 +755,18 @@ def build_cache(recording, replay_result, out, wait=None, *, cancel=None, decode
     changes = []
     pos, quat, kind = read_poses(trace, sink.t0, devices, n, changes=changes, cancel=cancel)
     metadata = []
-    points, normals = [], []
+    points, normals, sensor_ids = [], [], []
     for i, d in enumerate(devices):
         check_cancel(cancel)
         cfg = sink.cfg.get(d, '{}')
         fields = model_fields(cfg)
         fields['endpoints'] = sorted(sink.device_endpoints[d])
         try:
-            p, normal, _, _ = imu_frame_model(cfg)
+            p, normal, ids, _ = imu_frame_model(cfg)
         except (KeyError, ValueError):
             p = normal = np.empty((0, 3))
+            ids = []
+        sensor_ids.append(ids)
         points.append(p)
         normals.append(normal)
         stream = sink.streams.pop(d, Stream())
@@ -776,7 +801,8 @@ def build_cache(recording, replay_result, out, wait=None, *, cancel=None, decode
             'channels': channels, 'documented_floor_y_m': floor, 'inputs': inputs}
     if sink.cut_off:
         info['cut_off'] = True  # kept with a saved analysis, which is opened without reading the recording again
-    planes = light_planes.summarize(sink.planes, dict(zip(channels, bases)))
+    planes = light_planes.summarize(sink.planes, dict(zip(channels, bases)), light_planes.Geometry(
+        replay_result.roommap, stations, channels, devices, points, sensor_ids, pos, quat, kind))
     # Same sweep assignment and whole-session verdict as before. Keep the
     # per-second counts for locating activity on confirmed split pairs only.
     split_counts = []

@@ -30,6 +30,11 @@ def _location(label, path, stale):
         imgui.tree_pop()
 
 
+# Hashes of library sources that have not changed since they were read, kept while the app runs. Without it
+# every refresh and every save read every recording of the library again, about a second per gigabyte.
+_HASHED = {}
+
+
 class Sessions:
     def __init__(self, folder):
         self.folder = folder
@@ -54,6 +59,7 @@ class Sessions:
         self.edit_device = self.edit_role = 0
         self.edit_result = None
         self.priority = {}
+        self.picked = False  # chosen in the folder dialog and not yet remembered
 
     def refresh(self, folder=None):
         # Publish a complete snapshot. A bad entry must not leave half a catalog in details().
@@ -67,7 +73,8 @@ class Sessions:
         self.confirmed[path] = {name for name, row in body['devices'].items() if row.get('confirmed_role')}
         tracking = verdicts.tracking(driver.get('replay'), activity=radio)
         self.priority[path] = tracking.device
-        self.badges[path] = (tracking.rating, verdicts.wireless(radio).rating)
+        # The rating Home shows, which also covers long losses outside the recording.
+        self.badges[path] = (verdicts.overview(body, driver, radio, None).rating, verdicts.wireless(radio).rating)
 
     def _read(self, progress=None, cancel=None, preferred=None):
         self.entries = catalog.read(self.folder)
@@ -75,7 +82,7 @@ class Sessions:
             replay.check_cancel(cancel)
             if progress:
                 progress('Verifying catalog links', .1 + .8 * index / len(self.entries))
-            self.states[key] = state = catalog.status(key, entry, cancel, on_report=self._remember)
+            self.states[key] = state = catalog.status(key, entry, cancel, on_report=self._remember, known=_HASHED)
             for item in entry['copies']:
                 path = item.get('report')
                 if path and path not in state['unverifiable_reports']:
@@ -232,6 +239,9 @@ class Sessions:
 
     def choose_device(self, app, side):
         label = 'AB'[side]
+        # ImGui moves the second heading down to the text line that the first column ended on, which is lower after a
+        # list. Both headings use that line, so they match.
+        imgui.align_text_to_frame_padding()
         tips.colored(theme.ACCENT, ('Before', 'After')[side])
         changed, index = tips.combo('Report ' + label, self.reports[side], self.link_labels)
         if changed:
@@ -335,6 +345,7 @@ class Sessions:
                 for col, (key, index) in enumerate(self.cards[start:start + columns]):
                     entry = self.entries[key]
                     warning = entry['map_mismatch'] or catalog.invalid_map(entry)
+                    cut = bool(self.states.get(key, {}).get('cut_off'))
                     title = self.link_labels[index] if index is not None else self._title(key, index)
                     wrap = (space + col) // columns - padding
                     height = imgui.calc_text_size(title, wrap_width=wrap).y
@@ -342,7 +353,7 @@ class Sessions:
                     if index is not None:
                         self._linked[index] = start + col
                     side = self.reports.index(index) if index in self.reports else None
-                    row.append((height, warning, ratings, side))
+                    row.append((height, warning, cut, ratings, side))
                 kind = tuple(row)
                 if self._runs and self._runs[-1][0] == kind:
                     self._runs[-1][2] += 1
@@ -422,6 +433,8 @@ class Sessions:
         entry = self.entries[key]
         if entry['map_mismatch'] or catalog.invalid_map(entry):
             tips.colored(theme.WARN, 'Check the room map in recording details.')
+        if self.states.get(key, {}).get('cut_off'):
+            tips.colored(theme.WARN, replay.CUT_OFF_CARD)
         if index is None:
             tips.text('No verified report. Open this recording and add it again.')
             return
@@ -494,11 +507,15 @@ def handle(app, event, value):
         panel.notice = None
         message = 'Not comparable yet' if panel.summary['caveats'] else 'Comparison ready'
     app.status, app.fraction, app.error = message, 1., False
+    if event == 'sessions_loaded' and value.picked:
+        value.picked = False
+        app.remember_library(value.folder)  # Read without a problem, so the next start opens it. May replace the status.
 
 
 @safety.action('sessions')
 def _refresh(app, folder=None):
     fresh = Sessions(folder or app.sessions.folder)
+    fresh.picked = folder is not None
 
     def read(progress, cancel):
         progress('Reading catalog', .08)
@@ -517,7 +534,7 @@ def _pick_catalog(app):
 
 def _panel(app):
     if app.sessions is None:
-        app.sessions = Sessions(app.reports / 'catalog')
+        app.sessions = Sessions(app.catalog_folder or app.reports / 'catalog')
     return app.sessions
 
 

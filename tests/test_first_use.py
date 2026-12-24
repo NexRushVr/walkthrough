@@ -11,7 +11,6 @@ from imgui_bundle import imgui
 from test_app_safety import frames, press
 from walkthrough import verdicts
 from walkthrough.app import home
-from walkthrough.app.demo import make_result
 from walkthrough.app.main import App
 
 
@@ -24,8 +23,8 @@ def screen(app, *args):
 
 
 @pytest.fixture(scope='module')
-def demo(tmp_path_factory):
-    return make_result(tmp_path_factory.mktemp('demo'))
+def demo(tmp_path_factory, demo_copy):
+    return demo_copy(tmp_path_factory.mktemp('demo') / 'synthetic-report')
 
 
 @pytest.fixture
@@ -218,7 +217,8 @@ def test_outdated_placements(app, demo, widgets, monkeypatch):
         assert any('also has this placement' in s for s in widgets)
 
 
-@pytest.mark.parametrize('tab', ['Overview', 'Driver events', 'Laser timing', 'Body map', 'Tracker map'])
+@pytest.mark.parametrize('tab', ['Overview', 'Driver events', 'Laser timing', 'Body map', 'Tracker map',
+                                 'Tracker health'])
 def test_stale_placement_pages(app, demo, widgets, monkeypatch, tab):
     from pathlib import Path
     from walkthrough.app import sessions, tips
@@ -255,7 +255,7 @@ def test_room_warning_survives_updates(app, demo, widgets):
     assert app.status == app.result.room_note
     app.status = 'Cancelled'
     with screen(app, (1280, 720), 1.5) as render:
-        for tab in ('Home', 'Overview', 'Timeline', 'Body', 'Body map', 'Tracker map',
+        for tab in ('Home', 'Overview', 'Timeline', 'Body', 'Body map', 'Tracker map', 'Tracker health',
                     'Base stations', 'Base station details', '3D room', 'Reflections'):
             app.navigate(tab)
             widgets.clear()

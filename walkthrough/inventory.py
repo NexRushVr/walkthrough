@@ -20,6 +20,23 @@ MARKER = '.walkthrough-scratch'
 MANIFEST = 'walkthrough-scratch.json'
 SCRATCH_MARKERS = {MARKER, MANIFEST}
 STAMP = b'walkthrough.scratch v1\n'
+LINKED = 'Choose a local folder without symlinks or junctions.'
+MISSING = 'Folder not found. Choose an existing local folder.'
+NOT_A_FOLDER = 'That is a file. Choose the folder that holds it.'
+
+
+def _unusable(root):
+    """Why a folder cannot be listed. A link on the way keeps its own message, whatever lies behind it."""
+    for part in (*reversed(root.parents), root):
+        try:
+            info = part.lstat()
+        except OSError:
+            return MISSING
+        if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return LINKED
+        if stat.S_ISREG(info.st_mode):
+            return NOT_A_FOLDER
+    return LINKED
 
 
 def files(roots):
@@ -29,7 +46,7 @@ def files(roots):
         if replay._remote_drive(root):
             raise replay.InputError('Choose a local disk folder.')
         if any(not replay._physical_entry(p, stat.S_ISDIR) for p in (*reversed(root.parents), root)):
-            raise replay.InputError('Choose a local folder without symlinks or junctions.')
+            raise replay.InputError(_unusable(root))
         pending = [replay.local_path(root)]
         while pending:
             folder = pending.pop()
@@ -208,16 +225,32 @@ def verified_replay(root, digests):
 
 
 def identity(path):
-    info = path.stat()
+    try:
+        info = path.stat()
+    except OSError:  # gone since it was listed
+        return path
     return (info.st_dev, info.st_ino) if info.st_ino else path
 
 
-def inventory(roots):
+def listing(roots):
+    """Every file with its size and write time. Reads no file, so a kept inventory is checked quickly."""
+    rows = []
+    for path, size in files(roots):
+        try:
+            rows.append((path, size, path.stat().st_mtime_ns))
+        except OSError:
+            rows.append((path, size, None))
+    return rows
+
+
+def inventory(roots, cancel=None):
+    """Hash every file below the roots. A cancel callback stops the pass between and inside files."""
     rows = []
     candidates = defaultdict(dict)
     scratch = set()
     digests = {}
     for path, size in files(roots):
+        replay.check_cancel(cancel)
         name = path.name.lower()
         if name in SCRATCH_MARKERS:
             scratch.add(path.parent)
@@ -227,7 +260,7 @@ def inventory(roots):
         recording = None
         kind = 'unknown / keep'
         try:
-            digest = extract.sha256(path)
+            digest = extract.sha256(path, cancel) if cancel is not None else extract.sha256(path)
         except OSError:
             # An unreadable file cannot prove a match or complete a report set.
             rows.append((path, kind, size, None, None))
@@ -236,7 +269,7 @@ def inventory(roots):
         if replay._capture_stem(name):
             kind = 'original recording'
         elif path.suffix.lower() == '.zip':
-            recording = member_hash(path)
+            recording = member_hash(path, cancel)
             if recording:
                 kind = 'original report zip'
         elif path.name in DATA or path.name in PAGES:

@@ -30,8 +30,6 @@ def app(tmp_path, monkeypatch):
     for key in ('LOCALAPPDATA', 'APPDATA', 'LH_STEAM_CONFIG_DIR'):
         (tmp_path / key).mkdir()
         monkeypatch.setenv(key, str(tmp_path / key))
-    monkeypatch.setenv('WALKTHROUGH_LIVE_PORT', '8798')
-    monkeypatch.setenv('LH_TELEMETRY_PORT', '37968')
     monkeypatch.setattr(replay, '_vrserver_running', lambda: False)
     controller = App(tmp_path / 'reports', tmp_path)
     try:
@@ -44,7 +42,7 @@ def app(tmp_path, monkeypatch):
 
 
 def wait(app, ready=None):
-    deadline = monotonic() + 20
+    deadline = monotonic() + 60  # it ends as soon as the condition holds; a busy PC has needed more than 20 s
     while True:
         app.poll()
         if (ready and ready()) or (ready is None and not app.busy):
@@ -54,6 +52,8 @@ def wait(app, ready=None):
 
 
 _button = imgui.button  # tests replace imgui.button
+# A fresh interpreter that imports the whole app. On a busy PC that alone has taken more than 15 s.
+CHILD_TIMEOUT = 60
 
 
 @contextmanager
@@ -110,9 +110,10 @@ def press(render, *labels):
 
 @pytest.mark.parametrize('size', [(1200, 735), (820, 500)])
 @pytest.mark.parametrize('scale', [1, 2])
-def test_every_tab_in_every_state(app, tmp_path, monkeypatch, size, scale):
+def test_every_tab_in_every_state(app, tmp_path, monkeypatch, size, scale, demo_run_copy):
+    # The tabs are the subject here. test_demo covers making the demo report.
     release = Event()
-    run = demo.run
+    run = demo_run_copy
 
     def pending(*args, **kwargs):
         assert release.wait(15)
@@ -192,7 +193,7 @@ def test_bad_inputs_leave_controls_usable(app, tmp_path, monkeypatch, case, anon
         wait(app)
     assert app.error and app.status and 'private-name' not in app.status
     assert not app.busy and app.fraction == 0
-    assert (safety.folder() / 'errors.log').is_file()
+    assert (safety.folder() / 'details.log').is_file()
     expected = {'no tool': 'lhtool.exe', 'not a zip': 'read the bug-report zip', 'unreadable': 'folder'}
     assert expected.get(case, 'no recording') in app.status
     with frames(app) as render:
@@ -209,7 +210,7 @@ def broken(*args, **kwargs):
 
 
 def details():
-    return (safety.folder() / 'errors.log').read_text(encoding='utf-8')
+    return (safety.folder() / 'details.log').read_text(encoding='utf-8')
 
 
 def test_tab_recovers_nested_stacks_pauses_and_retries(app, monkeypatch):
@@ -254,6 +255,22 @@ def test_tab_recovers_nested_stacks_pauses_and_retries(app, monkeypatch):
         press(render, 'Retry')
         render()
         assert not app.draw_failures and not app.error
+
+
+def test_pages_that_cannot_load_leave_the_sidebar_and_the_details(app, monkeypatch):
+    """The window itself needs none of the page modules, so a broken install still shows what went wrong."""
+    from walkthrough import app as package
+
+    monkeypatch.delattr(package, 'sessions', raising=False)
+    monkeypatch.setitem(sys.modules, 'walkthrough.app.sessions', None)  # its import fails
+    buttons, button = [], imgui.button
+    monkeypatch.setattr(imgui, 'button', lambda label, *args: (buttons.append(label), button(label, *args))[1])
+    with frames(app) as render:
+        for _ in range(3):
+            buttons.clear()
+            render()
+    assert app.draw_failures == {'Home': 2} and app.status == safety.MESSAGES['tab']
+    assert {'About', 'Retry', 'Details'} <= set(buttons)
 
 
 @pytest.mark.parametrize('area', ['sidebar', 'status', 'about'])
@@ -375,14 +392,21 @@ def test_failed_job_and_drop_do_not_disclose_error(app, monkeypatch, anonymous):
         progress('Processing', .7)
         broken()
 
-    app._start(fail, sharing=True, area='share')
-    wait(app)
-    assert (app.status, app.fraction, app.error) == (safety.MESSAGES['share'], 0, True)
-    log = details()
-    assert 'Traceback' in log and safety.VERSION in log and 'RuntimeError: ' + SECRET in log
     monkeypatch.setattr(app, 'start_recording', broken)
-    app.drop(['example.zip'])
-    assert app.status == safety.MESSAGES['drop']
+    hooks = safety.Hooks()  # as in the real app: the log follows its hide switch
+    hooks.app = app
+    with hooks.installed():
+        app._start(fail, sharing=True, area='share')
+        wait(app)
+        assert (app.status, app.fraction, app.error) == (safety.MESSAGES['share'], 0, True)
+        app.drop(['example.zip'])
+        assert app.status == safety.MESSAGES['drop']
+    log = details()
+    assert log.count('Traceback') == 2 and safety.VERSION in log and 'in broken' in log
+    if anonymous:
+        assert SECRET not in log and log.count('builtins.RuntimeError\n') == 2
+    else:
+        assert log.count('RuntimeError: ' + SECRET) == 2
 
 
 def test_log_limits_and_unavailable_disk(app, monkeypatch):
@@ -530,7 +554,7 @@ def test_fatal_falls_back_while_writer_is_stalled_in_folder(app, monkeypatch):
         return folder()
 
     def box():
-        fallback = folder() / 'errors-fatal.log'
+        fallback = folder() / 'details-fatal.log'
         boxes.append((fallback.read_text(encoding='utf-8'), app.cancel.is_set()))
 
     monkeypatch.setattr(safety, 'folder', stalled)
@@ -578,7 +602,7 @@ assert 'walkthrough.replay' not in sys.modules
 assert 'walkthrough.app.live' not in sys.modules
 
 def box():
-    log = (safety.folder() / 'errors.log').read_text(encoding='utf-8')
+    log = (safety.folder() / 'details.log').read_text(encoding='utf-8')
     cause = sys.argv[1] or 'loop failed'
     assert cause in log
     print('record', 'box', flush=True)
@@ -606,7 +630,7 @@ desktop._run_window = window
 raise SystemExit(main([]))
 '''
     result = subprocess.run([sys.executable, '-B', '-c', program, missing],
-                            capture_output=True, text=True, timeout=15, creationflags=replay.NO_WINDOW)
+                            capture_output=True, text=True, timeout=CHILD_TIMEOUT, creationflags=replay.NO_WINDOW)
     assert result.returncode == 1, result.stderr
     assert result.stdout.split() == (['record', 'box'] if missing else ['record', 'box', 'join']), result.stderr
     assert details().count('startup or window loop') == 1
@@ -632,7 +656,7 @@ blocked = Event()
 popen = subprocess.Popen
 def launch(command, **kwargs):
     assert kwargs['creationflags'] & replay.NO_WINDOW
-    child = popen([sys.executable, '-B', '-c', 'import time; time.sleep(30)'], **kwargs)
+    child = popen([sys.executable, '-B', '-c', 'import time; time.sleep(120)'], **kwargs)
     children.append(child)
     if len(children) == 2:
         started.set()
@@ -643,7 +667,7 @@ def window(app):
         Thread(target=share._render_pngs, args=('edge', root, root, progress, cancel), daemon=True).start()
         replay._run_session(['replay'], root, os.environ, root / 'stdout', root / 'stderr', cancel)
     app._start(work)
-    assert started.wait(5)
+    assert started.wait(30)
     exit_process = os._exit
     def exit_after_join(code):
         assert app.cancel.is_set() and all(child.poll() is None for child in children)
@@ -653,7 +677,7 @@ def window(app):
     raise RuntimeError('fatal with children')
 
 def box():
-    assert 'fatal with children' in (safety.folder() / 'errors.log').read_text(encoding='utf-8')
+    assert 'fatal with children' in (safety.folder() / 'details.log').read_text(encoding='utf-8')
     assert len(children) == 2 and all(child.poll() is None for child in children)
     print('logged', 'box', *(child.pid for child in children), flush=True)
 
@@ -668,7 +692,7 @@ desktop._run_window = window
 raise SystemExit(desktop.main([]))
 '''
     result = subprocess.run([sys.executable, '-B', '-c', program, str(tmp_path)],
-                            capture_output=True, text=True, timeout=15, creationflags=replay.NO_WINDOW)
+                            capture_output=True, text=True, timeout=CHILD_TIMEOUT, creationflags=replay.NO_WINDOW)
     assert result.returncode == 1, result.stderr
     logged, box, first, second, forced = result.stdout.split()
     assert (logged, box, forced) == ('logged', 'box', 'forced') and first != second
@@ -762,13 +786,13 @@ def test_interrupted_comparison_never_exposes_first_file(app, monkeypatch, close
 
 
 @pytest.mark.parametrize('share_bundle', [False, True])
-def test_cancel_inside_final_report_copy_does_not_publish(app, tmp_path, monkeypatch, share_bundle):
+def test_cancel_inside_final_report_copy_does_not_publish(app, tmp_path, monkeypatch, share_bundle, demo_copy):
     from walkthrough import cli
     from walkthrough.app import share
 
     started, release = Event(), Event()
     if share_bundle:
-        app.load(demo.run(tmp_path / 'source', scratch_dir=tmp_path))
+        app.load(demo_copy(tmp_path / 'source'))
         monkeypatch.setattr(share, 'find_edge', lambda: None)
         owner, method, last = replay, '_copy', share.HTML[-1]
     else:
@@ -787,7 +811,7 @@ def test_cancel_inside_final_report_copy_does_not_publish(app, tmp_path, monkeyp
             app._start_share(app.reports)
         else:
             app.start_demo()
-        assert started.wait(25), app.status
+        assert started.wait(60), app.status
         pending, = app.reports.iterdir()
         assert pending.name.startswith('.pending-')
         app.cancel.set()
@@ -1197,7 +1221,7 @@ with frames(controller) as render:
     assert controller.draw_failures == {'Home': 2, 'sidebar': 2}
 '''
     result = subprocess.run([sys.executable, '-B', '-c', program, str(Path(__file__).resolve().parent)],
-                            capture_output=True, text=True, timeout=15, creationflags=replay.NO_WINDOW)
+                            capture_output=True, text=True, timeout=CHILD_TIMEOUT, creationflags=replay.NO_WINDOW)
     assert result.returncode == 0, result.stderr
 
 
@@ -1231,7 +1255,7 @@ def test_fatal_fallback_tail_is_valid_utf8(app):
         assert safety.record('tail', RuntimeError('\u3042' * 8000 + 'x'), fatal=True)
     finally:
         safety._lock.release()
-    (safety.folder() / 'errors-fatal.log').read_bytes().decode('utf-8')
+    (safety.folder() / 'details-fatal.log').read_bytes().decode('utf-8')
 
 
 def test_progress_names_the_final_folder_not_the_staging_folder(app, tmp_path):

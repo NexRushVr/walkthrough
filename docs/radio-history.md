@@ -12,7 +12,7 @@ To check a receiver's response, keep it still and choose the expected channel ce
 
 Import the file in the private app and expand **Check the scan readings**. Enter **Start date** (`YYYY-MM-DD`), **Local times** (six space-separated `HH:MM:SS` values) and **Expected MHz** (space-separated), then choose **Run scan check**. Each selected channel's median must rise at least 6 dB in both on phases compared with both adjacent off phases. A pass checks response only. It does not calibrate absolute power. Walkthrough saves the last complete result privately per receiver. Insufficient coverage leaves that result unchanged.
 
-The same controls are available on the command line. Replace the example file, receiver, date, times and channels with your own.
+The same controls are available on the command line. Replace the example file, receiver, date, times and channels with your own. Commands on this page start with `python`. If you installed Walkthrough as the [README](../README.md#get-the-app) shows, type `py -3.12` instead.
 
 ```powershell
 python -m walkthrough radio report --out radio-page  # update the history from openhouse's logs, then write the page

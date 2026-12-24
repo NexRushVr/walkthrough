@@ -25,8 +25,10 @@ GROUPS = {
         'Replay clock': "Time measured from the first tracking information produced during replay.",
         'Log clock': "Time measured from the beginning of the first recorded minute in that particular log.",
         'Alignment marker': "An identifiable event shared by two recordings or logs that lets their times be compared.",
-        'Room map': "Saved information about where your base stations were positioned during room setup.",
-        'Room origin': "The reference point from which positions in the room are measured.",
+        'Room map': "The file where openhouse keeps the places of your base stations. It can hold several saved rooms.",
+        'Saved room': "One layout of base stations in the room map. openhouse picks one when it sees the first station.",
+        'Room origin': "The base station that openhouse measures the whole room from. It is the station the room was "
+                       "first learned from, and it always shows 0.0 mm and 1 keyframe.",
         'Keyframe': "A stored reference used when establishing the tracking system's room coordinates.",
         'Preflight': "Checks performed before replay to see whether the required files and tools are available.",
         'Scratch folder': "Temporary storage used while processing a recording.",
@@ -141,6 +143,11 @@ GROUPS = {
         'Bootstrap spread': "An estimate of how much a result changes when the analysis is repeated with different selections of the recorded data.",
         'Correlation': "A measurement of how closely two patterns change together.",
         'Threshold': "The value a measurement must reach before the app flags it for attention.",
+        'Tracker health': "A check of whether one tracker differs from your others. A swap test then helps to tell whether a problem comes from the tracker or from where you wear it.",
+        'Stored sensor layout': "The positions of a tracker's own sensors, as kept inside the tracker. The tracking software uses them to work out where the tracker is.",
+        'Swap test': "Wearing two trackers in each other's place for one song, to see whether a problem moves with the tracker or stays with the body part.",
+        'Position jump': "A moment when a tracker's position moved further in one step than a body part can.",
+        'Other side': "The tracker worn on the matching body part of your other side, such as the other foot.",
     },
     'Driver events, clips and streaming': {
         'Rejected light': "Light measurements the tracking software decided were unsuitable for updating the device's position.",
@@ -187,6 +194,8 @@ ALIASES = {
     'Body placement': 'Body role', 'Station channels': 'Station channel',
     'Home channel': 'Home channels', 'Suggested channels': 'Channel split',
     'Recording library': 'Catalog', 'Anonymized': 'Anonymize',
+    'Sensor layout': 'Stored sensor layout',
+    'Origin': 'Room origin', 'Origin station': 'Room origin', 'Origin base station': 'Room origin',
 }
 for term in DEFINITIONS:
     for spelling in (term, *term.split(' / ')):

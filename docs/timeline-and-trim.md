@@ -1,5 +1,7 @@
 # Timeline and trim
 
+Commands on this page start with `python`. If you installed Walkthrough as the [README](../README.md#get-the-app) shows, type `py -3.12` instead.
+
 In the folder with `pyproject.toml`, run `python -m walkthrough run report.zip --out review`.
 Open `review\index.html` and choose **Timeline**.
 Time starts with the first captured report. Hover over a band for its measurements.
@@ -32,6 +34,8 @@ python -m walkthrough trim capture.lhraw --room roommap.json --from 45.5 --to 75
 python -m walkthrough trim report.zip --active-only --out active-clips
 ```
 
+- A `--from`/`--to` range must lie inside the recording. If it starts or ends after the last saved sample,
+  `trim` stops before the replay, gives the usable length and says so if the recording was cut off.
 - Replace `report.zip` with your original report zip or loose `.lhraw` or `.lhraw.gz`.
   Supply the matching room with `--room` for a loose recording if it is not beside the file.
   Otherwise the same saved-room fallback as [run](recordings-and-replay.md#use-your-own-session) applies.
@@ -95,8 +99,14 @@ A manual range can then be cut without a replay tool. Selecting numbered clips
 or active stretches still needs the full replay.
 
 **Every trimmed zip contains private data.** The recording retains endpoint
-configuration, device identifiers and raw timestamps. The room map is copied
-unchanged. Only rows from the matching driver sidecar with host times inside the
+configuration, device identifiers and raw timestamps. The room map keeps every
+saved room that holds one of this recording's base stations, older layouts of
+the same room included, and the serial and calibration of every base station
+this PC has seen. Rooms saved in other places and the stations' Bluetooth names
+and addresses are left out. A manual range cut with `--no-validate` has no
+replay to tell which stations were heard, so its room map is copied whole. So is
+a map in which no saved room holds a station of this recording.
+`info.txt` says which of the two happened. Only rows from the matching driver sidecar with host times inside the
 window are eligible. Wall-clock logs and unreadable or unaligned rows are omitted.
 The new `info.txt` records the source hash, offsets and log handling.
 `validation.txt` records the visible range, warm-up and replay result. Keep all of these local.

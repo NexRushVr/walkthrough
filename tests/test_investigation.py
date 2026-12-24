@@ -11,14 +11,13 @@ from unittest.mock import Mock
 
 import pytest
 
-from walkthrough import (body_roles, demo, glossary, loss_map, occlusion_map, radio_history,
+from walkthrough import (body_roles, glossary, loss_map, occlusion_map, radio_history,
                          radio_page, role_map, timeline_page, verdicts)
 
 
 @pytest.fixture(scope='module')
-def example(tmp_path_factory):
-    root = tmp_path_factory.mktemp('investigation')
-    return demo.run(root / 'reports', scratch_dir=root, no_cache=True)
+def example(tmp_path_factory, demo_copy):
+    return demo_copy(tmp_path_factory.mktemp('investigation') / 'reports')
 
 
 def test_section_definitions_and_ui_aliases():

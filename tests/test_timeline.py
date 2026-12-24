@@ -589,14 +589,14 @@ def test_export_rebuilds_timeline_and_only_trusts_stamped_labels(tmp_path, stamp
 
 
 @pytest.mark.parametrize('synthetic', [False, True])
-def test_share_rebuilds_timeline_and_refuses_mixed_sessions(tmp_path, monkeypatch, synthetic):
+def test_share_rebuilds_timeline_and_refuses_mixed_sessions(tmp_path, monkeypatch, synthetic, demo_copy):
     pytest.importorskip('websocket')
     from dataclasses import replace
     from walkthrough import demo
     from walkthrough.app import share
     from walkthrough.report import OldReport
 
-    result = replace(demo.run(tmp_path / 'demo'), synthetic=synthetic, anonymized=True)
+    result = replace(demo_copy(tmp_path / 'demo'), synthetic=synthetic, anonymized=True)
     monkeypatch.setattr(share, 'find_edge', lambda: None)
     page = result.out / 'timeline.html'
     original = page.read_text(encoding='utf-8')

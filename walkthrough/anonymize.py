@@ -8,7 +8,8 @@ import re
 from . import body_roles, driver_log, findings, light_planes, loss_map, occlusion_map, role_map, room3d, timeline_page
 from .verdicts import restore_recoveries
 from .replay import interruptible
-from .report import OTHER_RUN_ROOM, OldReport, html_page, run_digest, verifies, write_json, write_page
+from .report import (OTHER_RUN_ROOM, OldReport, html_page, run_digest, shared_session, verifies, write_json,
+                     write_page)
 
 SERIAL = re.compile(r'LH[RB]-[0-9A-Z_-]+|OHDG-[0-9A-Z_-]*', re.IGNORECASE)
 SLOT = re.compile(r'(?: slot |/)\d+$', re.IGNORECASE)
@@ -265,6 +266,9 @@ def apply(out_dir, mapping, *, shared_recording=None, data=None):
             data['recording'] = shared_recording
             for field in ('inputs', 'driver_sidecar', 'receiver_log'):
                 data.pop(field, None)
+        for log in ('current', 'previous'):
+            if isinstance(data.get(log), dict):
+                data[log].pop('clock_s', None)  # the time of day of the live log's first minute
         return redact(data)
 
     def shared_room(room, run):
@@ -380,9 +384,15 @@ def apply(out_dir, mapping, *, shared_recording=None, data=None):
     runs = {data.get('run_id') for data in documents.values()}
     for path, data in list(documents.items()):
         trusted[0] = stamped[path]
+        private = data.get('anonymized') is not True
         data = report_data(data)
         data['anonymized'] = True
+        # Stamps were checked above with the ID each file came with. A copy leaves with its own ID, so it
+        # cannot be matched to the private report by that. A copy that is shared again keeps the ID it has.
+        if private and isinstance(data.get('session_id'), str):
+            data['session_id'] = shared_session(data['session_id'])
         documents[path] = data
+    session = documents.get(out / 'body_roles.json', {}).get('session_id', '')
     restore_recoveries(documents.get(out / 'timeline.json'), documents.get(out / 'driver_log.json', {}).get('replay'))
     if len(runs) == 1 and None not in runs:
         # Recomputed from the redacted files, so the shared digest never depends on a replaced name.

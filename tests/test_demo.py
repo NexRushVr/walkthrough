@@ -7,9 +7,10 @@ from walkthrough import anonymize, cli, demo, replay
 
 
 @pytest.fixture(scope='module')
-def reports(tmp_path_factory):
+def reports(tmp_path_factory, isolated):
     root = tmp_path_factory.mktemp('synthetic')
-    return demo.run(root / 'report', scratch_dir=root)
+    with isolated(root):
+        return demo.run(root / 'report', scratch_dir=root)
 
 
 def test_synthetic_reports(reports):

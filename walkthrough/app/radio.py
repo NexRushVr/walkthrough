@@ -632,6 +632,9 @@ def handle(app, event, value):
         if value is not None:
             quiet = value[0] in ('radio', 'radio_saved') and (
                 app.busy or app.error or app.tab != 'Radio over time' or (app.result and app.result.room_note))
+            # A recording that was cut off keeps its note in the status line. This page still shows the failure.
+            quiet = quiet or bool(value[0] == 'radio_failed' and not app.busy and app.result
+                                  and app.result.recording_note and app.status == app.result.recording_note)
             status = app.status, app.error
             handle(app, *value)
             if quiet:

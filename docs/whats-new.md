@@ -1,5 +1,43 @@
 # What's new
 
+## Beta 12 (0.2.0b12)
+
+The first time you open a recording again, it is replayed once more instead of using its saved analysis. After that it is quick again.
+
+**New answers**
+
+- **Is it the radio?** When trackers lose tracking right after their radio data goes missing, the headline now says so and tells you which devices and receivers to look at.
+- **Was the problem in the recording at all?** If the live log in your report ZIP shows a tracker lost for a long time outside the minutes you saved, Walkthrough says when that was and which minutes the recording covers.
+- **Trackers > More detail > Health** shows whether one tracker differs from your others, and how to test whether the trouble is the tracker or where you wear it. The comparison needs four or more VIVE Tracker 3.0. Other models are not judged yet.
+- **While you recorded:** if a recording has its driver log, the report shows how long each tracker was coasting or lost and how often it jumped live, next to what the replay shows. If a tracker was lost live but not in the replay, **Overview** says so.
+- **Room origin:** the **Room map** page names the base station your room is measured from, says whether this recording saw it, and tells you when something is worth checking, for example when it was not seen or may have been turned.
+- **Did a station move?** needs three base stations and now says so. When three stations can't settle which one moved, it names none of them.
+- **Laser timing** (it was called Laser planes): the check now says when a pair is fine, tells a badly aimed station from a reflection, and says what to change.
+
+**Recordings that are cut off or damaged**
+
+- A recording from a PC that crashed or lost power opens up to where the data stops.
+- A damaged recording gets one clear sentence that says to copy it again, and an empty one says that it is empty.
+- A driver log that stops early no longer counts as "No issue detected". Walkthrough says that the rest is not known.
+- The library, comparisons and MCP tools remember that a recording was cut off.
+
+**The app**
+
+- A base station has one name in the app and on the report pages: **Base station 9** is the one on channel 9.
+- The left sidebar needs less height, so the whole list with **Advanced** open fits on a 1080p display at 150% scaling.
+- The scratch folder, the reflections file and the library folder are remembered.
+- Dropping a file that is not a recording no longer closes the open report.
+- **About** shows the version and helps you replace an old Start menu shortcut. Documents and Downloads are found when OneDrive holds them.
+- The live overlay starts faster and closes cleanly on a busy PC.
+
+**Comparing and sharing**
+
+- A tracker that hardly moved in both recordings no longer blocks **Did my change help?**
+- **Save a copy** waits for a slow Microsoft Edge instead of leaving out the pictures, and leaves no hidden Edge running.
+- A saved clip leaves out your other saved rooms and the Bluetooth names.
+- A shared copy gets its own session ID.
+- The details log has a new name, `details.log`, and leaves out your Windows user name. It can still hold serial numbers unless you hide IDs; with IDs hidden it leaves out all messages. Don't send an `errors.log` from beta 11 or earlier: it can hold your user name and serial numbers.
+
 ## Beta 11 (0.2.0b11)
 
 - A recording that was cut off because SteamVR closed or crashed while it was being saved now opens. Walkthrough uses the part that was saved, like openhouse's own replay tool, and tells you so: in the app, on the command line and on the overview page of the saved report. You can save clips from it too.

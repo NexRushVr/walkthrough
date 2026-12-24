@@ -9,6 +9,7 @@ from .report import angle, deg, fmt, good_poses, load, lower_priority, pct, quat
 
 
 TITLE = 'Where each device was worn'
+NOT_WORN = 'static / not worn'
 ROLES = {'head', 'chest', 'waist', *(side + part for side in ('', 'left ', 'right ')
                                    for part in ('hand', 'foot', 'knee', 'elbow'))}
 
@@ -17,6 +18,11 @@ def placement(value):
     """Only the classifier's vocabulary can describe a body position."""
     name = value.strip().lower() if isinstance(value, str) else ''
     return name if name in ROLES else 'unknown'
+
+
+def not_worn(row):
+    """Switched on but lying still, by the classifier's own label. A confirmed placement overrules that guess."""
+    return isinstance(row, dict) and not row.get('confirmed_role') and row.get('guess') == NOT_WORN
 
 
 def places(role):
@@ -207,7 +213,7 @@ def evidence(info, a, i, mask, head, floor, yaw, yaw_valid, region):
 
 def label(m, e, is_head, is_static):
     if is_static:
-        return [('static / not worn', 1.0)]
+        return [(NOT_WORN, 1.0)]
     if is_head:
         return [('head', 1.0 if m['class'] == 'hmd' else .83)]
     if e['pose_s'] < 5:
@@ -372,7 +378,7 @@ def render(data):
                      'Forward m', 'Right m', 'Swing m', 'Typical rotation speed (°/s)', 'Accel g', 'Step Hz', 'First / middle / last'],
                            rows)
             + ''.join(interpretations)
-            + '</details><section><h2>What the numbers mean</h2><p>The recording supplies IMU motion and hardware '
+            + '</details>' + _health(data) + '<section><h2>What the numbers mean</h2><p>The recording supplies IMU motion and hardware '
             'identity. Openhouse supplies the pose estimates; the table uses medians of fresh pose bins. Negative right '
             'means left. Swing is the 80th-percentile horizontal spread around the device’s usual position in the '
             'headset frame. Gyro and acceleration are RMS values, and acceleration is the deviation of its magnitude from '
@@ -380,6 +386,12 @@ def render(data):
             '<p>Placement, floor and the score are inferred. The score is a heuristic based on fit and agreement '
             'across thirds of the session. The tracker yaw calibration can confuse left and right when hands are '
             'crossed or turn independently of the player. Hardware class and stillness can identify a spare headset.</p></section>')
+
+
+def _health(data):
+    from . import health
+
+    return health.section(data)
 
 
 def main(*, priority=lower_priority):
@@ -398,6 +410,12 @@ def run(cache, out, *, entries=None):
         from .catalog import apply_roles
 
         apply_roles(data, entries)
+    from . import health
+
+    # Each tracker's stored sensor layout against the others of its model. An analysis saved without sensor
+    # positions has no block, and neither has a report made before this check: both read as not measured.
+    if (block := health.measure(cache)) is not None:
+        data['health'] = block
     return write_report(Path(out), 'body_roles', TITLE, data, render(data))
 
 

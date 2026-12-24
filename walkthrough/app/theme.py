@@ -70,7 +70,7 @@ def apply(scale=1.0):
     colors = {
         'window_bg': (.067, .075, .098, 1),
         'child_bg': (.11, .122, .157, .92),
-        'popup_bg': (.10, .11, .14, .98),
+        'popup_bg': (.10, .11, .14, 1),  # solid: text of the page behind must not show through a dialog
         'modal_window_dim_bg': (.02, .02, .04, .6),
         'border': (.25, .27, .33, .6),
         'separator': (.22, .24, .30, 1),
@@ -136,6 +136,15 @@ def heading(label, font):
     imgui.text_unformatted(label)
     imgui.pop_font()
     tips.hint(label)
+
+
+def beside_heading(label, font):
+    """A short note after the heading just drawn in this font. Where it fits on that line, on the same baseline."""
+    below = imgui.get_cursor_pos_y()
+    continue_row(label)
+    if imgui.get_cursor_pos_y() < below:
+        imgui.set_cursor_pos_y(imgui.get_cursor_pos_y() + font.ascent - imgui.get_font().ascent)
+    tips.colored(ACCENT, label)
 
 
 def _row(start, width, height, selected):

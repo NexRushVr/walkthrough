@@ -9,7 +9,10 @@ def argument_parser(argv, **kwargs):
     tokens = sys.argv[1:] if argv is None else argv
     live = kwargs.get('prog') == 'walkthrough' and next(
         (token for token in tokens if not token.startswith('-')), None) == 'live'
-    if not live and '--anonymize' not in tokens:
+    # argparse also takes a shortened flag such as --anon, and a flag with a value fails after it was read.
+    hidden = any(len(flag) > 2 and '--anonymize'.startswith(flag)
+                 for flag in (token.partition('=')[0] for token in tokens))
+    if not live and not hidden:
         return argparse.ArgumentParser(**kwargs)
 
     class AnonymousParser(argparse.ArgumentParser):

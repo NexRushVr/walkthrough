@@ -129,7 +129,7 @@ def test_channel_missing_from_replay_uses_zip_metadata(tmp_path):
     info.write_text(f'{STATION} channel 1 2.0', encoding='utf-16')
     report = light_planes.run(cache, tmp_path, 'Synthetic', info)
     assert json.loads(report.read_bytes())['pairs'][0]['base'] == STATION
-    assert 'channel 1' in report.with_suffix('.html').read_text(encoding='utf-8')
+    assert f'Base station 1 ({STATION})' in report.with_suffix('.html').read_text(encoding='utf-8')
 
 
 def test_lh1_only_report_has_no_plane_verdict(run_cli, tmp_path):
@@ -492,7 +492,7 @@ def test_zip_logs_are_separate_and_redacted(run_cli, tmp_path):
     assert group['runs'][0]['correction_base'] != group['base']
     assert data['origin_one_keyframe'] == ['Base ch 1']
     index = (shared / 'index.html').read_text(encoding='utf-8')
-    assert 'Base ch 1 accounts for 1 of 1' in index and 'One keyframe' in index
+    assert 'Base station 1 accounts for 1 of 1' in index and 'Base station 1 is the origin base station of this room.' in index
     for path in shared.iterdir():
         text = path.read_text(encoding='utf-8')
         assert not anonymize.SERIAL.search(text) and 'DEADBEEF' not in text
@@ -505,7 +505,8 @@ def test_plane_identifiers_rebuilt(tmp_path):
     anonymize.apply(tmp_path, {DEVICE: 'Tracker 1', STATION: 'Base ch 1'}, shared_recording='Shared session')
     for path in tmp_path.iterdir():
         text = path.read_text(encoding='utf-8')
-        assert DEVICE not in text and BASE not in text and 'Tracker 1' in text and 'Base ch 1' in text
+        assert DEVICE not in text and BASE not in text and 'Tracker 1' in text
+        assert ('Base ch 1' if path.suffix == '.json' else 'Base station 1') in text  # data label and shown name
 
 
 def test_summary_states_and_clocks():

@@ -24,9 +24,18 @@ When `run` or `video` uses your saved room, Walkthrough compares its last write 
 
 Use the matching room map or the original bug-report zip when you can.
 
-If SteamVR closed or crashed while openhouse was still saving, the recording stops early. Walkthrough opens it anyway, uses the part that was saved and tells you that the recording was cut off: in the app, on the command line and on the overview page of the saved report.
+If SteamVR closed or crashed while openhouse was still saving, the recording stops early. Walkthrough opens it anyway, uses the part that was saved and tells you that the recording was cut off: in the app, on the command line and on the overview page of the saved report. The same goes for a recording that ends in empty space because the PC itself crashed or lost power. The saved report remembers it, so the private library, a comparison and the [MCP tools](mcp.md) say it too.
 
-The desktop file picker starts in `Documents\openhouse reports` when that folder exists. Walkthrough can find `lhtool.exe` in Downloads even when Windows **Extract All** puts the release in a folder inside another folder.
+Some recordings cannot be used, and Walkthrough says why:
+
+- The file is empty, or the recording was cut off at the very start, before any tracking data was saved. Choose another recording.
+- The recording is damaged partway through, not just cut off at the end. Walkthrough says that it is damaged, and in some cases about how much of it can be read. Copy it again from the PC that recorded it, or use another recording. This check needs a compressed recording, which is what openhouse writes today. An old uncompressed recording has nothing that tells damage from a cut: it opens as cut off, or Walkthrough only says that it cannot read it.
+
+The driver log beside a recording (`.driver.jsonl.gz`) is optional. If it stops early or is damaged, the report is still built: Walkthrough uses the part of the log that can be read. If only the log is affected, the command line says that it is incomplete, and so do the `messages` of a finished [MCP](mcp.md) job. In the app that line is gone after a moment. The **Driver log** page of the report says it too, under **While you recorded**. That part is only there if the log holds something about your devices.
+
+The desktop file picker starts in `Documents\openhouse reports` when that folder exists. Walkthrough asks Windows where your Documents and Downloads folders are, so it also finds them in OneDrive or on another drive. A folder on a network drive is not used.
+
+In Downloads, Walkthrough looks for `lhtool.exe` in folders whose name starts with `openhouse`, also when Windows **Extract All** puts the release in a folder inside another folder. A release you extracted somewhere else has to be chosen by hand.
 
 By default, `run` creates the report folder in the folder you run it from. Use `--out` to put it elsewhere. Replay needs about 2.2 GB of temporary disk space per recorded hour, plus space for input copies.
 
@@ -106,7 +115,7 @@ Walkthrough always bypasses saved analyses and pairs devices privately in tempor
 
 ### Replay speed
 
-On Windows, `run`, `trim`, `video` and `compare` accept `--replay-priority`.
+On Windows, `run`, `trim`, `video`, `compare` and `stations` accept `--replay-priority`.
 Comparisons replay only the recordings that lack a linked report. The desktop app remembers
 **Advanced > Replay settings > Replay speed** in `settings.json` for reports and trims.
 

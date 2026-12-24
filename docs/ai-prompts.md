@@ -116,7 +116,7 @@ Given a closed-file manifest, report hashes, run errors and free-space budget, p
 
 - **Inputs** — Symptom, all five report JSON files, optional sensor summaries and a trusted local cache.
 - **Expected output** — A before, during and after timeline, a competing explanation and one test.
-- **Status** — partly: see [Driver log and tracking interruptions](diagnostics.md#driver-log-and-tracking-losses), Wireless details and Laser planes
+- **Status** — partly: see [Driver log and tracking interruptions](diagnostics.md#driver-log-and-tracking-losses), Wireless details and Laser timing
 
 ```text
 Read my symptom, body_roles.json, loss_map.json, occlusion_map.json, driver_log.json, light_planes.json and optional sensor stats and kept cache. Build a three-row timeline before, during and after the worst relevant loss. Compare recorded sweeps, rejected versus used light, restart and recovery bases. Report motion gaps separately using the recording windows in loss_map.json. Check mixed-case rejection reasons. Separate live display cost from tracking. Give one next check and what would disprove your lead.
@@ -126,7 +126,7 @@ Read my symptom, body_roles.json, loss_map.json, occlusion_map.json, driver_log.
 
 - **Inputs** — Plane and driver JSON, healthy run, matching source and optional per-hit measurements.
 - **Expected output** — Two predictions and a test that separates them.
-- **Status** — partly: see [Laser planes](diagnostics.md#laser-planes)
+- **Status** — partly: see [Laser timing](diagnostics.md#laser-timing)
 
 ```text
 With light_planes.json, driver_log.json, a good run, matching source and optional per-hit results, test plane labeling against reflections. Predict timing under each first. Check peak alignment, pair spread, viewing angle and room-fixed versus device-fixed residuals. Cite the emitting function and version. Return competing explanations and one discriminating test. Never locate a mirror from doubles alone.
@@ -198,7 +198,7 @@ Given take notes, sync anchors, role confidence, tracking flags and available co
 
 - **Inputs** — Decoder summaries, battery and sensor tables, device modes and healthy comparison.
 - **Expected output** — The first divergence and evidence that requires more data.
-- **Status** — partly: see [Wireless details and Laser planes](diagnostics.md) for gaps and repeated hits
+- **Status** — partly: see [Wireless details and Laser timing](diagnostics.md) for gaps and repeated hits
 
 ```text
 From raw decoder summaries, battery and sensor tables, device modes and a matched healthy window, compare motion sample rates, saturation, light lag, resets, missed turns and base identity decodes. Return the first divergent window by device, evidence of any mode change and fields that require a richer capture.
@@ -250,13 +250,13 @@ Run `python -m walkthrough demo --out demo-report`. Open `demo-report/index.html
 
 > My right foot stopped tracking around recording second 120. Tracker 11 was on that foot and Tracker 10 was my left foot. Did all the light disappear?
 
-A checkable answer using the planted demo data follows.
+A checkable answer using the demo data follows.
 
 | Recording time | Observation | Limit |
 | --- | --- | --- |
 | Before 120 s | [replay] The timeline in `driver_log.json` starts with both feet tracking. | The JSON has no per-second sweep series for the lead-in. |
 | 120 to 124 s | [replay] Tracker 11 is lost for 4 s. [recording] Its loss row counts 451 sweeps with at least two sensors in complete bins. | Light arrived during the interval. This does not establish continuous visibility or filter use. |
-| At 124 s | [replay] Tracker 11 returns to tracking on Base ch 1. Tracker 10 has no loss event. | The replay cannot tell us exactly what a game displayed. |
+| At 124 s | [replay] Tracker 11 returns to tracking on base station 1. Tracker 10 has no loss event. | The replay cannot tell us exactly what a game displayed. |
 
 [recording] In `light_planes.json`, channel 1 shows 449 doubled sweeps out of 897 for the right foot and 135 out of 2,159 for the control. Only the right foot meets the split rule. These are whole-recording counts. [log] The synthetic live log shows a five-second loss at log second 10 and one rejection run. There is no shared marker tying it to recording second 120.
 

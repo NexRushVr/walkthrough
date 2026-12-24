@@ -42,12 +42,15 @@ class Overlay:
     def start(self, demo=False):
         if self.child or not self.url:
             return
-        command = [sys.executable, "-m", "walkthrough", "live", "--app-child", *self.options.arguments(child=True)]
+        # The overlay's own entry point: the same arguments as `walkthrough live`, without the report commands.
+        command = [sys.executable, "-m", "walkthrough.live", "--app-child", *self.options.arguments(child=True)]
         if demo:
             command.append("--demo")
         # Older children ignore this launch choice and still accept the
         # existing command line. Later controls use the negotiated pipe.
-        env = dict(os.environ, WALKTHROUGH_LIVE_DETECT="1" if self.options.detect else "0")
+        # The hide switch is for the child's own log entries. It cannot change while an overlay runs.
+        env = dict(os.environ, WALKTHROUGH_LIVE_DETECT="1" if self.options.detect else "0",
+                   **{safety.HIDE_VARIABLE: "1" if safety.ids_hidden() else "0"})
         try:
             self.child = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                           stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -173,7 +176,7 @@ class Overlay:
                 if not isinstance(error, subprocess.TimeoutExpired):
                     self.stop_error = safety.failure("overlay", error)
                 child.terminate()
-                child.wait(timeout=3)
+                child.wait(timeout=15)  # over at once, except on a very busy PC
             self.stopped = True
             for thread in (self.reader, self.diagnostics):
                 if thread is not None:

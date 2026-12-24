@@ -1,18 +1,19 @@
 """Desktop exception boundaries. Only fixed messages cross into the UI."""
 
 from contextlib import contextmanager, suppress
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import wraps
 import errno
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 import threading
 import traceback
 
 
-VERSION = '0.2.0b11'
+VERSION = '0.2.0b12'
 FATAL = ('Walkthrough hit a problem and has to close. Details were saved to the Walkthrough folder '
          'in your local app data.')
 UNSAVED = 'Walkthrough hit a problem and has to close. Details could NOT be saved.'
@@ -66,6 +67,10 @@ def _report_set_messages():
     return {report.MIXED_COPY, report.OTHER_SESSIONS, report.OTHER_RUN_ROOM, *pages}
 
 
+# Beta 11 and earlier wrote errors.log and errors-fatal.log, with user names and serials. Those files stay as
+# they are, and no new entry goes into them.
+LOG = 'details.log'
+FATAL_LOG = 'details-fatal.log'
 _LIMIT = 1024 * 1024 // 3
 _lock = threading.Lock()
 
@@ -132,15 +137,137 @@ def folder():
     return _log_directory()
 
 
-def record(where, error, tb=None, *, fatal=False):
-    """Best effort even during startup, with no stderr, or on a full disk."""
+def version_text():
+    """The running version the way the release notes and the download name write it: 0.2.0 beta 11."""
+    base, beta, number = VERSION.partition('b')
+    return f'{base} beta {number}' if beta and number.isdigit() else VERSION
+
+
+HIDE_VARIABLE = 'WALKTHROUGH_HIDE_IDS'
+_active = None  # the installed hooks: their app knows whether IDs are hidden
+# The same shapes as walkthrough.anonymize.SERIAL, kept here so that a failed import can still be recorded.
+# With IDs shown a message keeps its serials, as the report does.
+_SERIAL = re.compile(r'\b(LH[RB]|OHDG)-[0-9A-Z_-]+', re.IGNORECASE)
+# Any other profile folder: a name can hold spaces, so it runs to the next separator. The backslash of an
+# escaped letter (\xNN, \uNNNN, \UNNNNNNNN) is no separator: Python writes a name like that to a pipe.
+_PROFILE = re.compile(r'([\\/]+(?:Users|home)[\\/]+)'
+                      r'(?:[^\\/:*?"<>|\r\n]|\\+(?:x[0-9a-f]{2}|u[0-9a-f]{4}|U[0-9a-f]{8}))+', re.IGNORECASE)
+
+
+def ids_hidden():
+    """The running app's switch. Before its window exists, the command line that started it.
+
+    The live overlay is a program of its own and gets the switch from the app that starts it.
+    """
+    app = getattr(_active, 'app', None)
+    if app is not None:
+        return bool(getattr(app, 'anonymize', True))
+    if os.environ.get(HIDE_VARIABLE) == '1':
+        return True
+    return any(len(flag) > 2 and '--anonymize'.startswith(flag)
+               for flag in (token.partition('=')[0] for token in sys.argv[1:]))
+
+
+def _folders():
+    """(pattern, placeholder) for the folders that would put the Windows user name into the log."""
+    found = {}
+
+    def add(label, folder):
+        if not folder:
+            return
+        for path in {Path(folder), Path(os.path.realpath(folder))}:
+            parts = [part for part in re.split(r'[\\/]+', str(path)) if part]
+            if len(parts) > 1:  # never a whole drive
+                found.setdefault(tuple(part.lower() for part in parts), (parts, label))
+
+    add('<walkthrough>', Path(__file__).parents[2])
+    for folder in (sys.prefix, sys.base_prefix, sys.exec_prefix, os.path.dirname(os.__file__)):
+        add('<python>', folder)
+    for folder in sys.path:  # packages installed outside this Python's own folder
+        if folder.rstrip('\\/').lower().endswith('site-packages'):
+            add('<python>', folder)
+    add('<home>', Path.home())
+    add('<home>', os.environ.get('USERPROFILE'))
+    # Longest first: Python or Walkthrough itself often sits inside the home folder. One or more separators
+    # of either kind, because an error message can repeat a path with doubled backslashes.
+    return [(re.compile((r'(?<![\w.-])' if ':' in parts[0] else r'[\\/]+')
+                        + r'[\\/]+'.join(map(re.escape, parts)) + _end(parts), re.IGNORECASE), label)
+            for parts, label in sorted(found.values(), key=lambda item: -len(item[0]))]
+
+
+def _end(parts):
+    """What must follow a folder. Another profile's name can go on after a space, and _PROFILE replaces that one."""
+    profile = len(parts) > 1 and parts[-2].lower() in ('users', 'home')
+    return r"""(?=[\\/:*?"<>|\r\n]|'(?!\w)|$)""" if profile else r'(?![\w.-])'
+
+
+def _clean(text):
+    for pattern, label in _folders():
+        text = pattern.sub(lambda _: label, text)
+    return _PROFILE.sub(r'\1<user>', text)
+
+
+def _place(name):
+    """A source file by its place in the program or in Python. Any other folder stays out of the log."""
+    cleaned = _clean(name)
+    if name.startswith('<') or cleaned.startswith(('<walkthrough>', '<python>')):
+        return cleaned  # '<string>' and the like, or a file of the program or of Python
+    return '<other>/' + re.split(r'[\\/]', name)[-1]
+
+
+def _outline(error, tb):
+    """Where it failed and the type of each error. A message can hold a path, a name or a serial: none is kept."""
+    parts = []
+
+    def frames(stack):
+        for frame in stack:
+            parts.append(f'  File "{_place(frame.filename)}", line {frame.lineno}, in {frame.name}\n')
+            if frame.line:
+                parts.append(f'    {frame.line}\n')
+
+    def walk(item):
+        # TracebackException already drops an error that is its own cause.
+        earlier = item.__cause__ or (None if item.__suppress_context__ else item.__context__)
+        if earlier is not None:
+            walk(earlier)
+            parts.append('Then:\n')
+        if item.stack:
+            parts.append('Traceback (most recent call last):\n')
+            frames(item.stack)
+        kind = item.exc_type
+        parts.append(f'{kind.__module__}.{kind.__qualname__}\n')
+
+    if tb is None:
+        parts.append('Reported from:\n')
+        frames(traceback.extract_stack()[:-3])
+    walk(traceback.TracebackException(type(error), error, tb))
+    return _SERIAL.sub(r'\1-<id>', _clean(''.join(parts)))  # a serial in a line of source code
+
+
+def _details(error, tb, hidden):
+    if hidden:
+        return _outline(error, tb)
+    trace = ''.join(traceback.format_exception(type(error), error, tb))
+    if tb is None:  # e.g. a failure reported by the overlay through its status pipe
+        trace = 'Reported from:\n' + ''.join(traceback.format_stack()[:-2]) + trace
+    return _clean(trace)
+
+
+def record(where, error, tb=None, *, fatal=False, hidden=None):
+    """Best effort even during startup, with no stderr, or on a full disk.
+
+    The log is what people attach to an issue. The home, Walkthrough and Python folders become <home>,
+    <walkthrough> and <python>, and the time is UTC. With IDs hidden (hidden, or the running app's switch
+    when None) no message text is kept at all: a message can hold a serial, a name or any path.
+    """
     try:
-        stamp = datetime.now().astimezone().isoformat(timespec='seconds')
+        stamp = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
         header = f'{stamp} Walkthrough {VERSION} | {where} | {type(error).__name__}\n'.encode()
         tb = tb or error.__traceback__
-        trace = ''.join(traceback.format_exception(type(error), error, tb))
-        if tb is None:  # e.g. a failure reported by the overlay through its status pipe
-            trace = 'Reported from:\n' + ''.join(traceback.format_stack()[:-1]) + trace
+        try:
+            trace = _details(error, tb, ids_hidden() if hidden is None else hidden)
+        except Exception:
+            trace = f'{type(error).__name__}\nThe details could not be cleaned of private paths, so they were left out.\n'
         body = trace.encode('utf-8', 'backslashreplace')
         room = _LIMIT - len(header) - 1
         if len(body) > room:
@@ -152,7 +279,7 @@ def record(where, error, tb=None, *, fatal=False):
                 return False
             # Skip the busy writer's folder lookup and rotation. Keep just
             # the most recent emergency entry, including the exception tail.
-            fallback = _log_directory() / 'errors-fatal.log'
+            fallback = _log_directory() / FATAL_LOG
             _plain(fallback, False)
             with fallback.open('wb') as stream:
                 tail = body[-16384:].decode('utf-8', 'ignore').encode()  # never start inside a character
@@ -160,7 +287,7 @@ def record(where, error, tb=None, *, fatal=False):
             return True
         try:
             logs = folder()
-            current, last, older = (logs / name for name in ('errors.log', 'errors.log.1', 'errors.log.2'))
+            current, last, older = (logs / name for name in (LOG, LOG + '.1', LOG + '.2'))
             if _plain(current, False) and current.stat().st_size + len(entry) > _LIMIT:
                 if _plain(last, False):
                     _plain(older, False)
@@ -205,6 +332,8 @@ def failure(where, error):
     if isinstance(error, replay.InsufficientSpace) or any(
             isinstance(cause, OSError) and cause.errno == errno.ENOSPC for cause in (error, error.__cause__)):
         return 'Not enough space. Free disk space or choose another scratch folder.'
+    if isinstance(error, replay.EmptyReplay):
+        return replay.NO_TRACKING_MESSAGE
     if isinstance(error, replay.LHToolError):
         return f'lhtool may be incompatible. Select a matching or newer build in {replay.TOOL_PICKER}'
     if isinstance(error, replay.PickedToolMissing) or isinstance(error.__cause__, replay.PickedToolMissing):
@@ -216,6 +345,8 @@ def failure(where, error):
 
         if str(error) in (catalog.LIBRARY_CONFLICT, catalog.REPORT_CONFLICT):
             return str(error)
+    if isinstance(error, replay.Unusable):
+        return str(error)  # fixed text, with one whole number at most
     if isinstance(error, (ValueError, replay.SteamVRRunning)) and len(error.args) == 1 and type(error.args[0]) is str:
         hint = error.args[0]
         for text in (*_INPUT_HINTS, replay.ZIP_READ_ERROR, replay.ZIP_NAME_ERROR, replay.STEAMVR_MESSAGE, replay.INPUT_CHANGED,
@@ -292,12 +423,13 @@ class Hooks:
 
     @contextmanager
     def installed(self):
-        previous = sys.excepthook, threading.excepthook
-        sys.excepthook, threading.excepthook = self.fatal, self.background
+        global _active
+        previous = sys.excepthook, threading.excepthook, _active
+        sys.excepthook, threading.excepthook, _active = self.fatal, self.background, self
         try:
             yield
         finally:
-            sys.excepthook, threading.excepthook = previous
+            sys.excepthook, threading.excepthook, _active = previous
 
 
 def recover(depth):

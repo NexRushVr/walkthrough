@@ -6,20 +6,20 @@ The default `--style split` shows your video above a rotating room. Orange indic
 
 ## Get ready once
 
-1. Download [walkthrough-0.2.0-beta.11.zip](https://github.com/NexRushVr/walkthrough/releases/download/v0.2.0-beta.11/walkthrough-0.2.0-beta.11.zip) and choose **Extract All**. Open the folder containing `pyproject.toml`, right-click an empty area and choose **Open in Terminal**.
-2. Run `python --version`. If the command is missing or the version is below 3.10, [install Python for Windows](https://www.python.org/downloads/windows/), reopen Terminal and check again. Then run `python -m pip install ".[video]"`. This adds OpenCV for motion matching and Playwright to drive Microsoft Edge. Walkthrough uses the Edge that comes with Windows 11, with WebGL 2 enabled. It draws offscreen using the included Three.js files.
+1. Download [walkthrough-0.2.0-beta.12.zip](https://github.com/NexRushVr/walkthrough/releases/download/v0.2.0-beta.12/walkthrough-0.2.0-beta.12.zip) and choose **Extract All**. Open the folder containing `pyproject.toml`, right-click an empty area and choose **Open in Terminal**.
+2. Commands on this page start with `python`. If you installed Walkthrough as the [README](../README.md#get-the-app) shows, type `py -3.12` instead. No Python yet? Run `python --version`. If the command is missing or the version is below 3.10, [install Python for Windows](https://www.python.org/downloads/windows/), reopen Terminal and check again. Then run `python -m pip install ".[video]"` with the same Python you start Walkthrough with. This adds OpenCV for motion matching and Playwright to drive Microsoft Edge. Walkthrough uses the Edge that comes with Windows 11, with WebGL 2 enabled. It draws offscreen using the included Three.js files.
 3. Get FFmpeg with FFprobe. In PowerShell, run `winget install --id Gyan.FFmpeg -e` and reopen Terminal. If you already have them, you can add `--ffmpeg "tools\bin\ffmpeg.exe"` to the video command. Keep `ffprobe.exe` in the same folder as `ffmpeg.exe`.
-4. Download `openhouse-windows-x64.zip` under **Assets** on the [openhouse releases page](https://github.com/YusufOzmen01/openhouse/releases). Extract the ZIP and use `apps\lhtool.exe` inside it. The installer may not include it. Point `--lhtool` to the extracted `apps\lhtool.exe` file.
+4. Download `openhouse-windows-x64.zip` under **Assets** on the [openhouse releases page](https://github.com/YusufOzmen01/openhouse/releases). Extract the ZIP and use `apps\lhtool.exe` inside it. The installer leaves it out. Point `--lhtool` to the extracted `apps\lhtool.exe` file.
 
 ## Film one take
 
-1. Start SteamVR and VRChat. We recommend **Record Session** in openhouse. Start it before OBS and allow a little extra time on both ends.
+1. Start SteamVR and VRChat. We recommend **Record session** in openhouse. Start it before OBS and allow a little extra time on both ends.
 2. Record an MP4 in OBS. Landscape at 60 fps works well. Keep the camera steady and your whole body near the center. The top half crops the sides of a wide shot.
 3. Clap where the camera can see your hands at the start and end. Include some distinct movement between the claps. These give you two easy points to check by eye. Walkthrough matches motion without listening to your audio.
-4. Stop OBS first. Stop the openhouse recording and save the report with the recording and its room map. Look in `Documents\openhouse reports`. Keep the original OBS and recording filenames for timing.
+4. Stop OBS first. Then choose **Stop recording** in openhouse. It saves the report with the recording and its room map. Look in `Documents\openhouse reports`. Keep the original OBS and recording filenames for timing.
 5. Exit SteamVR before replaying. Leave it closed while the video is being made.
 
-If you forgot to start recording, try **Save last 5 minutes** immediately after a short take, before exiting SteamVR. The `-last` filename gives the time you saved it. Walkthrough subtracts the actual span of tracking reports to estimate the start. The buffer can contain less than five minutes. If the beginning is missing, choose a shorter cut inside the recording or film again with **Record Session**.
+If you forgot to start recording, try **Save last 5 minutes** immediately after a short take, before exiting SteamVR. The `-last` filename gives the time you saved it. Walkthrough subtracts the actual span of tracking reports to estimate the start. The buffer can contain less than five minutes. If the beginning is missing, choose a shorter cut inside the recording or film again with **Record session**.
 
 ## Run one command
 
@@ -214,7 +214,7 @@ coverage, not measurements of physical alignment.
 
 - **Timing looks off.** Try `--sync-from 10 --sync-to 40` on a stretch with clear, varied movement and no menus. This changes what the program measures, independently of the cut. For split only, if the match is still uncertain, try `--accept-sync --preview` and check the claps. A single time offset cannot fix pauses, edits or gradual drift.
 - **Recording does not cover the video.** Use a cut inside the recorded interval. Check that the report is from the same take. For renamed files, set `--video-start "2026-01-01 15:30:00"` or `--recording-start "2026-01-01 15:29:35"` to the local time each recording **began**. The recording time comes from the capture inside the zip. The report creation time can be several minutes later.
-- **You have a Record Session file.** You can pass a `.lhraw` or `.lhraw.gz` file to `--recording` with the matching `roommap.json` beside it. Otherwise Walkthrough may use your current saved room, which can differ from the recorded room.
+- **You have a file from Record session.** You can pass a `.lhraw` or `.lhraw.gz` file to `--recording` with the matching `roommap.json` beside it. Otherwise Walkthrough may use your current saved room, which can differ from the recorded room.
 - **Camera was rolled.** Try `--rotate cw` or `--rotate ccw`. A narrow view gets black side bars. Use `--top-zoom 1.2` to zoom in.
 - **Audio and titles.** Use `--audio "mix.wav"` for a replacement soundtrack starting at video second zero. Use `--label "IN VR"`, `--logo "logo.png"` or `--end-title "Thanks for watching"` to personalize the video. By default there is no logo. Clips of at least 12 seconds get a title over the final 5.5 seconds unless you add `--no-end-card`.
 

@@ -8,6 +8,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -34,8 +35,13 @@ def overlay(tmp_path, monkeypatch):
         app.stop()
 
 
+# Every wait below ends as soon as its condition holds. The limits only bound a failure, so they are
+# generous: on a busy PC a child start alone has taken more than ten seconds.
+PATIENCE = 60
+
+
 def wait(app, state, **details):
-    until = time.monotonic()+10
+    until = time.monotonic()+PATIENCE
     while time.monotonic() < until:
         app.poll()
         if app.status["state"] == state and details.items() <= app.status.items():
@@ -45,16 +51,105 @@ def wait(app, state, **details):
     pytest.fail(f"Expected {state} {details}, got {app.status}")
 
 
-def frame(stream, match):
-    until = time.monotonic()+5
-    while time.monotonic() < until:
-        line = stream.readline()
-        assert line
-        if line.startswith(b"data: "):
-            geometry, commands = json.loads(line[6:])
-            if match(geometry, commands):
-                return geometry, commands
-    pytest.fail("No matching frame")
+class Viewer:
+    """A Browser source. Like the page script, it connects again when the page ends a stream."""
+    def __init__(self, port):
+        self.port = port
+        self.conn = self.stream = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *error):
+        self.close()
+
+    def close(self):
+        for item in (self.stream, self.conn):
+            if item is not None:
+                item.close()
+        self.conn = self.stream = None
+
+    def lines(self, until):
+        while time.monotonic() < until:
+            try:
+                if self.stream is None:
+                    self.conn = http.client.HTTPConnection(HOST, self.port, timeout=10)
+                    self.conn.request("GET", "/frames")
+                    self.stream = self.conn.getresponse()
+                if line := self.stream.readline():
+                    yield line
+                    continue
+            except (OSError, http.client.HTTPException):
+                pass
+            # The page ends a stream whose picture is older than a second, and a busy child can be late.
+            self.close()
+            time.sleep(.05)
+
+    def frame(self, match):
+        for line in self.lines(time.monotonic()+PATIENCE):
+            if line.startswith(b"data: "):
+                geometry, commands = json.loads(line[6:])
+                if match(geometry, commands):
+                    return geometry, commands
+        pytest.fail("No matching frame")
+
+
+class FakeDriver:
+    """Like openhouse: about 20 state lines a second to the newest client, stamped with the driver's own clock.
+
+    While `line` is unset a connected client is dropped, like a driver that went away. The overlay is
+    built for this stream: a single line is live for under half a second, and a client that hears nothing
+    hangs up and dials again, so a test that sends one line races both.
+    """
+    def __init__(self):
+        self.listener = socket.socket()
+        self.listener.bind((HOST, 0))
+        self.listener.listen()
+        self.listener.settimeout(.05)
+        self.port = self.listener.getsockname()[1]
+        self.line = None
+        self.sent = 0
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *error):
+        self.stop.set()
+        self.thread.join(10)
+
+    def run(self):
+        conn, start = None, time.perf_counter()
+        while not self.stop.is_set():
+            try:
+                fresh, _ = self.listener.accept()  # also the pause between two lines
+            except OSError:
+                fresh = None
+            if fresh is not None:
+                if conn is not None:
+                    conn.close()
+                conn = fresh
+            line = self.line
+            if conn is not None:
+                try:
+                    if line is None:
+                        raise ConnectionAbortedError()
+                    conn.sendall(json.dumps(line(time.perf_counter()-start)).encode()+b"\n")
+                    self.sent += 1
+                except OSError:
+                    conn.close()
+                    conn = None
+        if conn is not None:
+            conn.close()
+        self.listener.close()
+
+    def wait_sent(self, lines):
+        until, goal = time.monotonic()+PATIENCE, self.sent+lines
+        while self.sent < goal:
+            assert time.monotonic() < until, "The fake driver has no client"
+            time.sleep(.02)
 
 
 def test_demo_live_changes_busy_and_parent_eof(overlay, tmp_path):
@@ -69,19 +164,17 @@ def test_demo_live_changes_busy_and_parent_eof(overlay, tmp_path):
         assert "busy" in second.notice and str(port) in second.notice
     finally:
         second.stop()
-    conn = http.client.HTTPConnection(HOST, port, timeout=3)
-    conn.request("GET", "/frames")
-    with conn.getresponse() as stream:
-        frame(stream, lambda g, ops: "DEMO" in str(ops) and g["h"] == 552)
+    with Viewer(port) as viewer:
+        viewer.frame(lambda g, ops: "DEMO" in str(ops) and g["h"] == 552)
         app.configure(Settings("vertical", 90, 45, False))
-        frame(stream, lambda g, ops: g["h"] == 760 and g["w"] == 626)
-        frame(stream, lambda g, ops: "Stand still" not in str(ops))
+        viewer.frame(lambda g, ops: g["h"] == 760 and g["w"] == 626)
+        viewer.frame(lambda g, ops: "Stand still" not in str(ops))
         app.recalibrate()
-        frame(stream, lambda g, ops: "Stand still" in str(ops))
-    conn.close()
+        viewer.frame(lambda g, ops: "Stand still" in str(ops))
     assert not (tmp_path/"Walkthrough"/"live"/"calibration.json").exists()
     child.stdin.close()
-    assert child.wait(timeout=5) == 0
+    # The test closed the pipe itself, so the child must leave by its own way out, however long a busy PC takes.
+    assert child.wait(timeout=PATIENCE) == 0
     wait(app, "Stopped")
     assert Overlay().options == app.options
 
@@ -91,10 +184,8 @@ def test_only_owner_controls_running_child(overlay, monkeypatch):
     other = Overlay()
     owner.start(demo=True)
     wait(owner, "Demo")
-    conn = http.client.HTTPConnection(HOST, port, timeout=3)
     try:
-        conn.request("GET", "/frames")
-        with conn.getresponse() as stream:
+        with Viewer(port) as viewer:
             for busy in (False, True):
                 if busy:
                     other.start(demo=True)
@@ -104,7 +195,7 @@ def test_only_owner_controls_running_child(overlay, monkeypatch):
                 other.configure(Settings("vertical", 90 if busy else 0))
                 assert Settings.load() == other.options
                 for _ in range(10):
-                    geometry, _ = frame(stream, lambda g, ops: True)
+                    geometry, _ = viewer.frame(lambda g, ops: True)
                     assert (geometry["w"], geometry["h"]) == (760, 552)
             # Even a failed disk write must not interrupt owner controls.
             def fail(self):
@@ -112,10 +203,9 @@ def test_only_owner_controls_running_child(overlay, monkeypatch):
 
             monkeypatch.setattr(Settings, "save", fail)
             owner.configure(Settings("vertical", 0, 30))
-            frame(stream, lambda g, ops: g["h"] == 626)
+            viewer.frame(lambda g, ops: g["h"] == 626)
             assert "save" in owner.notice and Settings.load() == other.options
     finally:
-        conn.close()
         other.stop()
 
 
@@ -173,10 +263,10 @@ def test_broken_recalibration_pipe_allows_restart(overlay):
     # Leave the GUI writer open across a real child exit, as on a crash
     # between the last poll and the recalibration click.
     child.terminate()
-    child.wait(timeout=5)
+    child.wait(timeout=PATIENCE)
     # In a virtual environment the child is a launcher. Its Python process
     # can outlive it briefly and still accept a click before the pipe breaks.
-    until = time.monotonic()+5
+    until = time.monotonic()+PATIENCE
     app.recalibrate()
     while not app.notice and time.monotonic() < until:
         time.sleep(.01)
@@ -205,7 +295,7 @@ import os, time
 from walkthrough.app.live import Overlay
 app = Overlay()
 app.start(demo=True)
-end = time.monotonic() + 10
+end = time.monotonic() + 60
 while time.monotonic() < end:
     app.poll()
     if app.status["state"] == "Demo":
@@ -213,10 +303,10 @@ while time.monotonic() < end:
     time.sleep(.02)
 os._exit(1)
 """
-    subprocess.run([sys.executable, "-B", "-c", parent], check=True, timeout=15,
+    subprocess.run([sys.executable, "-B", "-c", parent], check=True, timeout=90,
                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     # A second process must be able to own this exact address after EOF.
-    end = time.monotonic() + 5
+    end = time.monotonic() + PATIENCE
     while time.monotonic() < end:
         app.start(demo=True)
         while app.status["state"] == "Starting" and time.monotonic() < end:
@@ -384,38 +474,37 @@ def test_forget_saved_floor_then_raised_stand(overlay, tmp_path, monkeypatch):
     path = settings.folder() / "calibration.json"
     assert path.is_relative_to(tmp_path)
     original = path.read_bytes()
-    with socket.socket() as driver:
-        driver.bind((HOST, 0))
-        driver.listen()
-        driver.settimeout(5)
-        monkeypatch.setenv("LH_TELEMETRY_PORT", str(driver.getsockname()[1]))
+
+    def stand(t):
+        # A rigid translation alone can pass the original stand
+        # checks. Make this fit incompatible until Forget.
+        row = packet(t, station=.60, floor=.12)
+        for d in row["devices"]:
+            if d["serial"] == "Head":
+                d["p"][1] += .06
+            d["role"] = d["serial"]
+        return row
+
+    with FakeDriver() as driver:
+        monkeypatch.setenv("LH_TELEMETRY_PORT", str(driver.port))
         app.start()
         wait(app, "Waiting for openhouse")
-        conn, _ = driver.accept()
-        with conn:
-            def stand(start, fitted):
-                for i in range(start, start+16):
-                    # A rigid translation alone can pass the original stand
-                    # checks. Make this fit incompatible until Forget.
-                    row = packet(i/20, station=.60, floor=.12)
-                    for d in row["devices"]:
-                        if d["serial"] == "Head":
-                            d["p"][1] += .06
-                        d["role"] = d["serial"]
-                    conn.sendall(json.dumps(row).encode()+b"\n")
-                    time.sleep(.02)
-                wait(app, "LIVE", calibrated=fitted)
-
-            stand(0, False)
-            assert not app.status["calibrated"] and path.read_bytes() == original
-            app.forget_floor()
-            until = time.monotonic()+3
-            while path.exists() and time.monotonic() < until:
-                time.sleep(.02)
-            assert not path.exists()
-            stand(16, True)
-            assert app.status["calibrated"]
-            assert legs.load()["floor"] == pytest.approx(.12)
+        driver.line = stand
+        wait(app, "LIVE", calibrated=False)
+        driver.wait_sent(30)  # three times the half second a stand takes to fit
+        wait(app, "LIVE", calibrated=False)
+        assert path.read_bytes() == original
+        # Forget while the driver is quiet, so the file stays away until the next stand.
+        driver.line = None
+        wait(app, "Paused")
+        app.forget_floor()
+        until = time.monotonic()+PATIENCE
+        while path.exists() and time.monotonic() < until:
+            time.sleep(.02)
+        assert not path.exists()
+        driver.line = stand
+        wait(app, "LIVE", calibrated=True)
+        assert legs.load()["floor"] == pytest.approx(.12)
 
     app.stop()
     saved = path.read_bytes()
@@ -428,39 +517,58 @@ def test_forget_saved_floor_then_raised_stand(overlay, tmp_path, monkeypatch):
     assert path.read_bytes() == saved
 
 
+def lit_row(lit):
+    def line(t):
+        row = stations(t, [lit, False])
+        row["devices"][0]["serial"] = "LHR-ABCDEF01"
+        row["bases"][0]["serial"] = "LHB-ABCDEF01"
+        row["devices"][0]["coverage"] = [dict(base="LHB-ABCDEF01", frames=int(lit))]
+        return row
+    return line
+
+
 def test_fake_telemetry_drop_reconnect_and_stop(overlay, monkeypatch):
     app, port = overlay
-    with socket.socket() as driver:
-        driver.bind((HOST, 0))
-        driver.listen()
-        driver.settimeout(5)
-        monkeypatch.setenv("LH_TELEMETRY_PORT", str(driver.getsockname()[1]))
+    # A stream of standing poses lets the overlay find body parts after a moment. Keep the labels fixed.
+    app.configure(Settings(detect=False))
+    live = dict(state="LIVE", trackers=9, stations=1, calibrated=False, motion="balanced", detect=False,
+                missing=["Waist", "Left knee", "Left foot", "Right knee", "Right foot"])
+    with FakeDriver() as driver:
+        monkeypatch.setenv("LH_TELEMETRY_PORT", str(driver.port))
         app.start()
         wait(app, "Waiting for openhouse")
         for lit in (True, False):
-            conn, _ = driver.accept()
-            with conn:
-                row = stations(0, [lit, False])
-                row["devices"][0]["serial"] = "LHR-11223344"
-                row["bases"][0]["serial"] = "LHB-ABCDEF01"
-                row["devices"][0]["coverage"] = [dict(base="LHB-ABCDEF01", frames=int(lit))]
-                conn.sendall(json.dumps(row).encode()+b"\n")
-                wait(app, "LIVE")
-                assert app.status == dict(state="LIVE", trackers=9, stations=1, calibrated=False,
-                                          motion="balanced", detect=True,
-                                          missing=["Waist", "Left knee", "Left foot", "Right knee", "Right foot"])
-                browser = http.client.HTTPConnection(HOST, port, timeout=3)
-                browser.request("GET", "/frames")
-                with browser.getresponse() as stream:
-                    _, ops = frame(stream, lambda g, ops: "/ 1 bases in view" in str(ops))
-                    if lit:
-                        assert "1 / 1 bases in view" in str(ops)
-                    assert "LHR-" not in str(ops) and "LHB-" not in str(ops)
-                browser.close()
+            if not lit:
+                # A station counts as in view for one second after its last ray.
+                time.sleep(1.1)
+            driver.line = lit_row(lit)
+            wait(app, "LIVE")
+            assert app.status == live
+            with Viewer(port) as viewer:
+                _, ops = viewer.frame(lambda g, ops: f"{int(lit)} / 1 bases in view" in str(ops))
+            assert "LHR-" not in str(ops) and "LHB-" not in str(ops)
+            app.poll()
+            assert app.status == live  # the stream keeps one LIVE row, whatever the test's own pace
+            driver.line = None
             wait(app, "Paused")
-    child = app.child
-    app.stop()
-    assert child.returncode == 0 and app.status["state"] == "Stopped"
+        child = app.child
+        app.stop()
+        # The app ends a child that needs more than three seconds to leave, so the exit code is not checked here.
+        assert child.poll() is not None and app.status["state"] == "Stopped"
+
+
+def test_live_child_leaves_by_itself_when_its_owner_closes_the_pipe(overlay, monkeypatch):
+    app, _ = overlay
+    app.configure(Settings(detect=False))
+    with FakeDriver() as driver:
+        monkeypatch.setenv("LH_TELEMETRY_PORT", str(driver.port))
+        app.start()
+        driver.line = lit_row(True)
+        wait(app, "LIVE")
+        child = app.child
+        child.stdin.close()
+        assert child.wait(timeout=PATIENCE) == 0
+        wait(app, "Stopped")
 
 
 @pytest.mark.parametrize("legacy", [True, False])
@@ -525,7 +633,7 @@ def test_beta5_motion_restarts_after_exit_with_latest_options(overlay, monkeypat
     app.poll()
     assert len(children) == 2
     assert app.child is children[1]
-    assert app.child.args[5:] == latest.arguments() + (["--demo"] if demo else [])
+    assert app.child.args[4:] == latest.arguments() + (["--demo"] if demo else [])
     assert app.child.args[app.child.args.index("--knees")+1] == "smooth"
     app.reader.join(timeout=2)
     assert app.events is not original_queue and app.wake.call_count == 4
@@ -609,33 +717,22 @@ def test_detection_switch_keeps_the_running_overlay(overlay, monkeypatch):
 
     app, _ = overlay
     app.configure(Settings(detect=False))
-    with socket.socket() as driver:
-        driver.bind((HOST, 0))
-        driver.listen()
-        driver.settimeout(5)
-        monkeypatch.setenv("LH_TELEMETRY_PORT", str(driver.getsockname()[1]))
+    with FakeDriver() as driver:
+        monkeypatch.setenv("LH_TELEMETRY_PORT", str(driver.port))
         app.start()
         child = app.child
         wait(app, "Waiting for openhouse", detect=False)
-        conn, _ = driver.accept()
-        with conn:
-            def send(i):
-                conn.sendall(json.dumps(dict(packet(i/10), type="state")).encode()+b"\n")
-
-            send(0)
-            wait(app, "LIVE", detect=False)
-            missing = app.status["missing"]
-            assert "Head" in missing
-            app.configure(Settings())
-            wait(app, "LIVE", detect=True)
-            for i in range(1, 41):
-                send(i)
-            wait(app, "LIVE", missing=[])
-            app.configure(Settings(detect=False))
-            wait(app, "LIVE", detect=False)
-            send(41)
-            wait(app, "LIVE", missing=missing)
-            assert app.child is child and not Settings.load().detect
+        driver.line = lambda t: dict(packet(t), type="state")
+        wait(app, "LIVE", detect=False)
+        missing = app.status["missing"]
+        assert "Head" in missing
+        app.configure(Settings())
+        wait(app, "LIVE", detect=True)
+        wait(app, "LIVE", missing=[])
+        app.configure(Settings(detect=False))
+        wait(app, "LIVE", detect=False)
+        wait(app, "LIVE", missing=missing)
+        assert app.child is child and not Settings.load().detect
 
 
 def test_detection_checkbox_applies_and_saves(overlay, tmp_path, monkeypatch):
@@ -672,12 +769,40 @@ def test_tracker_instructions_explain_how_to_retry():
     assert "off and back on" in guide and "lift each foot" in guide
 
 
-def test_saved_off_precedes_first_child_frame_and_owner_poll(overlay):
+def test_saved_off_precedes_first_child_frame_and_owner_poll(overlay, monkeypatch):
     app, _ = overlay
     app.configure(Settings(detect=False))
     assert Settings.load() == app.options
-    app.start()
-    assert app.events.get(timeout=10)["state"] == "Starting"
-    first = app.events.get(timeout=10)
-    assert first["state"] == "Waiting for openhouse"
-    assert not first["detect"]
+    # A silent fake driver. Without it the child would dial whatever the machine has on the telemetry port.
+    with socket.socket() as driver:
+        driver.bind((HOST, 0))
+        driver.listen()
+        driver.settimeout(60)
+        monkeypatch.setenv("LH_TELEMETRY_PORT", str(driver.getsockname()[1]))
+        app.start()
+        assert app.events.get(timeout=60)["state"] == "Starting"
+        first = app.events.get(timeout=60)
+        assert first["state"] == "Waiting for openhouse"
+        assert not first["detect"]
+        driver.accept()[0].close()  # the child listens to this test's driver and to no other
+
+
+def test_an_ended_overlay_may_take_its_time_on_a_busy_pc(overlay):
+    """Windows can need several seconds to finish a process that was ended. That is no failed stop."""
+    app, _ = overlay
+
+    class Child:
+        """Never closes on its own, and is gone five seconds after it was ended."""
+        stdin = io.BytesIO()
+        ended = False
+
+        def wait(self, timeout):
+            if not self.ended or timeout < 5:
+                raise subprocess.TimeoutExpired('overlay', timeout)
+
+        def terminate(self):
+            self.ended = True
+
+    app.child, app.reader, app.diagnostics = Child(), None, None
+    app.stop()
+    assert app.child is None and app.status == {'state': 'Stopped'} and not app.notice

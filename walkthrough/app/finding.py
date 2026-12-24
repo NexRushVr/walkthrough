@@ -107,7 +107,7 @@ def _overview(app):
             notes.append(('Placement unknown', home.INK))
     action = (Action('Show on timeline', lambda: app.show_moment(result.device or None,
                                                                  result.moment if result.clip else None), keep=True)
-              if data.activity else _report(app, 'Open full report', 'index.html'))
+              if data.activity and not result.live else _report(app, 'Open full report', 'index.html'))
     return Finding(result.rating, result.headline, (*lines, result.meaning), (action,),
                    pictures.figure(marks, callouts, notes), 'Tracker placement, tests and reports')
 
@@ -198,6 +198,15 @@ def _trusted_room(app):
     return not app.result.room_note and not app.data.body.get('inputs', {}).get('current_room')
 
 
+def _origin_notes(data):
+    """What is worth checking about the room origin, as lines under the card. The steps are in More detail."""
+    from walkthrough import room_origin
+    from walkthrough.findings import origin_name
+
+    return tuple((theme.WARN, notice.text) for notice in room_origin.notices(data.origin, origin_name(data.coverage))
+                 if notice.check)
+
+
 def _room(app):
     data = app.data
     result = data.cards['Room coverage']
@@ -205,20 +214,23 @@ def _room(app):
     rows, used = _floor(data)
     trusted = _trusted_room(app)
     check = app.station_check
+    origin = _origin_notes(data)
     if check and check.moved:
         lead = max(check.moved, key=lambda station: station.cm).channel
         picture = pictures.plan([(name, p) for _, name, p, _ in rows], lead=lead, color=pictures.AMBER,
                                 notes=(('Moved', pictures.AMBER, True), ('Top view', home.INK, False))
                                 ) if trusted and any(lead == name for _, name, _, _ in rows) else None
         return Finding(v.CHECK, check.summary, tuple(station.text() for station in check.moved),
-                       (_expand(app, 'What to do'),), picture, more)
-    move = (Action('Did a station move?', app.check_stations, not app.busy),) if app.can_check_stations and not check else ()
+                       (_expand(app, 'What to do'),), picture, more, notes=origin)
+    offered = app.can_check_stations and not check and not app.too_few_stations
+    move = (Action('Did a station move?', app.check_stations, not app.busy),) if offered else ()
     if result.rating not in (v.CHECK, v.PROBLEM) or not trusted:
         notes = [('Top view', home.MUTED, False)]
         if not used:
             notes.insert(0, ('No light measured', home.INK, True))
         return Finding(result.rating, result.headline, (result.meaning,), (_expand(app, 'Show all stations'), *move),
-                       pictures.plan([(name, p) for _, name, p, _ in rows], notes=notes) if rows and trusted else None, more)
+                       pictures.plan([(name, p) for _, name, p, _ in rows], notes=notes) if rows and trusted else None, more,
+                       notes=origin)
     index = data.ranked_stations[0][1]
     picture = None
     if row := next((row for row in rows if row[0] == index), None):
@@ -232,7 +244,7 @@ def _room(app):
                                        ('Whole recording', home.MUTED, False)))
     return Finding(result.rating, result.headline, (result.meaning, 'This check cannot explain an interruption.'),
                    (_report(app, 'Show area', f'occlusion_map.html#station-{index}'),
-                    _report(app, 'Open 3D room', 'room3d.html#coverage'), *move), picture, more)
+                    _report(app, 'Open 3D room', 'room3d.html#coverage'), *move), picture, more, notes=origin)
 
 
 def _trackers(app):
@@ -255,8 +267,24 @@ def _trackers(app):
         notes.append(('Check: confirmed', home.MUTED))
     if 'guess' in marks.values():
         notes.append(('Ring: estimate', home.MUTED))
-    return Finding(result.rating, result.headline, (result.meaning,), (_expand(app, 'Review placements'),),
-                   pictures.figure(marks, callouts, notes) if groups else None, 'All devices, placement and motion')
+    # A unit whose stored sensor layout differs is said here too, so nobody has to open More detail to learn it.
+    layout = app.data.health[0]
+    review, lines, extra = _expand(app, 'Review placements'), (result.meaning,), ()
+    actions = (review,)
+    if layout.rating == v.CHECK:
+        actions = (review, Action('See tracker health', lambda: app.navigate('Tracker health')))
+        if result.standing:  # The layout is the headline. The placements are the last line, with what to do about them.
+            own = 'It stores a different sensor layout. ' if result.device else ''
+            placed = v.trackers(app.data.body)
+            todo = placed.rating != v.GOOD or any(map(v.not_worn, app.data.body['devices'].values()))
+            lines = (own + 'Tracker health shows the numbers and a test to try.',
+                     f'{placed.headline} {placed.meaning}' if todo else placed.headline)
+            actions = actions[::-1]
+        else:
+            extra = ((theme.WARN, layout.headline),)
+    return Finding(result.rating, result.headline, lines, actions,
+                   pictures.figure(marks, callouts, notes) if groups else None, 'All devices, placement and motion',
+                   notes=extra)
 
 
 def _signal(row):
@@ -297,7 +325,7 @@ def _reflections(app):
         lead = min(rows, key=lambda row: (row[2][0]-x)**2 + (row[2][1]-z)**2)[1]
         notes = [(f'{len(points)} possible', pictures.AMBER, True),
                  ('bounce' if len(points) == 1 else 'bounces', pictures.AMBER, True),
-                 *([(f'Closest: {lead}', home.INK, False)] if lead else []), *notes]
+                 *([('Closest:', home.INK, False), (f'Base station {lead}', home.INK, False)] if lead else []), *notes]
     return Finding(result.rating, result.headline, (result.meaning,),
                    (_report(app, 'See points in 3D' if points else 'Open 3D view', 'room3d.html#reflections'),),
                    pictures.plan([(name, p) for _, name, p, _ in rows], lead=lead or None, points=points, notes=notes), more)

@@ -170,13 +170,12 @@ def test_timeline_maps_match_two_pass_reference(monkeypatch, minutes):
     assert radio_page.timeline_maps(events, {'A': 'One'}, minutes) == ([expected], set())
 
 
-def test_loaded_snapshot_reuses_role_map_and_releases_room_geometry(tmp_path, monkeypatch):
+def test_loaded_snapshot_reuses_role_map_and_releases_room_geometry(tmp_path, monkeypatch, demo_copy):
     import json
     from walkthrough import report
     from walkthrough.anonymize import ROOM_DATA
-    from walkthrough.app.demo import make_result
 
-    result = make_result(tmp_path)
+    result = demo_copy(tmp_path / 'synthetic-report')
     original = report.load_optional
     reads = []
 

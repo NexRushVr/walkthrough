@@ -775,16 +775,15 @@ def test_overview_shows_driver_and_match(app_module, replay, tmp_path):
     assert app.driver_info is None
 
 
-def test_overview_renders_the_driver_line(replay, tmp_path, monkeypatch):
+def test_overview_renders_the_driver_line(replay, tmp_path, monkeypatch, demo_copy):
     pytest.importorskip('imgui_bundle')
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
     monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path / 'home'))
     from imgui_bundle import imgui
     from walkthrough.app import main as main_module
-    from walkthrough.app.demo import make_result
 
     app = main_module.App(tmp_path, tmp_path)
-    app.load(make_result(tmp_path))
+    app.load(demo_copy(tmp_path / 'synthetic-report'))
     app.tool_info = 'Replay tool (found): lhtool 1.2.3'
     shown = []
     text_wrapped = imgui.text_wrapped

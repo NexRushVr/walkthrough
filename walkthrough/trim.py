@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 from tempfile import NamedTemporaryFile, gettempdir
 import zipfile
 import zlib
@@ -37,6 +38,14 @@ def _frames(path, start, end, cancel):
     # at a time so long recordings don't require a second trace in memory.
     for stamp, rows in groupby(_rows(path, start, end, cancel), key=lambda row: row['t']):
         yield stamp, sorted(rows, key=lambda row: row['serial'])
+
+
+class PastEnd(ValueError):
+    """The range ends after the last sample. duration is the recording's length in seconds."""
+
+    def __init__(self, duration, reason=''):
+        super().__init__(f'End exceeds the recording duration ({duration:.6f} s).{reason}')
+        self.duration = duration
 
 
 class NoTracking(ValueError):
@@ -77,17 +86,35 @@ def parity(full, cut, start, end, cancel=None):
     return f'PASS ({samples} samples, {changes} transitions, {poses} poses, max {worst:.6f} m)'
 
 
+def _outside(start, end, latest, cut):
+    """Refuse a range that starts or ends after the last sample, with the usable length. A cut-off recording
+    is shorter than the session was, so say that too."""
+    if end <= latest + 1e-6:
+        return
+    reason = f' {replay.CUT_OFF_CAUSE} Choose a range inside the part that is there.' if cut else ''
+    if start > latest + 1e-6:
+        raise ValueError(f'Start exceeds the recording duration ({latest:.6f} s).{reason}')
+    raise PastEnd(latest, reason)
+
+
 def _window(path, member, start, end, cancel, cut_off=None):
     context, pending = {}, []
     origin = None
     written = 0
     latest = 0.
+    cut = []
+
+    def found():
+        cut.append(True)
+        if cut_off is not None:
+            cut_off()
+
     with gzip.GzipFile(filename='', mode='wb', fileobj=member, mtime=0, compresslevel=1) as out:
         out.write(recording.MAGIC)
         # Interleaved USB lanes can arrive out of order. Test each report
         # independently, retaining endpoint changes in original file order.
         # Only complete records come back, so a clip of a cut-off recording is a complete recording itself.
-        for i, row in enumerate(recording.read_records(path, raw_endpoints=True, cut_off=cut_off)):
+        for i, row in enumerate(recording.read_records(path, raw_endpoints=True, cut_off=found)):
             if i % 4096 == 0:
                 replay.check_cancel(cancel)
             if row[0] == 'endpoint':
@@ -117,10 +144,10 @@ def _window(path, member, start, end, cancel, cut_off=None):
                 pending.clear()
             recording.write_report_record(out, host, ep, last, payload)
             written += 1
+    if origin is not None:
+        _outside(start, end, latest, cut)
     if not written:
         raise ValueError('No recording samples in this interval.')
-    if end > latest + 1e-6:
-        raise ValueError(f'End exceeds the recording duration ({latest:.6f} s).')
     return origin
 
 
@@ -151,13 +178,62 @@ def _member(name):
     return zipfile.ZipInfo(name)  # fixed member dates
 
 
-def package(inputs, path, start, end, digest, cancel=None, *, unvalidated=False, cut_off=None):
+def clip_room(room, stdout):
+    """The room map for a clip, without the saved rooms of other places. -> (bytes, rooms left out or None)
+
+    The replay tool only ever uses a saved room that holds a base station it hears (RoomMap::OnBaseSeen in
+    openhouse), so a room with none of this recording's stations cannot change the replay. Those are other
+    places and setups. Every room that holds a station the replay named anywhere in its output is kept as
+    it is, older layouts included, because the tool chooses between them itself, and so is a room the tool
+    said it used. The Bluetooth names and addresses serve no replay: only the serials that Walkthrough
+    ranks rooms by stay. The station list (baseStations) stays whole, because the tool reads every row
+    when it starts. Without a replay nothing says which stations were heard, and the map is copied whole
+    (None), as it is when no saved room holds one of them.
+    """
+    raw = room.read_bytes()
+    if stdout is None:
+        return raw, None
+
+    def stations(entry):
+        return {extract.station_id(base['serial']) for base in entry['bases']}
+
+    try:
+        saved = json.loads(raw)
+        heard, used = set(), set()
+        with replay.open_text(stdout) as events:
+            for line in events:
+                heard.update(int(serial, 16) for serial in re.findall('LHB-([0-9A-Fa-f]{8})', line))
+                used.update(re.findall(r'Using room (\S+) \(base', line))
+                if '"base"' in line:  # a station given as a number
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(event, dict) and type(event.get('base')) is int:
+                        heard.add(event['base'])
+        kept = [entry for entry in saved['rooms']
+                if entry.get('bases') and (stations(entry) & heard or str(entry.get('id')) in used)]
+        if not kept:
+            return raw, None
+        known = heard.union(*map(stations, kept))
+        slim = dict(saved, rooms=kept)
+        if 'bluetooth' in saved:
+            slim['bluetooth'] = [{'serial': row['serial']} for row in saved['bluetooth']
+                                 if extract.station_id(row['serial']) in known]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return raw, None  # no replay output to read, or not a map this reader understands: change nothing
+    return json.dumps(slim).encode(), len(saved['rooms']) - len(kept)
+
+
+def package(inputs, path, start, end, digest, cancel=None, *, unvalidated=False, cut_off=None, room=None):
+    """room is clip_room's result. Without it the room map is copied whole."""
+    room_bytes, left_out = room or (inputs.room.read_bytes(), None)
     if not 0 <= start < end or not math.isfinite(end):
         raise ValueError('Use finite recording seconds with 0 <= from < to.')
     with zipfile.ZipFile(path, 'x', allowZip64=True) as archive:
         with archive.open(_member('recording/clip.lhraw'), 'w', force_zip64=True) as member:
             origin = _window(inputs.recording, member, start, end, cancel, cut_off)
-        archive.writestr(_member('config/roommap.json'), inputs.room.read_bytes())
+        archive.writestr(_member('config/roommap.json'), room_bytes)
         with path.with_suffix('.log.gz').open('x+b') as buf:
             aligned = _sidecar(inputs.driver_log, buf, origin + start, origin + end, cancel)
             if aligned:
@@ -169,6 +245,11 @@ def package(inputs, path, start, end, digest, cancel=None, *, unvalidated=False,
                 f"at {start:.6f} to {end:.6f} s.\n"
                 + ('Matching driver rows kept. ' if aligned else 'No aligned driver rows kept. ')
                 + 'Wall-clock logs and unaligned rows omitted.\n')
+        if left_out is None:
+            note += 'Room map copied whole.\n'
+        else:
+            note += (f"Room map: {left_out} other saved room{'s' if left_out != 1 else ''} left out, "
+                     'with the Bluetooth names. The station list is whole.\n')
         if unvalidated:
             note += 'Replay parity unvalidated.\n'
         if inputs.clip and inputs.clip.get('sha256'):
@@ -224,7 +305,7 @@ class _Clip:
 
 
 def _stage(clip, inputs, digest, full, tool, scratch, cleanup, progress, fraction, cancel,
-           *, no_cache, cache_root, anonymize, replay_priority, cut_off=None):
+           *, no_cache, cache_root, anonymize, replay_priority, cut_off=None, room=None):
     clip.target.parent.mkdir(parents=True, exist_ok=True)
     for first in (_starts(clip.start) if full else [clip.start]):
         detail = clip.describe(first)
@@ -235,7 +316,7 @@ def _stage(clip, inputs, digest, full, tool, scratch, cleanup, progress, fractio
             folder = Path(attempt)
             packed = folder / 'clip.zip'
             origin = package(inputs, packed, first, clip.end, digest, cancel, unvalidated=full is None,
-                             cut_off=cut_off)
+                             cut_off=cut_off, room=room)
             # Validate the exact file that will be renamed. Never open the final
             # path for writing, even when scratch is on a different volume.
             with NamedTemporaryFile(dir=clip.target.parent, prefix='.walkthrough-', suffix='.zip', delete=False) as dest:
@@ -327,10 +408,17 @@ def trim(source, out, *, start=None, end=None, clip=None, active_only=False, pre
         scratch = Path(temporary)
         full = cache = None
         if not no_validate or clip is not None or active_only:
+            fits = None
+            if clip is None and not active_only:
+                # A range past the end fails here, before the replay. _window stays the judge of every cut.
+                # The extra tail may pass the end: it is shortened below.
+                def fits(seconds, cut):
+                    _outside(max(0., start - pre), end, seconds, cut)
+
             run = analysis.analyze(source, scratch, lhtool, progress, cancel, room, anonymize=anonymize,
                                    no_cache=no_cache, cache_root=cache_root, need_arrays=clip is not None or active_only,
                                    expected_recording=expected_recording, expected_room=expected_room,
-                                   replay_priority=replay_priority)
+                                   replay_priority=replay_priority, duration_check=fits)
             inputs, lhtool, full, cache = run.inputs, run.tool, run.result, run.cache
         else:
             inputs = source if isinstance(source, replay.Inputs) else replay.intake(
@@ -349,6 +437,7 @@ def trim(source, out, *, start=None, end=None, clip=None, active_only=False, pre
             announce('No non-quiet stretches.')
             return []
         outputs, skipped = [], 0
+        room_map = clip_room(inputs.room, full.stdout if full else None)
         cut = set()  # every cut reads the source to its end and finds out
         for i, (a, b) in enumerate(ranges, 1):
             number = i - skipped
@@ -357,11 +446,21 @@ def trim(source, out, *, start=None, end=None, clip=None, active_only=False, pre
                 raise FileExistsError('Output already exists. Choose a new destination.')
             selection = _Clip(clip or clip_number or number, a, b, target)
             fraction = .6 + .35 * (i-1) / len(ranges)
+
+            def stage(selection):
+                return _stage(selection, inputs, digest, None if no_validate else full, lhtool,
+                              scratch, cleanup, progress, fraction, cancel, no_cache=no_cache,
+                              cache_root=cache_root, anonymize=anonymize, replay_priority=replay_priority,
+                              cut_off=lambda: cut.add(True), room=room_map)
+
             try:
-                outputs.append(_stage(selection, inputs, digest, None if no_validate else full, lhtool,
-                                      scratch, cleanup, progress, fraction, cancel, no_cache=no_cache,
-                                      cache_root=cache_root, anonymize=anonymize, replay_priority=replay_priority,
-                                      cut_off=lambda: cut.add(True)))
+                try:
+                    outputs.append(stage(selection))
+                except PastEnd as late:
+                    # Only the extra tail passes the end: stop there, as --clip and --active-only do.
+                    if not (post and end is not None and end <= late.duration < b):
+                        raise
+                    outputs.append(stage(replace(selection, end=late.duration)))
             except NoTracking:
                 if not active_only:
                     raise

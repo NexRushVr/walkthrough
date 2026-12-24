@@ -5,6 +5,7 @@ from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from html import escape
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sys
@@ -12,7 +13,7 @@ import sys
 import numpy as np
 
 from . import anonymize, catalog, extract, inventory, loss_map, replay, report, saved, verdicts
-from .body_roles import ROLES, placement
+from .body_roles import ROLES, not_worn, placement
 from .safe_tree import TemporaryFolder, make_dir
 
 
@@ -26,9 +27,30 @@ def role(row):
     return placement(row.get('confirmed_role') or row.get('guess'))
 
 
-def matching_placements(a, b):
-    """The whole setup must match, including trackers outside the selected pair."""
-    first, second = ({device: role(row) for device, row in side[0]['devices'].items()} for side in (a, b))
+def unworn(a, b, selected=()):
+    """Trackers that hardly moved and look not worn in both recordings. They have no placement to compare."""
+    first, second = (side[0]['devices'] for side in (a, b))
+    return {device for device in first.keys() & second.keys()
+            if device not in selected and not_worn(first[device]) and not_worn(second[device])}
+
+
+def left_out(a, b, matched):
+    """The unworn trackers that the placement check skips. Only private reports of the same trackers get there."""
+    if (any(side[0].get('anonymized') for side in (a, b)) or a[0]['devices'].keys() != b[0]['devices'].keys()
+            or any(x != y for x, y, _ in matched)):
+        return set()
+    return unworn(a, b, {x for x, _, _ in matched})
+
+
+def matching_placements(a, b, selected=()):
+    """The whole setup must match, including trackers outside the selected pair.
+
+    A tracker that looks not worn both times is not part of the setup. One of the selected pair,
+    or one worn in only one of the recordings, still counts.
+    """
+    spare = unworn(a, b, selected)
+    first, second = ({device: role(row) for device, row in side[0]['devices'].items() if device not in spare}
+                     for side in (a, b))
     positions = set(first.values())
     return (first == second and len(positions) == len(first)
             and positions.isdisjoint({'unknown', 'foot', 'hand', 'knee', 'elbow'}))
@@ -340,6 +362,16 @@ def analyze(a, b, mappings=(), roles=()):
                     'Current saved room used. Verify the capture pairing.')
             if note not in room_notes:
                 room_notes.append(note)
+    if spare := len(left_out(a, b, matched)):
+        room_notes.append(f'{spare} tracker hardly moved in both recordings and looks not worn. '
+                          'It is left out of the placement check. If you wore it, confirm its placement.'
+                          if spare == 1 else
+                          f'{spare} trackers hardly moved in both recordings and look not worn. '
+                          'They are left out of the placement check. If you wore one, confirm its placement.')
+    for name, side in zip('AB', (a, b)):
+        if side[0].get('cut_off') is True:
+            warnings.append(f'Recording {name} {replay.CUT_OFF_CAUSE.removeprefix("This recording ")} '
+                            'The comparison uses the part that is there.')
     if room['status'] == 'differs':
         reasons.append('Room conditions differ.')
         warnings.append('Room change: ' + ', '.join(room['differences']) + '.')
@@ -347,7 +379,7 @@ def analyze(a, b, mappings=(), roles=()):
     duplicate = keys[0] and keys[0] == keys[1]
     if duplicate:
         reasons.append('Both reports use the same recording.')
-    elif a[0].get('session_id') and a[0]['session_id'] == b[0].get('session_id'):
+    elif report.same_session(a[0], b[0]):
         duplicate = True
         # Same tracked positions, whatever the file bytes (a recompressed or renamed copy).
         reasons.append('Identical tracked paths. Cannot establish independent recordings.')
@@ -453,7 +485,7 @@ def _caveats(a, b, matched, result, duplicate):
         reasons.append('Anonymous labels cannot verify the same trackers. Compare the private originals.')
     elif a[0]['devices'].keys() != b[0]['devices'].keys() or any(x != y for x, y, _ in matched):
         reasons.append('The trackers differ. Use the same trackers and select the same device both times.')
-    elif not matching_placements(a, b):
+    elif not matching_placements(a, b, {x for x, _, _ in matched}):
         reasons.append('Tracker placements differ or are unclear. Check every tracker, including left and right.')
     for x, y, _ in matched:
         exposure = [pose_seconds(a, x), pose_seconds(b, y)]
@@ -592,9 +624,8 @@ def load_session(source, linked, tool, stack, anonymous, no_cache, replay_priori
             if anonymous:
                 output.enter_context(redirect_stdout(None))
                 output.enter_context(redirect_stderr(None))
-            ran = cli.run_all(source, folder, lhtool=tool, no_cache=fresh, replay_priority=replay_priority)
-        if ran.recording_note:
-            print(ran.recording_note, file=sys.stderr, flush=True)  # fixed text: fine in an anonymous comparison too
+            # A cut-off recording is said once, by analyze, which names the side.
+            cli.run_all(source, folder, lhtool=tool, no_cache=fresh, replay_priority=replay_priority)
     data = inventory.report_set(folder)
     if linked:
         # The linked report supplies the solved map and measured channels. Only
@@ -623,6 +654,13 @@ def run(args):
     out = catalog.physical_path(args.out)
     saved.check_output(out)
     catalog.check_report_folder(out)
+    # Both replays can take minutes. Find a folder that write() would refuse before them, not after.
+    # Existing first: the files of an earlier comparison in it would read as a location conflict.
+    if os.path.lexists(out):
+        raise FileExistsError('Output already exists. Choose a new folder with --out.')
+    catalog.check_location(out, forbid_catalog=True)
+    if args.catalog:
+        catalog.check_library(args.catalog)
     with ExitStack() as stack:
         a, b = [load_session(path, linked, args.lhtool, stack, args.anonymize, args.no_cache, args.replay_priority)
                 for path, linked in ((args.a, args.report_a), (args.b, args.report_b))]

@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from test_cli import run_cli
+from test_origin import reset_is_explained
 from walkthrough import replay, station_check as sc
 
 IDS = [0xA0000001 + i for i in range(6)]
@@ -61,7 +62,7 @@ def test_unchanged_room_in_another_frame(tmp_path):
     result = check(tmp_path, room(), room(frame=FRAME))
     assert [s.state for s in result.stations] == ['same'] * 6
     assert result.summary == 'No station moved. All 6 stations are where the map says.'
-    assert result.lines()[1] == 'Station on channel 1: where the map says'
+    assert result.lines()[1] == 'Base station 1: where the map says'
     assert sc.RELEARN not in result.lines()
 
 
@@ -72,11 +73,11 @@ def test_normal_scatter_is_not_a_move(tmp_path):
 
 
 @pytest.mark.parametrize('change,text', [
-    (dict(moved={2: (.03, 0, .04)}), 'Station on channel 3: moved about 5 cm'),
-    (dict(moved={2: (1.1, 0, 0)}), 'Station on channel 3: moved about 110 cm'),
-    (dict(turned={2: 2.4}), 'Station on channel 3: turned about 2 degrees'),
+    (dict(moved={2: (.03, 0, .04)}), 'Base station 3: moved about 5 cm'),
+    (dict(moved={2: (1.1, 0, 0)}), 'Base station 3: moved about 110 cm'),
+    (dict(turned={2: 2.4}), 'Base station 3: turned about 2 degrees'),
     (dict(turned={2: 25}, moved={2: (.03, 0, .04)}),
-     'Station on channel 3: moved about 5 cm and turned about 25 degrees'),
+     'Base station 3: moved about 5 cm and turned about 25 degrees'),
 ])
 def test_one_moved_station_does_not_blame_the_others(tmp_path, change, text):
     result = check(tmp_path, room(), room(frame=FRAME, **change))
@@ -102,7 +103,7 @@ def test_little_light_is_not_a_move(tmp_path):
     seen = {i: 5000 for i in range(6)} | {3: 200}
     result = check(tmp_path, room(), room(frame=FRAME, observations=seen, moved={3: (.5, 0, 0)}))
     assert [s.state for s in result.stations].count('unknown') == 1 and not result.moved
-    assert 'Station on channel 4: not enough light to tell' in result.lines()
+    assert 'Base station 4: not enough light to tell' in result.lines()
     assert result.summary == '5 stations are where the map says. 1 could not be checked.'
 
 
@@ -129,7 +130,76 @@ def test_three_stations_need_a_clearer_move(tmp_path):
     small = check(tmp_path, room(3), room(3, frame=FRAME, turned={1: 1.8}), 3)
     assert not small.moved and not small.problem
     large = check(tmp_path, room(3), room(3, frame=FRAME, moved={1: (.3, 0, .4)}), 3)
-    assert [s.text() for s in large.moved] == ['Station on channel 2: moved about 50 cm']
+    assert large.problem == sc.THREE and not large.moved
+
+
+def test_three_stations_never_name_a_culprit(tmp_path):
+    """One station moved, or the other two moved together: the same picture when only three are on."""
+    shift = (.06, 0, .08)
+    one = check(tmp_path, room(3), room(3, frame=FRAME, moved={1: shift}), 3)
+    pair = check(tmp_path, room(3), room(3, frame=FRAME, moved={0: shift, 2: shift}), 3)
+    for result in (one, pair):
+        assert result.summary == sc.THREE and not result.moved
+        assert result.lines() == [
+            sc.THREE, 'Base station 1: fits one other station, which is too few to tell',
+            'Base station 2: does not fit the other two: about 10 cm and 0 degrees off',
+            'Base station 3: fits one other station, which is too few to tell', sc.MORE_STATIONS]
+        assert sc.RELEARN not in result.lines() and 'Reset room' not in ' '.join(result.lines())
+    assert 'whether it moved or the other two did' in sc.THREE
+    # A room with more stations of which only three are well measured on both sides is the same case.
+    seen = {i: 5000 for i in range(4)} | {3: 200}
+    thin = check(tmp_path, room(4), room(4, frame=FRAME, observations=seen, moved={1: shift}), 4)
+    assert thin.summary == sc.THREE and not thin.moved
+    assert 'Base station 4: not enough light to tell' in thin.lines()
+    # Three stations that agree are still a clean answer.
+    assert check(tmp_path, room(3), room(3, frame=FRAME), 3).summary == 'No station moved. All 3 stations are where the map says.'
+
+
+@pytest.mark.parametrize('moved', [
+    {1: (.06, 0, .08), 2: (.06, 0, .08)},      # two of four moved together: two pairs, no majority
+    {1: (.06, 0, .08), 2: (0, .2, 0)},         # two of four moved each their own way
+])
+def test_two_of_four_moved_names_no_single_station(tmp_path, moved):
+    result = check(tmp_path, room(4), room(4, frame=FRAME, moved=moved), 4)
+    assert result.summary == sc.DISAGREE and not result.moved
+    assert result.lines() == [sc.DISAGREE, *(f'Base station {n}: could not tell' for n in (1, 2, 3, 4)), sc.RESET]
+    assert 'do not agree with each other' in sc.DISAGREE and 'Reset room' not in sc.DISAGREE
+
+
+def test_one_of_four_is_named_because_three_agree(tmp_path):
+    result = check(tmp_path, room(4), room(4, frame=FRAME, moved={1: (.06, 0, .08)}), 4)
+    assert [s.text() for s in result.moved] == ['Base station 2: moved about 10 cm'] and not result.problem
+
+
+def test_reset_room_is_never_named_without_a_reason_a_copy_and_its_cost():
+    for text in (sc.RELEARN, sc.RESET):
+        assert reset_is_explained(text), text
+    assert sc.RESET.startswith('Only if tracking stays off after you restart SteamVR: first save a bug report')
+    assert sc.RELEARN.startswith('openhouse usually relearns a moved station by itself. Only if tracking is still off '
+                                 'next time: first save a bug report')
+    for text in (sc.DISAGREE, sc.THREE, sc.FEW, sc.THIN_MAP, sc.AMBIGUOUS, sc.MORE_STATIONS, sc.ORIGIN_ABSENT):
+        assert 'Reset room' not in text
+
+
+def test_saved_origin_that_was_not_seen_is_said_to_be_unchecked(tmp_path):
+    saved = room(5)
+    saved['bases'][4].update(origin=True, observations=1)
+    result = check(tmp_path, saved, room(4, frame=FRAME), 4)       # the recording has four of the five
+    assert result.summary == 'No station moved. All 4 stations are where the map says.'
+    assert result.notes == (sc.ORIGIN_ABSENT,) and result.lines()[-1] == sc.ORIGIN_ABSENT
+    assert all('(origin)' not in line for line in result.lines())
+    moved = check(tmp_path, saved, room(4, frame=FRAME, moved={1: (.06, 0, .08)}), 4)
+    assert moved.lines()[-2:] == [sc.ORIGIN_ABSENT, sc.RELEARN]
+
+
+def test_saved_origin_is_marked_when_it_was_checked(tmp_path):
+    saved = room(4)
+    saved['bases'][1].update(origin=True, observations=1)
+    learned = room(4, frame=FRAME, moved={1: (.06, 0, .08)})
+    result = check(tmp_path, saved, learned, 4)
+    assert [s.text() for s in result.moved] == ['Base station 2 (origin): moved about 10 cm']
+    assert result.notes == () and [s.origin for s in result.stations] == [False, True, False, False]
+    assert check(tmp_path, saved, room(4, frame=FRAME), 4).lines()[2] == 'Base station 2 (origin): where the map says'
 
 
 def test_unmeasured_saved_position_is_not_a_move(tmp_path):
@@ -138,12 +208,12 @@ def test_unmeasured_saved_position_is_not_a_move(tmp_path):
         saved['bases'][2]['observations'] = count
         result = check(tmp_path, saved, room(frame=FRAME, moved={2: (.12, 0, 0)}))
         assert not result.moved
-        assert 'Station on channel 3: the map has no settled position to compare with' in result.lines()
+        assert 'Base station 3: the map has no settled position to compare with' in result.lines()
     saved = room()
     for base in saved['bases']:
         base['observations'] = sc.MEASURED  # just enough: compared
     result = check(tmp_path, saved, room(frame=FRAME, moved={2: (.12, 0, 0)}))
-    assert [s.text() for s in result.moved] == ['Station on channel 3: moved about 12 cm']
+    assert [s.text() for s in result.moved] == ['Base station 3: moved about 12 cm']
 
 
 def test_thin_map_says_it_is_the_map(tmp_path):
@@ -152,17 +222,17 @@ def test_thin_map_says_it_is_the_map(tmp_path):
         base['observations'] = sc.MEASURED // 2
     result = check(tmp_path, saved, room(4, frame=FRAME, moved={2: (.12, 0, 0)}), 4)
     assert result.summary == sc.THIN_MAP and not result.moved
-    assert result.lines().count('Station on channel 3: the map has no settled position to compare with') == 1
+    assert result.lines().count('Base station 3: the map has no settled position to compare with') == 1
 
 
 def test_station_without_a_channel_is_still_listed(tmp_path):
     result = check(tmp_path, room(), room(frame=FRAME, moved={5: (.5, 0, 0)}), 5)
-    assert [s.text() for s in result.moved] == ['Station with an unknown channel: moved about 50 cm']
+    assert [s.text() for s in result.moved] == ['Base station with an unknown channel: moved about 50 cm']
 
 
 def test_no_answer_is_not_blamed_on_light(tmp_path):
     result = check(tmp_path, room(), room(frame=FRAME, moved={0: (.2, 0, 0), 1: (0, .3, 0), 2: (0, 0, .4)}))
-    assert result.lines()[1] == 'Station on channel 1: could not tell'
+    assert result.lines()[1] == 'Base station 1: could not tell'
 
 
 def test_a_move_must_not_depend_on_which_saved_layout_is_right(tmp_path):
@@ -170,6 +240,13 @@ def test_a_move_must_not_depend_on_which_saved_layout_is_right(tmp_path):
     result = check(tmp_path, [now, stale], room(frame=FRAME))
     assert result.summary == sc.AMBIGUOUS and not result.moved
     assert not check(tmp_path, [now, stale | dict(updated=1)], room(frame=FRAME)).problem
+
+
+def test_three_stations_that_do_not_fit_one_saved_layout_may_fit_another(tmp_path):
+    older, newer = room(3) | dict(updated=1), room(3, moved={1: (.12, 0, 0)}) | dict(updated=5)
+    result = check(tmp_path, [older, newer], room(3, frame=FRAME), 3)
+    assert result.lines() == [sc.AMBIGUOUS, *(f'Base station {n}: could not tell' for n in (1, 2, 3))]
+    assert check(tmp_path, [newer], room(3, frame=FRAME), 3).problem == sc.THREE
 
 
 @pytest.fixture
@@ -199,7 +276,7 @@ def test_replays_without_the_saved_map(recorded):
     before = {path: path.read_bytes() for path in source.parent.iterdir() if path.is_file()}
     stages = []
     result = sc.run(source, scratch, lhtool=tool, progress=lambda *stage: stages.append(stage))
-    assert [s.text() for s in result.moved] == ['Station on channel 2: moved about 10 cm']
+    assert [s.text() for s in result.moved] == ['Base station 2: moved about 10 cm']
     assert {path: path.read_bytes() for path in before} == before
     assert not list(scratch.iterdir())
     assert stages[-1] == ('Comparing the base stations', .9)
@@ -284,7 +361,7 @@ def test_app_check(opened, monkeypatch):
         assert opened.tab == 'Base stations' and opened.data is not None
         shown.clear()
         render()
-        assert 'Station on channel 2: moved about 10 cm' in shown and sc.RELEARN in shown
+        assert 'Base station 2: moved about 10 cm' in shown and sc.RELEARN in shown
     assert not opened.draw_failures
     opened.load(opened.result, opened.data)
     assert opened.station_check is None
@@ -292,6 +369,25 @@ def test_app_check(opened, monkeypatch):
     opened._start(lambda *_: 1 / 0)
     assert opened.station_check is None
     opened.worker.join(30)
+
+
+def test_app_shows_what_the_check_could_not_tell(opened, monkeypatch):
+    from test_app_safety import frames
+    from walkthrough.app import tips
+
+    shown = []
+    for name in ('text', 'colored'):
+        draw = getattr(tips, name)
+        monkeypatch.setattr(tips, name, lambda *a, _draw=draw, **k: (shown.append(a[-1]), _draw(*a, **k))[1])
+    opened.navigate('Base stations')
+    odd = sc.Station('2', sc.UNKNOWN, 10., 0., f'{sc.ODD}: about 10 cm and 0 degrees off')
+    opened.station_check = sc.Check((odd,), sc.THREE, (sc.MORE_STATIONS, sc.ORIGIN_ABSENT))
+    with frames(opened) as render:
+        render()
+        for line in (sc.THREE, odd.text(), sc.MORE_STATIONS, sc.ORIGIN_ABSENT):
+            assert line in shown, line
+        assert sc.RELEARN not in shown
+    assert not opened.draw_failures
 
 
 def test_app_offers_no_check_without_the_recording(opened):

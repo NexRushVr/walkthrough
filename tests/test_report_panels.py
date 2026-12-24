@@ -9,13 +9,12 @@ from test_app_safety import frames, press
 from test_report_evidence import clipped_recovery
 from walkthrough import verdicts as v
 from walkthrough.app import panels
-from walkthrough.app.demo import make_result
 from walkthrough.app.main import App
 
 
 @pytest.fixture(scope='module')
-def report(tmp_path_factory):
-    return make_result(tmp_path_factory.mktemp('report'))
+def report(tmp_path_factory, demo_copy):
+    return demo_copy(tmp_path_factory.mktemp('report') / 'synthetic-report')
 
 
 @pytest.mark.parametrize('field', ['reacquired_base', 'duration_s', 'roles', 'adjusted_seen'])

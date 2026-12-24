@@ -19,15 +19,20 @@ from walkthrough import anonymize, cli, replay
 from walkthrough.safe_tree import TemporaryFolder, remove_made
 from walkthrough.report import load_report_set
 
-from . import safety
+from . import jobs, safety
 from .output import destination, staged_output
 
 
 HTML = ('index.html', *(name for name, _ in cli.PAGES))
 EDGE_FLAGS = ('--no-first-run', '--no-default-browser-check', '--disable-background-networking',
               '--disable-component-update', '--disable-sync', '--disable-extensions', '--disable-default-apps',
-              '--disable-domain-reliability', '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND')
+              '--disable-domain-reliability', '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND',
+              # With __COMPAT_LAYER set, Edge would start itself again without it, and the process we know would end.
+              '--edge-skip-compat-layer-relaunch')
 WIDTH, HEIGHT, MAX_PNG_HEIGHT = 1440, 900, 8000
+# On a busy PC Edge has needed more than two minutes to start. While its process runs, it is waited for.
+START_S, SLOW_START_S, PAGE_S = 600, 20, 120
+SLOW_START = 'Waiting for Microsoft Edge, up to 10 minutes. The HTML pages are saved even if it does not start'
 VIEW_SETTLE_S = 60  # a window just opened may not have locked its profile yet
 _views = []  # (profile, identity, opened, process) for each Edge window this process opened
 _views_lock = Lock()
@@ -114,7 +119,7 @@ class _DevTools:
         replay.check_cancel(self.cancel)
         self.sequence += 1
         self.socket.send(json.dumps({'id': self.sequence, 'method': method, 'params': params}))
-        deadline = monotonic() + 45
+        deadline = monotonic() + PAGE_S
         while monotonic() < deadline:
             replay.check_cancel(self.cancel)
             try:
@@ -136,11 +141,14 @@ class _DevTools:
         return result['result'].get('value')
 
 
-def _edge_target(profile, process, cancel):
+def _edge_target(profile, process, cancel, on_progress=lambda *_: None):
     marker = profile / 'DevToolsActivePort'
-    deadline = monotonic() + 20
-    while monotonic() < deadline and process.poll() is None:
+    started, told = monotonic(), False
+    while monotonic() < started + START_S and process.poll() is None:
         replay.check_cancel(cancel)
+        if not told and monotonic() > started + SLOW_START_S:
+            on_progress(SLOW_START, .45)
+            told = True
         if marker.is_file():
             port, _, _ = marker.read_text(encoding='ascii').partition('\n')
             if port.isdecimal():
@@ -161,7 +169,7 @@ def _capture(devtools, source, target):
     navigation = devtools.call('Page.navigate', url=url)
     if navigation.get('errorText'):
         raise RuntimeError(f'Edge could not open {source.name}: {navigation["errorText"]}')
-    deadline = monotonic() + 20
+    deadline = monotonic() + PAGE_S
     room = source.name == 'room3d.html'
     ready = 'document.querySelector("#stage")?.dataset.loaded === "true"' if room else 'true'
     while monotonic() < deadline:
@@ -197,11 +205,12 @@ def _render_pngs(edge, staging, scratch, on_progress, cancel):
         profile = Path(profile_name)
         command = [str(edge), f'--user-data-dir={profile}', *EDGE_FLAGS, '--headless=new', '--remote-debugging-port=0',
                    '--enable-unsafe-swiftshader', '--use-angle=swiftshader', '--hide-scrollbars', 'about:blank']
-        with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              creationflags=replay.BELOW_NORMAL | replay.NO_WINDOW) as process:
+        with (subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               creationflags=replay.BELOW_NORMAL | replay.NO_WINDOW | jobs.SUSPENDED) as process,
+              jobs.own(process)):
             endpoint = None
             try:
-                endpoint = _edge_target(profile, process, cancel)
+                endpoint = _edge_target(profile, process, cancel, on_progress)
                 with closing(websocket.create_connection(endpoint, timeout=1, suppress_origin=True,
                                                          http_no_proxy=['127.0.0.1'])) as socket:
                     devtools = _DevTools(socket, cancel)
@@ -222,8 +231,6 @@ def _render_pngs(edge, staging, scratch, on_progress, cancel):
                                                                  http_no_proxy=['127.0.0.1'])) as socket:
                             socket.send('{"id":1,"method":"Browser.close"}')
                             process.wait(timeout=6)
-                if process.poll() is None:
-                    process.terminate()
 
 
 def export(result, parent, scratch, on_progress=lambda *_: None, cancel=None):

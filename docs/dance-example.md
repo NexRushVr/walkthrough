@@ -6,7 +6,7 @@ One VRChat dance, recorded twice at the same time: once as video, and once as th
 
 ## What was recorded
 
-- **Tracking:** nine VIVE Trackers 3.0 (head, chest, waist, elbows, knees and feet), two Index controllers and seven Lighthouse 2.0 base stations, all running on [openhouse](https://github.com/YusufOzmen01/openhouse). openhouse's **Record Session** saved the raw light and motion-sensor data.
+- **Tracking:** nine VIVE Trackers 3.0 (head, chest, waist, elbows, knees and feet), two Index controllers and seven Lighthouse 2.0 base stations, all running on [openhouse](https://github.com/YusufOzmen01/openhouse). openhouse's **Record session** saved the raw light and motion-sensor data.
 - **Video:** OBS recording the VRChat camera in 4K at 60 fps, with the song that was playing.
 - **Clones:** the copies dancing next to the avatar come from [Echo Easy](https://github.com/NexRushVr/echo-easy), described below.
 
@@ -32,6 +32,8 @@ The [example-dance-1](https://github.com/NexRushVr/walkthrough/releases/tag/exam
 
 Serials, names, pairing data, receiver logs and dates were removed or replaced. The device IDs inside the recording are made up. Replaying the cleaned recording gives the same body roles and wireless results as the original. What remains is real: the room layout, the dance and the dancer's proportions.
 
+Commands on this page start with `python`. If you installed Walkthrough as the [README](../README.md#get-the-app) shows, type `py -3.12` instead.
+
 To build the reports yourself, get `lhtool.exe` from an [openhouse release](https://github.com/YusufOzmen01/openhouse/releases), close SteamVR, and run:
 
 ```powershell
@@ -52,8 +54,8 @@ When you film clips, set **Clones > Settings > Indicator** to **Off**, or your o
 
 ## Try it with your own dance
 
-1. Turn on **Record Session** in openhouse before you start OBS, and clap where the camera can see it.
-2. Turn Record Session off afterwards. openhouse saves the recording and a bug-report zip in `Documents\openhouse reports`.
+1. Choose **Record session** in openhouse before you start OBS, and clap where the camera can see it.
+2. Choose **Stop recording** afterwards. openhouse saves the recording and a bug-report zip in `Documents\openhouse reports`.
 3. Run Walkthrough on the zip to see coverage, wireless loss and body roles for that dance.
 
 Before you share a recording, read [Before you share a report](reports.md#before-you-share-a-report). A raw recording shows your room and how you move.

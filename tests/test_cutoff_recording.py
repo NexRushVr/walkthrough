@@ -211,12 +211,11 @@ def test_anonymous_run_names_nothing(crash, tmp_path, capsys):
 def test_other_damage_is_still_refused(crash, tmp_path, capsys, damage):
     source, tool, scratch, _, packed = crash
     data, expected, python = {
-        'middle': (broken_inside(gzip.decompress(packed)), 'invalid gzip capture: Error -3', zlib.error),
-        'checksum': (packed[:-8] + bytes(4) + packed[-4:], 'invalid gzip capture: CRC check failed', gzip.BadGzipFile),
+        'middle': (broken_inside(gzip.decompress(packed)), recording.DAMAGED, zlib.error),
+        'checksum': (packed[:-8] + bytes(4) + packed[-4:], recording.DAMAGED, gzip.BadGzipFile),
         'not gzip': (b'not a recording ' * 64, 'not an .lhraw file (bad magic)', gzip.BadGzipFile),
-        # Cut before the first eight bytes: nothing to use, so it is refused as before.
-        'no header': (packed[:12], 'invalid gzip capture: Compressed file ended before the end-of-stream marker',
-                      EOFError),
+        # Cut before the first eight bytes: nothing to use, so it is refused, in plain words.
+        'no header': (packed[:12], recording.CUT_AT_START, EOFError),
     }[damage]
     with pytest.raises(python):
         gzip.decompress(data)
@@ -226,9 +225,9 @@ def test_other_damage_is_still_refused(crash, tmp_path, capsys, damage):
     assert run(source, tool, tmp_path / 'report', scratch) == 1
     error = capsys.readouterr().err.splitlines()[-1]
     assert error.startswith(f'walkthrough: {expected}')
-    assert error.endswith('. Export a fresh report including a recording.')
+    assert error.endswith('. Export a fresh report including a recording.') == (damage == 'not gzip')
     assert not (tmp_path / 'report').exists()
-    with pytest.raises(ValueError, match='invalid gzip capture|not an .lhraw file'):
+    with pytest.raises(ValueError, match='This recording is damaged|not an .lhraw file|cut off at the very start'):
         trim.trim(source, tmp_path / 'clip.zip', start=1, end=2, lhtool=tool, scratch_dir=scratch)
     assert not (tmp_path / 'clip.zip').exists()
 
@@ -288,17 +287,18 @@ def test_other_commands_say_it_too(crash, tmp_path, monkeypatch):
     assert stages.count(replay.CUT_OFF_NOTE) == 1
 
 
-def test_compare_says_it(crash, tmp_path, capsys):
-    from contextlib import ExitStack
-    from walkthrough import compare
-
-    source, tool, scratch, _, _ = crash
-    for anonymous in (False, True):
-        with ExitStack() as stack:
-            compare.load_session(source, None, tool, stack, anonymous, False)
+def test_compare_says_it_once(crash, tmp_path, capsys):
+    source, tool, _, _, packed = crash
+    whole = source.with_name('recording-whole.lhraw')
+    whole.write_bytes(packed)
+    for name, extra in (('private', ()), ('shared', ('--anonymize',))):
+        assert cli.main(['compare', str(source), str(whole), '--map', f'A:{DEVICES[0]}=B:{DEVICES[0]}',
+                         '--lhtool', str(tool), '--out', str(tmp_path / 'compared' / name), *extra]) == 0
         console = capsys.readouterr()
-        assert console.err.splitlines().count(replay.CUT_OFF_NOTE) == 1
-        if anonymous:
+        said = [line for line in (console.out + console.err).splitlines() if 'cut off' in line]
+        assert said == ['Warning: Recording A was cut off, probably because SteamVR closed while it was being saved. '
+                        'The comparison uses the part that is there.']  # the side is named, and nothing repeats it
+        if extra:
             for private in (str(tmp_path), SECRET, source.name, source.stem):
                 assert private not in console.out + console.err
 

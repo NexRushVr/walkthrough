@@ -83,7 +83,8 @@ def pick(app, clip, number, active_only):
         def work(progress, cancel):
             def clip_progress(_, fraction):
                 action = 'Preparing active parts' if active_only else 'Preparing the clip'
-                progress(f'{action} ({priority} speed)', fraction)
+                # The replay's first steps report small fractions, which the status line reads as preflight checks.
+                progress(f'{action} ({priority} speed)', max(fraction, .08))
 
             target = replay._scratch_location(replay.local_path(folder)) / name
             if os.path.lexists(target):

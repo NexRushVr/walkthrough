@@ -1031,7 +1031,8 @@ def test_compare_zip_and_refuse_mixed_reports(run_cli, tmp_path, capsys):
     data = json.loads(path.read_bytes())
     data['session_id'] = 'different'
     path.write_text(json.dumps(data), encoding='utf-8')
-    assert cli.main(args) == 1
+    args[args.index('--out') + 1] = str(tmp_path / 'second output')
+    assert cli.main(args) == 1 and not (tmp_path / 'second output').exists()
     assert 'different sessions' in capsys.readouterr().err
 
 
@@ -1202,7 +1203,7 @@ def test_desktop_comparison_error_balances_disabled_scopes(run_cli, tmp_path, mo
     if failure != 'malformed':
         from walkthrough.app.safety import folder
 
-        assert 'comparison output denied' in (folder() / 'errors.log').read_text(encoding='utf-8')
+        assert 'comparison output denied' in (folder() / 'details.log').read_text(encoding='utf-8')
 
 
 def test_shared_channel_bases_keep_distinct_anonymous_labels():

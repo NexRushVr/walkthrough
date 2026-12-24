@@ -8,7 +8,6 @@ from imgui_bundle import imgui
 
 from test_app_safety import frames, press
 from walkthrough.app import home, main, panels, theme
-from walkthrough.app.demo import make_result
 
 SIZES = [((1200, 735), 1), ((1280, 720), 1.5), ((820, 500), 1), ((1920, 1080), 1), ((1920, 1080), 1.5)]
 NAMES = [home.LABELS.get(tab, tab) for tab in home.PRIMARY]
@@ -16,8 +15,8 @@ MORE = [home.LABELS.get(tab, tab) for tab in home.ADVANCED]
 
 
 @pytest.fixture(scope='module')
-def result(tmp_path_factory):
-    return make_result(tmp_path_factory.mktemp('demo'))
+def result(tmp_path_factory, demo_copy):
+    return demo_copy(tmp_path_factory.mktemp('demo') / 'synthetic-report')
 
 
 @pytest.fixture
