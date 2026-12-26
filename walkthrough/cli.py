@@ -18,10 +18,10 @@ import numpy as np
 from . import analysis, anonymize as privacy, saved
 from . import (ab, body_roles, catalog, compare, driver_log, extract, inventory, light_planes, loss_map,
                occlusion_map, radio_cli, replay, role_map, room3d, safe_tree, station_check, timeline,
-               timeline_page, trim, video)
+               timeline_page, tool_identity, trim, video)
 from .arguments import argument_parser
 from .findings import PAGES, write_index as _write_index
-from .report import DATA_STEMS, load, lower_priority, run_digest, write_json, write_page, write_report
+from .report import DATA_STEMS, load, lower_priority, run_digest, station_names, write_json, write_page, write_report
 
 
 OUTPUT_FILES = (*(f'{stem}.json' for stem in DATA_STEMS),
@@ -113,7 +113,8 @@ def _check_output(out):
 
 
 def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, stdout=None, current_log=None,
-                    anonymize=False, demo_route=None, pre_roll=timeline.PRE, post_roll=timeline.POST, entries=None):
+                    anonymize=False, demo_route=None, pre_roll=timeline.PRE, post_roll=timeline.POST, entries=None, tool=None,
+                    granted=None):
     stage('Analyzing body roles', 0.70)
     body_roles.run(cache, staged, entries=entries)
     stage('Analyzing wireless loss', 0.76)
@@ -124,31 +125,41 @@ def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, stdo
                                  incomplete=None if said else lambda: stage(replay.DRIVER_LOG_NOTE, .76), **named)
     else:
         loss_path = loss_map.run(cache, staged, receiver_log=log, **named)
-    stage('Analyzing base station coverage', 0.82)
-    occlusion_map.run(cache, staged)
-    stage('Building 3D room', 0.90)
+    info, _ = load(cache)
+    stage('Checking laser planes and driver events', .80)
+    light_planes.run(cache, staged, info['recording'], inputs.info if inputs else None)
+    # A placement that the user confirmed was worn, also when that tracker never moved.
+    placed = json.loads((staged / 'body_roles.json').read_bytes())['devices']
+    driver_log.run(cache, staged, info['recording'], inputs=inputs, stdout=stdout, current_log=current_log,
+                   sidecar=log if log is not None and log.suffix.lower() == '.gz' else None,
+                   confirmed={name for name, row in placed.items() if row.get('confirmed_role')})
+    section = json.loads((staged / 'driver_log.json').read_bytes())['replay']
+    body_roles.settle(cache, staged, section)
+    stage('Analyzing base station coverage', .84)  # after the driver events: they know when each tracker was worn
+    occlusion_map.run(cache, staged, section=section)
+    stage('Building 3D room', .92)
     room3d.run(cache, staged / 'room3d.html', reflections=reflections, analysis_dir=staged,
                verbose=inputs is not None and not anonymize)
-    info, _ = load(cache)
-    stage('Checking laser planes and driver events', .92)
-    light_planes.run(cache, staged, info['recording'], inputs.info if inputs else None)
-    driver_log.run(cache, staged, info['recording'], inputs=inputs, stdout=stdout, current_log=current_log,
-                   sidecar=log if log is not None and log.suffix.lower() == '.gz' else None)
-    section = json.loads((staged / 'driver_log.json').read_bytes())['replay']
+    cancel = replay.worker_cancel.get()  # each step from here on takes a while for a long recording
+    replay.check_cancel(cancel)
     activity = timeline.build(cache, section, pre_roll, post_roll)
-    write_report(staged, 'timeline', timeline_page.TITLE, activity, timeline_page.render(activity))
+    write_report(staged, 'timeline', timeline_page.TITLE, activity,
+                 timeline_page.render(activity, station_names(info['stations'], info['channels'])))
+    replay.check_cancel(cancel)
     role_map.run(cache, staged)
     # Tie the data files to this run with a digest of the tracked positions only: independent of device
     # names, deterministic, and nothing beyond the paths a shared 3D room already shows.
     _, arrays = load(cache, 'pos')
     session = hashlib.sha256(np.ascontiguousarray(arrays['pos']).tobytes()).hexdigest()[:16]
     documents = {}
-    for stem in DATA_STEMS:
+    for stem in replay.interruptible(DATA_STEMS, 1):
         data = documents[stem] = json.loads((staged / f'{stem}.json').read_bytes())
         data['session_id'] = session
         if stem == 'body_roles' and inputs and inputs.recording_note == replay.CUT_OFF_NOTE:
             # The library, comparisons and the MCP tools read reports, not recordings. Older versions ignore it.
             data['cut_off'] = True
+        if stem == 'body_roles' and inputs and tool:
+            data['replay_tool'], data['live_openhouse'] = tool, tool_identity.live(inputs, granted)
         if stem == 'body_roles' and inputs and data.get('inputs'):
             # The replay tool can rewrite its working copy of the room.
             data['inputs']['source_room'] = {'sha256': inputs.room_hash or extract.sha256(inputs.room)}
@@ -164,7 +175,7 @@ def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, stdo
                 data['bases'][name]['rotation'] = rotation.tolist()
     # Two recordings can replay to the same positions and still differ. The run ID covers every document as final.
     run = run_digest(session, documents)
-    for stem, data in documents.items():
+    for stem, data in replay.interruptible(documents.items(), 1):
         data['run_id'] = run
         write_json(staged / f'{stem}.json', data)
     # The 3D room carries the run ID too, so Share can tell this run's page from one copied in.
@@ -172,7 +183,7 @@ def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, stdo
     room = json.loads(privacy.ROOM_DATA.search(room_page.read_text(encoding='utf-8'))[2])
     room['run_id'] = run
     room_page.write_bytes(room3d.render(room))
-    for name, _ in PAGES:
+    for name, _ in replay.interruptible(PAGES, 1):
         page = staged / name
         write_page(page, page.read_bytes(), session)
     stage('Summarizing symptoms', .94)
@@ -192,10 +203,11 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
             lhtool=None, keep_scratch=False, reflections=None, scratch_dir=None, room=None,
             pre_roll=timeline.PRE, post_roll=timeline.POST, remembered_lhtool=False,
             no_cache=False, cache_root=None, replay_priority='normal', placement_catalog=None,
-            expected_recording=None, expected_room=None) -> RunResult:
+            expected_recording=None, expected_room=None, granted=None) -> RunResult:
     """Build reports offline. Call on_progress(stage, fraction) from the caller's thread.
 
-    A true result from cancel() stops replay or prevents publication at the next stage.
+    A true result from cancel() stops replay or prevents publication at the next stage. granted(path) says whether this
+    run may read a log that nobody chose; without it, it may.
     """
     def stage(label, fraction):
         replay.check_cancel(cancel)
@@ -236,7 +248,7 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
         staged = safe_tree.make_dir(scratch / 'pages')
         mapping = _render_reports(cache, staged, inputs.driver_log, reflections, stage, inputs=inputs,
                                   stdout=result.stdout, anonymize=anonymize, pre_roll=pre_roll, post_roll=post_roll,
-                                  entries=entries)
+                                  entries=entries, tool=tool_identity.tool(run.tool, run.tool_hash), granted=granted)
         if anonymize:
             stage('Replacing identifiers', 0.95)
             shared_recording = 'Shared session'

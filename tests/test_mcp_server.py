@@ -19,7 +19,7 @@ import pytest
 
 from fixtures.make_synthetic import DEVICES, STATION, replay_inputs
 from test_timeline import raw as timeline_recording
-from walkthrough import ab, anonymize, catalog, cli, demo, findings, replay, report
+from walkthrough import ab, anonymize, catalog, cli, demo, extract, findings, replay, report
 
 mcp = pytest.importorskip('mcp')
 pytest.importorskip('mcp.server.mcpserver')
@@ -327,6 +327,56 @@ def test_reject_before_open_or_staging(tmp_path, monkeypatch):
     assert not calls
 
 
+@pytest.mark.skipif(os.name != 'nt', reason='only Windows keeps a folder that another program has open')
+def test_a_cancelled_job_leaves_no_folder_that_was_open_for_a_moment(tmp_path):
+    import threading
+
+    from walkthrough import mcp_server as adapter, safe_tree
+    root = tmp_path / 'results'
+    root.mkdir()
+    paths = adapter.Paths(SimpleNamespace(output_root=root, root=[], lhtool=None))
+    out = root / 'report-1'
+    with paths.folder(out):
+        other = safe_tree._Hold.at(out)  # as a virus scanner does: open, and not to be removed
+        threading.Timer(.3, other.close).start()
+    assert not out.exists()
+    with paths.folder(out):
+        (out / 'index.html').write_text('a report', encoding='utf-8')
+    assert out.exists()
+
+
+def test_a_job_is_cancelled_only_after_its_folder_is_gone(tmp_path, monkeypatch):
+    """The worker has the folder before its first progress message. Until it is gone, nobody may read "cancelled"."""
+    import threading
+
+    from walkthrough import mcp_server as adapter
+    root = tmp_path / 'results'
+    root.mkdir()
+    jobs = adapter.Jobs(adapter.Paths(SimpleNamespace(output_root=root, root=[], lhtool=None)), True)
+    busy, go_on = threading.Event(), threading.Event()
+
+    def slow(out, progress, cancel, **options):
+        busy.set()
+        assert go_on.wait(30)
+        progress('Generating synthetic tracking data', .1)
+
+    monkeypatch.setattr(adapter.demo, 'run', slow)
+    try:
+        first = jobs.start('demo', None, 30, 5, 'normal')['job_id']
+        waiting = jobs.start('demo', None, 30, 5, 'normal')['job_id']
+        assert busy.wait(30)
+        asked = jobs.status(first, cancel=True)
+        assert (root / f'report-{first}').is_dir()
+        assert asked['cancel_requested'] and asked['state'] == 'queued'
+        # The one behind it never began, so there is nothing to wait for.
+        assert jobs.status(waiting, cancel=True)['state'] == 'cancelled'
+    finally:
+        go_on.set()
+        jobs.pool.shutdown()
+    assert jobs.status(first)['state'] == jobs.status(waiting)['state'] == 'cancelled'
+    assert not list(root.glob('report-*'))
+
+
 def test_protocol_demo_and_paging(tmp_path, monkeypatch):
     root = tmp_path / 'results'
     reference = tmp_path / 'cli'
@@ -460,6 +510,35 @@ def test_saved_analysis_survives_server_restart(tmp_path):
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize('granted', [False, True])
+def test_a_report_reads_no_log_outside_the_granted_folders(tmp_path, granted):
+    """openhouse keeps its session logs beside the folder with the recordings. That name is only looked up when granted."""
+    source, fake = replay_inputs(tmp_path / 'input')
+    home = tmp_path / 'openhouse'
+    shutil.copytree(source.parent, home / 'recordings')
+    (home / 'logs').mkdir()
+    (home / 'logs' / 'openhouse.txt').write_text(
+        '2026-01-02 21:00:00.100 [INFO] openhouse 1.0.5: liblh session started (live USB)\n'
+        f'2026-01-02 21:10:00.200 [INFO] recording to C:/x/recordings/{source.name}\n')
+    opened = tmp_path / 'opened.txt'
+    # Every look at the log leaves a line, also one that only asks whether it is there.
+    patch = ("import sys\nsys.addaudithook(lambda name, args: name in ('open', 'os.stat', 'os.listdir', 'os.scandir') "
+             "and str(args[0]).replace(chr(92), '/').endswith('logs/openhouse.txt') "
+             f"and __import__('os').write(__import__('os').open({str(opened)!r}, 0x109), b'x'))\n")
+    args = ('--root', home if granted else home / 'recordings', '--lhtool', fake, '--show-identifiers')
+
+    async def exercise():
+        async with client(tmp_path / 'out', *args, patch=patch) as (_, call):
+            source_ = home / 'recordings' / source.name
+            done = await finish(call, await call('run_report', source=str(source_), replay_priority='fast'))
+            assert done['state'] == 'complete'
+            body = await call('get_section', report=done['report'], section='body_roles')
+            assert body['live_openhouse'] == ('1.0.5' if granted else None)
+
+    asyncio.run(exercise())
+    assert opened.exists() == granted
+
+
 def test_closed_copies_catalog_and_trim(tmp_path):
     source, fake = replay_inputs(tmp_path / 'input')
     before = snapshot(source.parent)
@@ -554,6 +633,8 @@ def test_cut_off_recording_is_said_in_every_answer(tmp_path, private):
             assert done['state'] == 'complete' and done['messages'] == [replay.CUT_OFF_NOTE]
             body = await call('get_section', report=done['report'], section='body_roles')
             assert body['cut_off'] is True
+            code = {'file': extract.sha256(fake)[:8]} if private else {}  # it would make shared copies recognisable
+            assert body['replay_tool'] == {'version': None, **code} and body['live_openhouse'] is None
             assert 'cut_off' not in await call('get_section', report=done['report'], section='loss_map')
             cut = await call('trim', source=str(source), out='clips/clip.zip', start=0, end=1, no_validate=True)
             assert cut['private_recordings'] == 1 and cut['messages'] == [replay.CUT_OFF_NOTE]
@@ -579,6 +660,34 @@ def test_cut_off_recording_is_said_in_every_answer(tmp_path, private):
         assert adapter._message(error, True) == adapter._message(error, False) == str(error)
     for text in (replay.CUT_OFF_NOTE, replay.CUT_OFF_CARD, replay.DRIVER_LOG_NOTE, side.format('A')):
         assert adapter._public(text)
+
+
+@pytest.mark.parametrize('private', [False, True])
+def test_a_report_job_corrects_sizes_although_the_server_hides_steamvr(tmp_path, private):
+    """The server works with private folders of its own, and so does every replay below it."""
+    source, fake = replay_inputs(tmp_path / 'input')
+    steamvr = tmp_path / 'somebody' / 'SteamVR'
+    correction = steamvr / 'drivers' / 'lighthouse' / 'resources' / 'lighthouse_scale.json'
+    correction.parent.mkdir(parents=True)
+    correction.write_text('{"HTC Tracker 1/2": {"scale": 1.0034}}')
+    (correction.parent / 'other.json').write_text('{}')
+    (tmp_path / 'openvr').mkdir()
+    (tmp_path / 'openvr' / 'openvrpaths.vrpath').write_text(json.dumps(dict(runtime=[str(steamvr)])))
+    fake.write_text(fake.read_text() + '''
+found = [path for path in Path(os.environ['STEAMVR_PATH']).rglob('*') if path.is_file()]
+assert [path.name for path in found] == ['lighthouse_scale.json'] and 'somebody' not in str(found)
+print(json.dumps({'t': 101., 'event': 'applying scale 1.0034 from reference object HTC Tracker 1/2'}))
+''')
+    args = ('--root', source.parent, '--lhtool', fake, *(['--show-identifiers'] if private else []))
+
+    async def exercise():
+        async with client(tmp_path / 'out', *args) as (_, call):
+            done = await finish(call, await call('run_report', source=str(source), replay_priority='fast'))
+            assert done['state'] == 'complete', done
+            section = await call('get_section', report=done['report'], section='driver_log')
+            assert section['replay']['model_scale'] == {'available': True, 'used': {'HTC Tracker 1/2': 1.0034}}
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize('private', [False, True])
@@ -1058,3 +1167,13 @@ def test_room_origin_facts_are_listed_field_by_field():
     shown = mcp_server._project(data, mcp_server._SECTIONS['driver_log'])
     assert shown == dict(room_origin=facts, origin_not_seen=[])
     assert mcp_server._project(dict(room_origin=None), mcp_server._SECTIONS['driver_log']) == dict(room_origin=None)
+
+
+@pytest.mark.parametrize('anonymous', [False, True])
+def test_a_tool_that_windows_cannot_start_is_a_task_for_the_person_at_the_server(anonymous):
+    from walkthrough import mcp_server as adapter
+
+    assert adapter._message(replay.ToolNotStarted(), anonymous, 'run_report') == (
+        'Windows cannot start this lhtool.exe. The file may be damaged or in a folder with a very long path. '
+        'Ask the person running the server to extract the openhouse release zip again to a short folder and restart it '
+        'with --lhtool set to that lhtool.exe.')

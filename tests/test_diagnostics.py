@@ -6,7 +6,7 @@ import zipfile
 import numpy as np
 import pytest
 
-from fixtures.make_synthetic import DEVICES, STATION, cache_arrays
+from fixtures.make_synthetic import DEVICES, STATION, cache_arrays, save_cache
 from test_cli import run_cli
 from walkthrough import anonymize, driver_log, extract, findings, light_planes, loss_map, replay
 
@@ -249,6 +249,34 @@ def test_events_and_totals(tmp_path, encoding):
     page = driver_log.render(dict(current=data, previous=None, replay=None))
     assert 'live wall-clock' in page and '4 / 80' in page
     assert data['slow_runframe'][0]['stock_display_ms'] == 49
+
+
+def test_numbers_no_driver_prints_do_not_stop_the_report(tmp_path):
+    # float() makes infinity of 400 digits, which a report cannot hold. From Python 3.11 on, int() refuses 5000.
+    path, long, longer = tmp_path / 'openhouse.txt', '9' * 400, '9' * 5000
+    window = 'light diagnostics (%s s): %s frames, %s used, 1 late, %s not used otherwise; %s IMU samples'
+    lines = ['slow RunFrame: 50.5 ms (stock driver 49 ms)', f'slow RunFrame: {long} ms (stock driver 49 ms)',
+             f'slow RunFrame: 50 ms (stock driver {long}.5 ms)', 'slow RunFrame 123456789.25 ms (stock driver 0 ms)',
+             *(f'{DEVICE}: {window % numbers}' for numbers in (
+                 (30, 80, 4, 75, 900), (long, 80, 4, 75, 900), (30, long, 4, 75, 900), (30, longer, 4, 75, 900),
+                 (30, 80, long, 75, 900), (30, 80, longer, 75, 900), (30, 80, 4, long, 900), (30, 80, 4, longer, 900),
+                 (30, 80, 4, 75, longer))),
+             f'{DEVICE}: reacquiring on ABCDEF02 (attempt 2)', f'{DEVICE}: reacquiring on ABCDEF02 (attempt {longer})',
+             rejection(), rejection().replace('20 well-lit', f'{longer} well-lit'),
+             rejection().replace('6 sensor', f'{longer} sensor')]
+    path.write_text(''.join(f'2025-01-02 00:00:{i:02}.000 [INFO] {s}\n' for i, s in enumerate(lines)), encoding='utf-8')
+    info, arrays = cache_arrays(10)
+    cache = save_cache(tmp_path / 'cache.npz', info, dict(arrays, states='[]'))
+    driver_log.run(cache, tmp_path / 'out', 'synthetic', current_log=path)
+    live = json.loads((tmp_path / 'out' / 'driver_log.json').read_bytes())['current']
+    assert live['slow_runframe'] == [dict(t=0., total_ms=50.5, stock_display_ms=49.),
+                                     dict(t=3., total_ms=123456789.25, stock_display_ms=0.)]
+    # Only the last of the damaged windows can still be used: its number of motion samples is unknown.
+    assert [(w['t'], w['seconds'], w['frames'], w['used'], w['unused_otherwise'], w['motion_samples'])
+            for w in live['light_windows']] == [(4., 30., 80, 4, 75, 900), (12., 30., 80, 4, 75, None)]
+    assert [(e['t'], e['kind'], e['attempt']) for e in live['timeline']] == [
+        (13., 'reacquiring on', 2), (14., 'reacquiring on', None)]
+    assert (live['rejections']['raw'], live['rejections']['parsed']) == (3, 1)
 
 
 def test_unparsed_rejections_are_visible():
@@ -535,7 +563,7 @@ def test_summary_states_and_clocks():
     section['losses'][0]['recorded_sweeps'] = 0
     lead, who, link = summary(clean)[0]
     assert 'Recording 3.000 s' in lead.source and '0 recorded sweeps in complete bins' in lead.observation
-    assert 'guessed' in who and link == 'body_roles.html#role-0'
+    assert who.startswith('Possibly your ') and link == 'body_roles.html#role-0'
     assert findings.clock('current', driver['current'], 21.) == 'Live log +21.000 s'
     broken = driver_log.breakdown([], [(0., DEVICE, 'tracking'), (1., DEVICE, 'lost'),
                                       (2., DEVICE, 'disconnected'), (7., DEVICE, 'tracking')])

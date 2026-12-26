@@ -5,24 +5,36 @@ Open `index.html` and start with a finding. Follow the page links to check the c
 A log can cover a longer session than the recording. The replay reconstructs tracking
 from the recording and the supplied room map. It cannot tell you exactly what a game saw.
 
-Walkthrough points the replay at an empty SteamVR directory. This hides local resources,
-including the device model scales in `lighthouse_scale.json`. Missing scales can shift
-the onset of a loss. In a controlled replay with only the scale file restored, the loss
-duration closely matched the live duration. The isolated run showed a longer loss.
-Keep the resource policy the same when comparing runs and use the live log for live timing.
+The live driver corrects the size of some trackers, controllers and headsets by up to 0.6%,
+with a file that comes with SteamVR (`lighthouse_scale.json`). A replay never sees your SteamVR
+folder. It gets a copy of this one file and nothing else, so it corrects them in the same way.
+Reports made with beta 12 or earlier are without these corrections, and their positions are
+up to about a centimeter off. If Walkthrough cannot read the file, the replay runs without it.
+**Overview > More detail** and the **Driver log** page then say so in one line. Use the live
+log for live timing.
 
 ## Which interruption should I check?
 
 Start with the headline in `index.html` or **Overview** in the app. Both give priority
 to repeated interruptions on the same device or one lasting at least one second.
 Among those, the longest comes first. Choose **Show on timeline** to find it.
+A tracker can also jump or freeze without being lost. See
+[A tracker jumped or froze](#a-tracker-jumped-or-froze) for that and for what goes first.
+
+An interruption while you were still putting trackers on, or picking that tracker up, does not lead over a later one.
+It still counts. When there is no other one it leads, and the text says "It was not worn just before that." or
+"You were still putting trackers on then." A jump or a freeze at such a moment gets the same note.
 
 Choose **Details > Show what happened** (in the app, open **More detail** first). The replay row shows the
 longest completed interruption, which can be on another tracker. For example,
 two quarter-second drops on one foot can lead the overview while a single
 three-quarter-second drop on the other foot appears in Details.
 
-Choose **Check tracker placement** to check a guess against what you wore.
+When the recording itself shows where a tracker was worn, the headline names the body part, such as
+**Your left foot lost tracking**, and says once where the name comes from. **Possibly your left foot** is a guess.
+See [how Walkthrough knows the body part](#how-walkthrough-knows-the-body-part).
+
+Choose **Check tracker placement** to check a name or a guess against what you wore.
 The demo has confirmed placements. For your own recording, use **Trackers**,
 pick the tracker and body part, then choose **Save placement privately**.
 See [how to use your saved placements](sessions.md#did-my-change-help).
@@ -41,13 +53,88 @@ Radio loss divides failed exchanges by attempted exchanges in each link window.
 Either can occur while tracking stays valid. The floor map requires a fresh
 position and gaps of at most 0.2 seconds.
 
+### How Walkthrough knows the body part
+
+You do not need to confirm anything first. Walkthrough looks at several separate stretches of the recording in which
+you stand upright. It names a body part only when these stretches agree, no other tracker got the same
+name and that tracker got no other one. The movement must fit too: a foot stands still at times while the body moves,
+and a knee does not. If two trackers changed places halfway, both stay guesses.
+
+- **From your movement** needs a headset, or both controllers held in front of you, to tell left from right.
+  Stand still for a few seconds with your feet a little apart, two or three times in a recording.
+  Without a tracker on each elbow, it also needs both controllers and some arm movement: an elbow held at the
+  belly is where a waist or chest tracker could be.
+- **From the controller** and **from the headset** come from the device. With a second pair in the
+  recording, both stay guesses. The headset must move during at least half of the recording. One on a stand or
+  on the wall is left out, also when somebody pushed it once.
+- A tracker that lies still for half of the recording or more is left out too, for example a spare on the floor.
+- A recording shorter than about five minutes, or one spent sitting or lying, often names only a few trackers
+  or none. The others stay **Possibly**.
+- Your own confirmation always wins. If you correct a name that came from your movement, or give that body part
+  to another tracker, the other names of that kind become guesses in the rebuilt report.
+- SteamVR's tracker list on this PC is not used. It can be out of date, and a recording can come from
+  another PC.
+
+Comparing two recordings still needs your confirmation of the pair.
+
+## Time when a tracker was not worn
+
+A recording often starts before you put the trackers on, and ends after you took them off.
+What a tracker loses on the floor says nothing about tracking on your body, so the headline
+counts only the time a tracker was worn. When that leaves something out, **Home**, **Overview**
+and `index.html` say so:
+
+> The first 5:40 minutes are not counted: the trackers were not worn yet. This leaves out 3 interruptions, 47 seconds without tracking.
+
+That is the time in which all of them lay there. Only the trackers that lay there are left out. What your headset loses
+in that time counts, and so does a jump of it. Then the
+sentence says whose time it is: "The trackers do not count for the first 5:40 minutes: they were not worn yet."
+**Home** and **Timeline** also name the time when only other clips are left out, such as position jumps on the floor.
+In a small window they say it shorter. **Overview > More detail** has the whole sentence.
+
+Nothing is hidden. Choose **Overview > More detail > Show what was left out** to open the
+list in the driver log report. It shows every interruption with a **Counted** column, and the times each tracker
+was not worn. In the timeline, events from that time are marked **not worn**, and gray in the app.
+
+The other pages follow the same rule. Position jumps, [missing radio data](#blocked-light-or-missing-radio-data),
+[what the driver did live](#while-you-recorded), [another version](recordings-and-replay.md#try-another-openhouse-version)
+and **Copy answer** count only the time a tracker was worn. **Find a clock time** never names a problem from the floor.
+When a tracker lay somewhere for a long time, its body part is guessed from the time it was worn. The live log also covers time
+outside the recording. Nobody can tell what was worn then, so all of that counts.
+
+Time counts unless there is proof that the tracker was off your body. There is proof when both of these hold:
+
+- The tracker's own motion sensor was completely at rest for at least 30 seconds, or 60 seconds
+  while other trackers are worn. On a body, even a foot that stays planted never rested for longer
+  than 20 seconds in the recordings this was measured on.
+- Its position did not fit the tracker next to it. Trackers on neighboring body parts, such as a
+  knee and a foot, turn about one joint. Worn, they fit that joint, also when you sit or lie down.
+
+It ends the moment you pick the tracker up. An interruption right after you put a tracker on
+always counts, and so does one while you strap it on. When an interruption started on the floor and lasted
+until after you put the tracker on, only the part after that counts. A tracker that you put down
+in the middle of a session for a minute or more is found in the same way.
+
+Some things it cannot tell, and then the time counts:
+
+- With only a few trackers there is often no pair on neighboring body parts.
+- A tracker that hangs from something or moves in a bag is not at rest.
+- A tracker that was switched off or fell silent on the floor while you went on with the others. You could have put
+  it on after that, so the report says "We can't tell whether it was worn after 5:30, so that time counts."
+- When nobody wore anything, everything counts. So you can still test a room with trackers on a table.
+- A tracker that lay still for nearly the whole recording is left out as a spare, except when you picked it up. If you wore it,
+  [confirm its placement](sessions.md#did-my-change-help) and build the report again.
+
+Reports from earlier versions count everything. Analyze the recording again to see the difference.
+
 ## Blocked light or missing radio data?
 
 A tracker sends its light and its motion samples over the same radio link. When
 something blocks the light, motion samples keep arriving. When the link drops, both stop.
 Walkthrough looks at the half second before each time a device started coasting or lost
 tracking in the replay, and compares the share of missing motion samples there with the
-rest of the recording. The headline says **Missing radio data comes first** when all of
+rest of the recording. Time when the device [was not worn](#time-when-a-tracker-was-not-worn) is left out of both.
+The headline says **Missing radio data comes first** when all of
 these hold for the device it names:
 
 - it left tracking at least 5 times,
@@ -80,24 +167,128 @@ lowest and highest ten minutes. Windows with a connect, a disconnect or a radio 
 are left out. One line in **Details** appears when the worst ten minutes are at or under
 80% of the best, or this session is at or under 85% of the previous one.
 
+## A tracker jumped or froze
+
+A foot can jump for a moment while the driver still reports a position. That is not an
+interruption, so it has its own answer, for example: "Your right foot jumped by 23 cm at 3:12 in
+the replay." **Show on timeline** goes to that moment. The picture shows the way of the tracker
+from the side, before (blue), during (red) and after the jump. **Timeline** shows the distance over
+time in the same colors:
+
+![Timeline says your right foot jumped by 23 cm at 3:12, with a curve of the distance](images/app-jump.png)
+
+*Built-in demo.*
+
+- **A jump**: the position ended up 5 cm or more away from where the tracker's own speed led.
+  Fast movement is not a jump. That distance is the size in the headline. The curve on **Timeline**
+  shows the distance from where the jump began, so the two can differ when the tracker was moving.
+  It is the same rule as for the live driver log under
+  [While you recorded](#while-you-recorded).
+- **A freeze**: the driver used no light for the position and held it still for half a second or
+  longer, while the motion sensors of that tracker were moving. If tracking was lost right
+  after it, it counts as part of that interruption.
+
+A freeze does not mean that something blocked the view. In more than half of the freezes in our own
+recordings, light still reached the tracker and the driver did not use it. So the next step asks what was
+in between only when the recording has less than a fifth of that tracker's usual light for the freeze.
+
+Only a jump of 15 cm or more gets the headline. In our own calm recordings, that limit gave no false
+alarm. A real jump gets the headline in a calm recording too. Smaller jumps are in **Details** and on
+the Driver log page.
+
+When more than one thing went wrong, the headline takes the first of these. The next one gets a
+sentence below it.
+
+1. Tracking was lost for a second or longer, or a device disconnected and had no tracking for that long.
+   A tracker that disconnected and did not come back goes before a shorter interruption, unless you were
+   switching trackers off.
+2. A tracker jumped by 15 cm or more. A jump that the driver log of the recording has too goes before one that
+   only the replay has, whatever their size. Among those, the tracker with the largest sum of such jumps is named.
+3. A tracker froze.
+4. Tracking was lost for less than a second, a device had no tracking for less after a disconnect, or one never
+   started tracking.
+
+Missing radio data is a cause, not a place in this list. It is said with whichever comes first.
+
+After a disconnect the text gives the time and how long the device had no tracking, or that it **did not come
+back**. Trackers that disconnected within 2 seconds of each other are counted and named together. The timeline has a
+mark at that moment. A disconnect of a few tenths of a second can come from the replay itself.
+**Did my change help** only minds one of a second or longer.
+
+**In the replay** means what it says: the replay calculates the positions again from the
+recording. The jumps in it are often not the ones you saw. In half of our own recordings with a
+driver log and a large jump, the replay named another worst tracker than the driver did live.
+So when the recording has its driver log, the text also says how often that tracker jumped while you recorded:
+
+- **"..., but not while you recorded"**: the driver log covers that moment and shows no jump of that tracker within
+  2 seconds. You did not have it in VR, so such a jump is never more than something to check.
+- **"While you recorded, your left foot jumped by 48 cm at 0:10. The replay does not show it."**: a jump of 15 cm or
+  more that only the driver log has. You did have this one. **Home** names it as the second finding.
+- The words "in the replay" are left out only when both agree: as many jumps, and the largest one as far
+  (within 2 cm) at the same moment (within a second).
+
+Without the driver log, nothing can be said about what you had in VR. The replay cannot tell what caused a jump.
+
+`driver_log.json` keeps this under `replay.jumps.devices`, only for devices that jumped or froze:
+`jumps` (5 cm or more), `large_jumps` (15 cm or more), `largest_jumps`, `freezes` and
+`longest_freezes`, with `recording_s` in seconds from the start of the recording. `light_share` of a freeze is
+the light in the recording as a share of what that tracker usually gets, 1 for as much as usual. `path` is the
+way around the largest jump: seconds from the jump, metres along its direction, metres up.
+The part is missing in older reports and when the replay tool wrote no speeds. Then nothing
+is said about jumps.
+
+## A tracker got no position
+
+Sometimes the replay never finds a tracker, in the whole recording. Then it can say nothing about that tracker, so **Home**,
+**Overview** and `index.html` name it:
+
+- **"The replay never found a position for LHR-..., but it did track while you recorded."** The driver log of the recording
+  shows that it tracked nearly all the while. You had no trouble with it, so the rating stays the same.
+- **"The replay never found a position for LHR-.... While you recorded, it tracked for most of the time."**, or how long it
+  did. If it lost tracking then, a warning says for how long. When it clearly lost tracking, or tracked for less than half of
+  its time, a **Good** rating becomes **Check**.
+- **"LHR-... never started tracking."** The driver log shows that it did not track while you recorded either, or there is no
+  driver log that can tell. If you wore it, record again and first stand still for a few seconds in full view of the base
+  stations. If it was a spare, switch it off.
+
+A tracker is named only when the recording has light from a base station for it for at least 30 seconds in all. When the replay
+had taken up that light (the state `acquiring`), 5 more seconds are enough. It must also have moved for that long, unless you
+confirmed its placement or the driver log shows that it tracked nearly all the while. So a tracker that was switched off, in
+another room or lying still is not named. Neither is the second tracker of a pair, or any other that SteamVR did not get
+while you recorded.
+
+**Trackers > More detail** and **Tracker placement** in the report say **No position in the replay** for every device without
+one, also for a spare. **Another version** names those that neither version found.
+
+`driver_log.json` lists the named ones under `replay.no_position`: `device`, `light_s` (seconds with light for it) and, from
+the driver log of the recording, `live_s` (seconds tracked) and `live_on_s` (seconds switched on). These two are null
+without such a log. The list is missing in older reports and in a recording without Lighthouse 2.0 light.
+
 ## The problem was not in the recording
 
 A "last minutes" save keeps a few minutes. The live log keeps the whole session. When the
-log shows a device lost for 20 seconds or more at once, or 60 seconds in all, outside the
+log shows an interruption of a device of 20 seconds or more at once, or 60 seconds in all, outside the
 recorded minutes, the headline says when that was and which minutes the recording covers.
-Losses less than ten minutes apart count as one stretch, but losses before and after the
-recording are kept apart. A loss that runs into the recording is called **only partly in
-this recording**, and counts with the part outside. Only losses that ended count,
+Interruptions less than ten minutes apart count as one stretch, but those before and after the
+recording are kept apart. One that runs into the recording is called **only partly in
+this recording**, and counts with the part outside. Only interruptions that ended count,
 so a tracker that was switched off does not. The stretch takes the headline when one device
 lost a minute or more in it while another device was tracking. When no device was tracking
 for most of the time, the base stations may have been off, so that never takes the
 headline. With less, or when the recording has an interruption of its
 own, the headline stays and a warning line is added. When a device in the recording keeps
-leaving tracking right after radio gaps, that leads and the live-log losses follow as a
+leaving tracking right after radio gaps, that leads and the interruptions in the live log follow as a
 warning line. Walkthrough cannot know whether
 the device was worn at that time. A time on another day than the recording says so, for
-example **the day before**. A shared report shows minutes into the live log instead of the
-time of day.
+example **the day before**. A shared report has no time of day. It says how long before or after
+the recording the interruption was.
+
+openhouse notes in its log when a recording begins and ends. When that note is missing, Walkthrough takes
+the time from the name of the recording. That works when the log shows a device tracking at that time, or
+when the length of the recording fits the time when the bug report was saved. When no device was on at
+first, nobody can tell which part of the log was recorded. **Driver events** then says that an interruption
+in the live log may be outside the recorded minutes. Otherwise it says whether the interruption was before,
+after or only partly in the recording.
 
 Coverage compares whole-recording device/base totals with at least 140 adjusted
 expected sweeps. It highlights the lowest seen fraction, flagging 22% or lower.
@@ -126,7 +317,8 @@ how far apart they are.
 
 The other columns are **time without tracking**, **position jumps**, **missing motion samples** and
 **failed radio exchanges**. For time without tracking, the tracker on your other side is shown too.
-They depend on where a tracker is worn. A chest or waist tracker is covered by your arms and loses the light far
+**Position jumps** counts every jump of 5 cm or more in the replay, as Home does.
+They all depend on where a tracker is worn. A chest or waist tracker is covered by your arms and loses the light far
 more often than a foot. So these numbers are shown as context and never say anything about a tracker.
 
 **The swap test** tells the tracker from the place. For one song, wear the tracker where one of
@@ -135,6 +327,50 @@ tracker, that points at the tracker. If it stays on the same body part, that poi
 
 In the saved report, **Tracker placement** has a **Tracker health** part when trackers were compared,
 and **Details** on `index.html` has one row for it. `body_roles.json` holds the numbers under `health`.
+
+## Did my batteries last?
+
+Open **Trackers > More detail > Battery** in the app, or choose **See battery** on the **Trackers** page.
+It shows how full each tracker and controller was at the start and at the end and when it was charging. In a
+recording of about 20 minutes or longer it also shows how fast each one drained and how long it would run on.
+
+The picture has one bar per device. A bar runs from the start to the end of the recording, and the percentages are
+the charge. It is green while the device was charging, blue while it ran on its own battery and empty while no
+report came.
+
+![Battery shows a bar for every device. No tracker ran low, and the right foot was lowest at 63%](images/app-battery.png)
+
+*Built-in demo.*
+
+Trackers and controllers report their charge about every ten seconds, in whole percents, with a mark while they
+get power. The report cannot tell a cable from a power pack. A device that sends no reports is left out.
+
+What it points out, most useful first:
+
+- **A tracker stopped charging while you wore it.** It moved while it charged, so its power came from a
+  power pack or a cable on you, and then it ran on its own battery for at least five minutes. The time says
+  when, or when it came back if it stopped while nothing was heard from it. Press the pack's button, check its
+  cable and charge the pack. A tracker that lay still on a charger and was then unplugged is not mentioned.
+  Neither is one that [was not worn](#time-when-a-tracker-was-not-worn) when its power stopped.
+- **A battery ran low**: 20% or less, or under an hour left to that point.
+- **A tracker was last heard long before the end**: its last battery report and motion sample came more than five
+  minutes before the end of the recording and before those of the others. It may have been switched off, out of reach
+  or empty. The recording does not show which, so check that it turns on. One that you had put away for good before it
+  fell silent is not named. If it only was not worn at that moment, the text says so.
+- **One tracker drains faster than your others.** It is compared with at least three others of its model,
+  over the same part of the battery, and named from 20% faster on. The recording does not show why.
+- Otherwise it says how many of your trackers were not charging. It cannot know which ones wear a power pack.
+  If one of them does, its pack was off, empty or loose.
+
+**Drain per hour** needs about 20 minutes without power and even steps. **Time left** counts down to 20%, or
+says when a device was last heard if that was more than five minutes before the end. The lower half of a
+battery goes faster than the upper half, so the time is a careful one: in 127 measured stretches with VIVE
+Tracker 3.0 units, all but one lasted at least as long as the page would have said before it is rounded down
+to half an hour. With other models it can be further off.
+
+Recordings you analysed with an older version get their battery the next time you open them: they are
+[replayed once more](recordings-and-replay.md#reopen-a-recording). In the saved report, **Tracker placement** has a **Battery** part.
+`body_roles.json` holds the numbers under `battery`.
 
 ## Laser timing
 
@@ -304,14 +540,23 @@ each device what the driver reported live:
   26 cm at 100 ms and 1.6 m at 250 ms. Poses further apart are not compared. A jump
   right after a short silence can be missed.
 
+The sentences count only while the device [was worn](#time-when-a-tracker-was-not-worn), and say what they leave out.
+The table has the whole recording.
+
 The overview says **No issue detected** only when no device jumped, or coasted or lost
-tracking for a second or more, every device was on and found for nearly the whole
+tracking for a second or more while it was worn, every device was on and found for nearly the whole
 recording, and the driver log was not cut off early. A device that was away for 5 seconds
 or more, or for a tenth of a recording shorter than 50 seconds, is mentioned instead. If
 the log is cut off or damaged and misses that much of the recording, the overview and the
 app say that the rest is not known. In the overview at most three devices get their own
 row: first those that lost tracking for that long, the longest first, then those with the
-most jumps. The table on the Driver log page has them all.
+most jumps. The one with the largest jump is always among them. The table on the Driver log page has them all.
+
+openhouse can use two trackers as a pair. SteamVR then gets only the first one. What the replay says about
+the second one is nothing you had in VR, so its jumps, interruptions and placement are left out of every
+finding, and one row says so. The same goes for any tracker that SteamVR did not get while you recorded.
+
+A driver log can begin before a recording that was cut shorter, or end after it. Only the recorded time counts.
 
 The replay's times for coasting and lost tracking follow the live ones. The live numbers
 are what the driver reported at the time. The replay is a new calculation from the same
@@ -323,10 +568,11 @@ The driver log is optional, and nothing in it can stop a report. Rows that no dr
 writes are skipped. If the log is there but cannot be read, the page and the overview say
 so, and the rest of the report is the same as without it.
 
-A loss in the recorded time that only this log shows does not change the headline or its
-rating. When the driver lost a device for 5 seconds or more, or for a tenth of a session
-shorter than 50 seconds, and the replay tracked it without an interruption, a warning line
-under the headline says so.
+An interruption that only this log shows does not change the headline or its rating. When the
+driver lost a device for 5 seconds or more, or for a tenth of a session shorter than 50 seconds,
+and the replay tracked it without an interruption, a warning line under the headline says so. A
+jump of 15 cm or more that only this log shows is named below the headline, and a rating of Good
+becomes Check.
 
 `driver_log.json` keeps these numbers under `while_recording`: `span_s`, `complete`
 (false when the log was cut off, as when SteamVR closed first, or damaged) and, for each
@@ -339,7 +585,9 @@ recording. It is null when the two clocks cannot be matched. `uncovered_s` is ho
 the recording comes after the end of the log, or null when that is not known. `jumps` is
 null when the log has no poses, which one early December 2026 driver build wrote: jumps
 were then not measured. `room` holds the room solver's count, its largest step and the
-number of host frame changes. `failed` stands alone when the log could not be read. No log
+number of host frame changes. `failed` stands alone when the log could not be read. `not_received` is there only when
+SteamVR did not get a tracker in the whole recording. It lists each as `device`, with the
+first tracker of its pair as `main`, or null. No log
 text is copied into the report. Without the file, reports are the same as before.
 
 Use [a pose A/B test](ab-test.md) for stock comparisons. Keep raw reports, traces and

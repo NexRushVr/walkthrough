@@ -7,7 +7,7 @@ from tempfile import gettempdir
 
 import numpy as np
 
-from . import anonymize, catalog, cli, light_planes, occlusion_map, replay
+from . import anonymize, battery, catalog, cli, jumps, light_planes, occlusion_map, replay
 from . import safe_tree, saved
 from .safe_tree import TemporaryFolder
 from .extract import ChannelLight, SOB_PERIOD_TICKS
@@ -17,6 +17,8 @@ from .report import angle, quat_to_matrix, wrap, write_page
 LABEL = 'Synthetic demo session'
 BIN_S = .1
 DURATION_S = 300
+FROZEN_S = 191.5, 192.7  # the driver uses no light for the right foot in this time, holds it still, and then it jumps
+JUMPED_M = .23
 BLOCK_LOW = np.array([-2.55, 0., -2.99])
 BLOCK_HIGH = np.array([-1.61, 2.30, -2.45])
 BODY_TABLE_CSS = '''
@@ -150,6 +152,32 @@ def _reflection_input(path, bases, stations, pos):
     path.write_text(json.dumps(data), encoding='utf-8')
 
 
+def _jump(info, t, foot):
+    """Plant a freeze and the jump after it in replay rows around that time. The real rule has to find them.
+
+    The foot stands still where it lands and then walks on, so the picture of the jump ends at the size in its headline."""
+    start, stop = FROZEN_S
+    watch = jumps.Watch()
+    ticks = np.arange(round(100 * (start - 4)), round(100 * (stop + 3))) / 100
+    place = np.column_stack([np.interp(ticks, t, axis) for axis in foot.T])
+    speed = np.gradient(place, .01, axis=0)
+    frozen = (ticks >= start) & (ticks < stop)
+    held = place[np.argmax(frozen)]
+    after = ticks >= stop
+    since = ticks[after, None] - stop
+    walk = place[after] - place[np.argmax(after)]
+    way = (place[np.argmax(after)] - held) * [1, 0, 1]
+    way *= JUMPED_M / np.linalg.norm(way)
+    # The driver glides to the right place in a few poses.
+    place[after] = held + way*np.clip(since / .06, 0, 1) + walk*np.clip(since - .6, 0, 1)
+    place[frozen], speed[frozen] = held, 0
+    speed[after] = np.gradient(walk*np.clip(since - .6, 0, 1), .01, axis=0)
+    for at, dark, p, v in zip(ticks, frozen, place.tolist(), speed.tolist()):
+        at += info['capture_start']
+        watch.row(info['devices'][-1], at, 'coasting' if dark else 'tracking', True, at, p, v)
+    return watch.result(info['capture_start'])
+
+
 def _diagnostics(root, info, t, seen, kind):
     """Plant a loss and a separate phase pattern. Run both through the real classifiers."""
     control, foot = info['devices'][-2:]
@@ -161,7 +189,8 @@ def _diagnostics(root, info, t, seen, kind):
     kind[during, -1] = 0
     seen[during, -2:, 0] = 4
     states = [[start, device, 'tracking'] for device in info['devices']]
-    states.extend([[start + 120, foot, 'lost'], [start + 124, foot, 'tracking']])
+    states.extend([[start + 120, foot, 'lost'], [start + 124, foot, 'tracking'],
+                   [start + FROZEN_S[0], foot, 'coasting'], [start + FROZEN_S[1], foot, 'tracking']])
     # Match the two-sensor sweep counts on channel one. Both feet have enough
     # timed pairs. Only the right foot frequently repeats a sensor in one half.
     channels = {}
@@ -193,6 +222,17 @@ def _diagnostics(root, info, t, seen, kind):
         f'2000-01-01 00:00:13 {foot}: light diagnostics (1 s): 50 frames, 5 used, 45 not used otherwise\n'
         f'2000-01-01 00:00:15 {foot}: lost -> tracking\n', encoding='utf-8')
     return states, planes, stdout, log
+
+
+def _battery(devices):
+    """Fictional charge reports, one every ten seconds: five trackers on power packs, the rest on their own battery.
+    The headset reports none, like a real one."""
+    log = battery.Log()
+    for i, device in enumerate(devices[1:]):
+        powered = 2 <= i < 7
+        for t in range(3, DURATION_S, 10):
+            log.add(device, t, 0x80 | 100 if powered else 88 - 7 * i % 40 - (t > 60) - (t > 270))
+    return log.devices
 
 
 def _make_inputs(root):
@@ -245,7 +285,8 @@ def _make_inputs(root):
     np.savez_compressed(route, info=json.dumps(dict(info, demo_route=True)), kind=kind, **samples)
     states, planes, stdout, log = _diagnostics(root, info, t, seen, kind)
     np.savez_compressed(cache, info=json.dumps(info), kind=kind, **samples,
-                        states=json.dumps(states), light_planes=json.dumps(planes),
+                        states=json.dumps(states), jumps=json.dumps(_jump(info, t, pos[:, -1])),
+                        light_planes=json.dumps(planes), battery=json.dumps(_battery(devices)),
                         seen=seen, beams=(seen > 0).astype(np.uint16) * 6, base_rot=rotations,
                         normals=np.tile(normals, (shape[1], 1, 1)), points=np.tile(sensors, (shape[1], 1, 1)))
     reflections = root / 'demo-reflections.json'
@@ -283,7 +324,7 @@ def run(out, on_progress=None, cancel=None, *, scratch_dir=None, no_cache=False,
         scratch = Path(temporary)
         pages = safe_tree.make_dir(scratch / 'pages')
         root = cache_root or saved.location()
-        identity = saved.key('demo', LABEL, BIN_S, DURATION_S)
+        identity = saved.key('demo', LABEL, BIN_S, DURATION_S, FROZEN_S, 'battery')
         hit = None if no_cache else saved.restore(root, identity, _INPUTS, scratch, cancel)
         if hit:
             stage('Using saved analysis', .55)

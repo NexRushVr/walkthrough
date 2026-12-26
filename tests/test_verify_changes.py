@@ -352,6 +352,17 @@ def test_unfair_repeat_has_guidance_instead_of_a_verdict(case, hint):
     assert hint in ' '.join(result['summary']['caveats']).lower()
 
 
+@pytest.mark.parametrize('away,said', [(.12, False), (1.5, True), (None, True)])
+def test_only_a_device_that_stayed_away_stops_the_comparison(away, said):
+    """A replay has pauses of a tenth of a second of its own."""
+    a, b = routine('one', 6), routine('two', 1)
+    states = [(0, DEVICES[0], 'tracking'), (2, DEVICES[0], 'lost'), (3, DEVICES[0], 'tracking'), (30, DEVICES[0], 'disconnected')]
+    states += [] if away is None else [(30 + away, DEVICES[0], 'tracking')]
+    b[4]['replay'] = dict(driver_log.breakdown([], states), recording_offset_s=0)
+    told = [line for line in compare_feet(a, b)['summary']['caveats'] if line.startswith('A device disconnected.')]
+    assert bool(told) == said
+
+
 def test_unavailable_measurements_are_not_success():
     a, b = routine('one', 1), routine('two', 1)
     b[4]['replay'] = dict(driver_log.breakdown([], [(0, DEVICES[0], 'tracking'), (10, DEVICES[0], 'lost')]),

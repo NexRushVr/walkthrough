@@ -2,14 +2,17 @@
 import argparse
 from collections import Counter, defaultdict
 from html import escape
+import math
 from pathlib import Path
 
 import numpy as np
 
+from . import reach
 from .body_roles import frame
 from .light_planes import LH2_REQUIRED
 from .replay import interruptible
-from .report import fmt, load, lower_priority, map_svg, pct, quat_to_matrix, station_name, table, walk_voxels, write_report
+from .report import (fmt, load, lower_priority, map_svg, mapped_names, pct, quat_to_matrix, station_marker, station_name, table,
+                     walk_voxels, write_report)
 from .extract import SOB_PERIOD_TICKS
 
 VOXEL = .2
@@ -130,6 +133,21 @@ def radio_impaired(meta, r, m):
     return (r < 5) | (m > 2*r) if wire else np.zeros(len(r), bool)
 
 
+def unique_rows(rows, inverse=False):
+    """np.unique(rows, axis=0) for rows of whole numbers. Each row is packed into one number that sorts the same way,
+    which numpy sorts several times faster than rows."""
+    if len(rows):
+        low, high = rows.min(axis=0).tolist(), rows.max(axis=0).tolist()
+        spans = [b - a + 1 for a, b in zip(low, high)]
+        if math.prod(spans) < 1 << 62:
+            key = np.zeros(len(rows), np.int64)
+            for column, a, span in zip(rows.T, low, spans):
+                key = key * span + (column - a)
+            _, first, which = np.unique(key, return_index=True, return_inverse=True)
+            return (rows[first], which) if inverse else rows[first]
+    return np.unique(rows, axis=0, return_inverse=inverse)
+
+
 def base_rows(info, a, valid, head, floor, station, minimum,
               hfov_deg=BASE_HFOV_DEG, vfov_deg=BASE_VFOV_DEG):
     channel = info['channels'][station]
@@ -149,7 +167,7 @@ def base_rows(info, a, valid, head, floor, station, minimum,
         active[:] = False
     device_rows = []
     positions, labels, time_blocks, weights = [], [], [], []
-    for i, d in enumerate(info['devices']):
+    for i, d in interruptible(enumerate(info['devices']), 1):
         indices = np.flatnonzero(valid[:, i])
         pos = a['pos'][indices, i]
         facing = reaches_base(pos, a['quat'][indices, i], a['normals'][i], a['points'][i],
@@ -184,18 +202,18 @@ def base_rows(info, a, valid, head, floor, station, minimum,
     blocks = np.concatenate(time_blocks) if time_blocks else np.empty(0, dtype=int)
     w = np.concatenate(weights) if weights else np.empty((0, 10), dtype=int)
     voxels = np.floor(pos / VOXEL).astype(int)
-    keys, g = np.unique(voxels, axis=0, return_inverse=True)
+    keys, g = unique_rows(voxels, inverse=True)
     sums = [np.bincount(g, weights=column, minlength=len(keys)).astype(int) for column in w.T]
     counts = sums[0]
     center = np.column_stack([np.bincount(g, weights=pos[:, i], minlength=len(keys)) / counts for i in range(3)])
     keep = w[:, 3] > 0
     devs = defaultdict(list)
-    for j, i in np.unique(np.column_stack((g[keep], label[keep])), axis=0):
+    for j, i in unique_rows(np.column_stack((g[keep], label[keep]))):
         devs[int(j)].append(info['devices'][i])
-    observed = np.unique(np.column_stack((g[keep], blocks[keep])), axis=0)
+    observed = unique_rows(np.column_stack((g[keep], blocks[keep])))
     time_count = np.bincount(observed[:, 0], minlength=len(keys))
     cells = []
-    for j, (k, weights, p, recurrence) in enumerate(zip(keys, zip(*sums), center, time_count)):
+    for j, (k, weights, p, recurrence) in interruptible(enumerate(zip(keys, zip(*sums), center, time_count))):
         n, exp, hit, adjust, adj_hit, body, body_fail, radio, unknown, clipped = map(int, weights)
         assert adj_hit <= adjust <= exp and body + radio + adjust == exp
         ratio = adj_hit / adjust if adjust else 0.
@@ -215,7 +233,7 @@ def base_rows(info, a, valid, head, floor, station, minimum,
             'lit_voxels': nlit, 'shadow_voxels': sum(c['classification'] == 'shadow' for c in cells)}
 
 
-def analyze(info, a, minimum, hfov_deg=BASE_HFOV_DEG, vfov_deg=BASE_VFOV_DEG):
+def analyze(info, a, minimum, hfov_deg=BASE_HFOV_DEG, vfov_deg=BASE_VFOV_DEG, *, section=None):
     valid, _, head, reason, floor, _, _, _ = frame(info, a)
     results = {'recording': info['recording'], 'inputs': info.get('inputs'), 'voxel_m': VOXEL, 'floor': floor,
                'min_facing_sensors': minimum, 'base_hfov_deg': hfov_deg, 'base_vfov_deg': vfov_deg,
@@ -225,10 +243,11 @@ def analyze(info, a, minimum, hfov_deg=BASE_HFOV_DEG, vfov_deg=BASE_VFOV_DEG):
                'lit_min_pct': LIT_MIN * 100, 'bases': {}}
     for i, name in enumerate(info['stations']):
         results['bases'][name] = base_rows(info, a, valid, head, floor['y_m'], i, minimum, hfov_deg, vfov_deg)
+    results['two_stations'] = reach.measure(info, a, valid, section)
     return results
 
 
-def projection(base, station, horiz, vertical, floor, *, short_stations=True):
+def projection(base, marker, horiz, vertical, floor):
     series = {k: {} for k in ('visit', 'lit', 'shadow', 'block')}
     shift = floor if vertical == 1 and floor is not None else 0.
     for cell in base['cells']:
@@ -250,7 +269,7 @@ def projection(base, station, horiz, vertical, floor, *, short_stations=True):
     p = base['base_xyz_m']
     height_label = 'Height above the floor (m)' if floor is not None else 'Room height coordinate (m)'
     axes = ['Across the room (m)', height_label if vertical == 1 else 'Along the room (m)']
-    return map_svg(pts, [(p[horiz], p[vertical]-shift, station[-4:] if short_stations else station)],
+    return map_svg(pts, [(p[horiz], p[vertical]-shift, marker)],
                    axes, flip_y=vertical == 1)
 
 
@@ -261,7 +280,7 @@ def ranked_stations(data, *, supported=True):
     """One order of concern for the verdict, findings and station list."""
     from .verdicts import _dict, _rows, measured_passes
 
-    rows = []
+    rows, names = [], mapped_names(_dict(data).get('bases'))
     for i, (name, base) in enumerate(_dict(_dict(data).get('bases')).items()):
         base = _dict(base)
         devices = _rows(base.get('devices')) if supported else []
@@ -280,21 +299,20 @@ def ranked_stations(data, *, supported=True):
             rank, note = INCOMPLETE, 'Too little data for a full check'
         else:
             rank, note = CLEAR, 'No low coverage found'
-        label = f'Base station {base["channel"]}' if base.get('channel') else station_name(str(name))
-        rows.append(((rank, min(ratios, default=1), i), (rank, i, label, note)))
+        rows.append(((rank, min(ratios, default=1), i), (rank, i, names[name], note)))
     return [row for _, row in sorted(rows)]
 
 
 def render(data, *, short_stations=True):
     sections = []
-    rows = []
+    rows, names = [], mapped_names(data['bases'])
     for i, (station, base) in enumerate(data['bases'].items()):
         exp = sum(d['expected'] for d in base['devices'])
         hit = sum(d['seen'] for d in base['devices'])
         adj = sum(d['adjusted_expected'] for d in base['devices'])
         adj_hit = sum(d['adjusted_seen'] for d in base['devices'])
         disc = sum(d['body_unseen_discount'] for d in base['devices'])
-        rows.append((station, base['channel'] or '—', f'{exp:,}', fmt(pct(hit,exp)), fmt(pct(adj_hit,adj)),
+        rows.append((names[station], base['channel'] or '—', f'{exp:,}', fmt(pct(hit,exp)), fmt(pct(adj_hit,adj)),
                      f'{disc:,}', fmt(pct(disc, exp-hit)), base['shadow_voxels'], base['lit_voxels'], len(base['carved'])))
         listed = []
         for c in base['blockers']:
@@ -309,16 +327,16 @@ def render(data, *, short_stations=True):
         dev = [(d['device'], d['expected'], d['seen'], d['adjusted_expected'], d['adjusted_seen'],
                 d['body_discount'], d['body_unseen_discount'], d['radio_discount'],
                 d['expected_without_head_pose']) for d in base['devices']]
-        heading = station_name(station)
+        heading, marker = names[station], station_marker(station, names, short_stations)
         if not base['channel']:
             heading += ' · channel unknown'
-        elif not heading.startswith('Base station '):
-            heading = f'Base station {base["channel"]} · {heading}'
+        elif station_name(station) == station:  # its serial number, once
+            heading += f' · {station}'
         sections.append(f'<section id="station-{i}"><h2>{escape(heading)}</h2>'
                         '<div class="maps"><div><h3>Top-down</h3>'
-                        + projection(base, station, 0, 2, f, short_stations=short_stations)
+                        + projection(base, marker, 0, 2, f)
                         + '</div><div><h3>Side view along z</h3>'
-                        + projection(base, station, 0, 1, f, short_stations=short_stations)
+                        + projection(base, marker, 0, 1, f)
                         + '</div></div><h3>Possible obstructions</h3>'
                         + ('<ul>' + ''.join(listed) + '</ul>' if listed else
                            '<p>No blocker crossed by at least four distinct shadow rays passed the clearance checks.</p>')
@@ -375,10 +393,11 @@ def main(*, priority=lower_priority):
     run(args.cache, args.out, args.base_hfov_deg, args.base_vfov_deg, minimum=args.min_facing)
 
 
-def run(cache, out, hfov_deg=BASE_HFOV_DEG, vfov_deg=BASE_VFOV_DEG, *, minimum=3):
+def run(cache, out, hfov_deg=BASE_HFOV_DEG, vfov_deg=BASE_VFOV_DEG, *, minimum=3, section=None):
+    """section: the driver report's replay part, which knows when each tracker was worn."""
     info, arrays = load(cache, 'pos', 'quat', 'kind', 'motion', 'base_pos', 'base_rot', 'normals', 'points',
                         'received', 'missing', 'beams', 'seen')
-    data = analyze(info, arrays, minimum, hfov_deg, vfov_deg)
+    data = analyze(info, arrays, minimum, hfov_deg, vfov_deg, section=section)
     return write_report(Path(out), 'occlusion_map', TITLE, data, render(data))
 
 

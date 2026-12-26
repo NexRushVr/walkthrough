@@ -1,6 +1,7 @@
 """Private recording controls beside Timeline's suggestions."""
 
 import os
+import re
 
 from imgui_bundle import imgui, portable_file_dialogs
 
@@ -81,8 +82,15 @@ def pick(app, clip, number, active_only):
 
     def selected(folder):
         def work(progress, cancel):
-            def clip_progress(_, fraction):
-                action = 'Preparing active parts' if active_only else 'Preparing the clip'
+            again = False
+
+            def clip_progress(said, fraction):
+                nonlocal again
+                again = again or 'Extending warm-up' in said
+                action = ('Preparing active parts' if active_only else
+                          'This clip needs a longer start. Trying again' if again else 'Preparing the clip')
+                if waited := re.search(r' \(\d+ s elapsed\)', said):
+                    action += waited[0]
                 # The replay's first steps report small fractions, which the status line reads as preflight checks.
                 progress(f'{action} ({priority} speed)', max(fraction, .08))
 
@@ -111,8 +119,8 @@ def pick(app, clip, number, active_only):
                     elif message.startswith('WARNING:'):
                         note += ' Some problems have no time on the recording.'
                 return 'trimmed', note
-            # Only the first line describes the check. The next line names the private output.
-            return 'trimmed', messages[0].splitlines()[0]
+            return 'trimmed', (f"Saved {name} ({recording_time(clip['start_s'], 2).removesuffix('.00')} to "
+                               f"{recording_time(clip['end_s'], 2).removesuffix('.00')}).")
 
         app._start(work, keep_result=True, area='clip')
 

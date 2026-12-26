@@ -4,7 +4,7 @@ from pathlib import PureWindowsPath
 
 from imgui_bundle import imgui, portable_file_dialogs
 
-from walkthrough import body_roles, catalog, compare, replay, report, verdicts
+from walkthrough import body_names, body_roles, catalog, compare, reach, replay, report, verdicts
 
 from . import home, safety, theme, tips
 from .output import staged_output
@@ -51,7 +51,7 @@ class Sessions:
         self.trackers = [0, 0]
         self.output = self.summary = self.notice = None
         self.badges = {}
-        self.confirmed = {}
+        self.confirmed, self.recognized = {}, {}
         self.sort = 0
         self.cards = []
         self._layout = None
@@ -71,10 +71,12 @@ class Sessions:
         body, radio, _, _, driver = reports
         catalog.apply_roles(body, self.entries)
         self.confirmed[path] = {name for name, row in body['devices'].items() if row.get('confirmed_role')}
+        self.recognized[path] = {name for name, row in body['devices'].items() if body_names.part(row)}
         tracking = verdicts.tracking(driver.get('replay'), activity=radio)
-        self.priority[path] = tracking.device
-        # The rating Home shows, which also covers long losses outside the recording.
-        self.badges[path] = (verdicts.overview(body, driver, radio, None).rating, verdicts.wireless(radio).rating)
+        # The rating Home shows, which also covers jumps and long losses outside the recording.
+        shown = verdicts.overview(body, driver, radio, None)
+        self.priority[path] = shown.device if shown.kind else tracking.device
+        self.badges[path] = shown.rating, verdicts.wireless(radio).rating
 
     def _read(self, progress=None, cancel=None, preferred=None):
         self.entries = catalog.read(self.folder)
@@ -99,6 +101,10 @@ class Sessions:
                 self.reports[0] = self._other(self.reports[1])
             else:
                 self.reports[1] = self._other(0)
+            # Better and worse read from the older one to the newer one, in whichever order they were added.
+            times = [self.entries[self.bindings[self.links[i]][0]]['capture_time'] for i in self.reports]
+            if all(times) and times[0] > times[1]:
+                self.reports.reverse()
             for path in (self.links[i] for i in self.reports):
                 replay.check_cancel(cancel)
                 self._cache_devices(path, self._devices(path))
@@ -186,6 +192,7 @@ class Sessions:
             if item.get('report') not in state['unverifiable_reports']:
                 for row in item.get('worst_intervals', []):
                     label = {'tracking loss': 'Tracking interruption',
+                             'position jump': 'Position jump',
                              'missing samples': 'Missing motion samples'}.get(row['metric'], row['metric'])
                     when = report.recording_time(row.get('start_s'), 2)
                     tips.text(shown(f"{row['device']}   {label}   {when}"))
@@ -205,8 +212,11 @@ class Sessions:
         return {key: compare.role(row) for key, row in rows.items()}
 
     def _placement(self, path, name):
-        status = 'confirmed' if name in self.confirmed[path] else 'guess'
-        return f'{self.devices[path][name].capitalize()} ({status})'
+        role = self.devices[path][name]
+        if role not in body_roles.ROLES:
+            return 'Placement unknown'
+        fact = 'confirmed' if name in self.confirmed[path] else 'recognized' if name in self.recognized.get(path, ()) else ''
+        return f'{role.capitalize()} ({fact})' if fact else body_names.possibly(role)
 
     def _cache_devices(self, path, devices):
         if self.devices.get(path) is not devices:
@@ -319,7 +329,7 @@ class Sessions:
 
     def show_summary(self):
         if self.summary['caveats']:
-            tips.colored(theme.WARN, 'Not comparable yet')
+            tips.colored(theme.WARN, safety.NOT_YET)
             for line in self.summary['caveats']:
                 tips.text(line)
         else:
@@ -330,6 +340,10 @@ class Sessions:
                 tips.colored(colors.get(check['change'], theme.WARN), check['headline'])
                 if index == 0:
                     imgui.pop_font()
+            if self.summary.get('worn'):
+                tips.text(self.summary['worn'])
+        if light := self.summary.get('two_stations'):
+            show_light(light, compare.about_light(self.summary))
         tips.text(compare.REPEAT)
 
     def _card_runs(self, width, columns):
@@ -465,6 +479,24 @@ class Sessions:
         imgui.spacing()
 
 
+def show_light(light, still=''):
+    """Time with two or more base stations per body part: one sentence, a small table, and the numbers behind it."""
+    tips.separator(reach.TITLE)
+    if still and reach.known(light):
+        tips.text(still)
+    imgui.push_font(theme.emphasis())
+    tips.text(light['headline'])
+    imgui.pop_font()
+    if not light['rows']:
+        return
+    if reach.known(light):  # otherwise the sentence has said it for all of them
+        theme.table('two-stations', reach.HEAD, reach.table_rows(light), (1.2, .8, .8, 1.8))
+    if tips.header('More detail##two-stations'):
+        for line in reach.notes(light):
+            tips.text(line)
+        theme.table('two-stations-time', reach.DETAIL_HEAD, reach.detail_rows(light))
+
+
 def _start(app, task):
     def work(progress, cancel):
         try:
@@ -505,7 +537,7 @@ def handle(app, event, value):
     else:
         panel.output, panel.summary = value
         panel.notice = None
-        message = 'Not comparable yet' if panel.summary['caveats'] else 'Comparison ready'
+        message = safety.NOT_YET if panel.summary['caveats'] else 'Comparison ready'
     app.status, app.fraction, app.error = message, 1., False
     if event == 'sessions_loaded' and value.picked:
         value.picked = False

@@ -170,3 +170,4 @@ def test_every_process_of_the_hidden_edge_ends_and_nothing_else(tmp_path, monkey
     command, = commands
     # Started from a program with a compatibility setting, Edge would otherwise start itself again and leave.
     assert '--edge-skip-compat-layer-relaunch' in command and '--headless=new' in command
+    assert '--disable-features=msEdgeStartupBoost' in command

@@ -28,7 +28,10 @@ EDGE_FLAGS = ('--no-first-run', '--no-default-browser-check', '--disable-backgro
               '--disable-component-update', '--disable-sync', '--disable-extensions', '--disable-default-apps',
               '--disable-domain-reliability', '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND',
               # With __COMPAT_LAYER set, Edge would start itself again without it, and the process we know would end.
-              '--edge-skip-compat-layer-relaunch')
+              '--edge-skip-compat-layer-relaunch',
+              # When its last window closes, an Edge that was never used on this PC would start a helper in the
+              # background and add itself to the programs that start with Windows.
+              '--disable-features=msEdgeStartupBoost')
 WIDTH, HEIGHT, MAX_PNG_HEIGHT = 1440, 900, 8000
 # On a busy PC Edge has needed more than two minutes to start. While its process runs, it is waited for.
 START_S, SLOW_START_S, PAGE_S = 600, 20, 120
@@ -183,7 +186,7 @@ def _capture(devtools, source, target):
     else:
         raise TimeoutError(f'{source.name} did not finish rendering in Edge.')
     if not room:
-        devtools.evaluate('document.querySelectorAll("details").forEach(section => section.open = true)')
+        devtools.evaluate('document.querySelectorAll("details:not(#glossary)").forEach(section => section.open = true)')
     devtools.evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))',
                       await_promise=True)
     height = math.ceil(devtools.call('Page.getLayoutMetrics')['cssContentSize']['height'])

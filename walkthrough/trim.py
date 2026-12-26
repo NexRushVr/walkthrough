@@ -331,7 +331,8 @@ def _stage(clip, inputs, digest, full, tool, scratch, cleanup, progress, fractio
             if full:
                 selected = replay.intake(staged, scratch=folder, cancel=cancel)
                 cut = replay.run(selected, folder, lhtool=tool, cancel=cancel, reuse_replay=not no_cache,
-                                 cache_root=cache_root, anonymize=anonymize, replay_priority=replay_priority)
+                                 cache_root=cache_root, anonymize=anonymize, replay_priority=replay_priority,
+                                 progress=lambda said, _: progress(said, fraction))
                 try:
                     status = parity(full.trace, cut.trace, origin + clip.start, origin + clip.end, cancel)
                 except NoTracking as error:

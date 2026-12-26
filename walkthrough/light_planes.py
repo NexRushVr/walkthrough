@@ -53,7 +53,8 @@ CURVE = (0.0076069798, 5.3685255e-06, 0.0028679863, -8.0108022e-06)  # kLh2Curve
 
 
 class Samples:
-    """Time bin, sensor and both phases of a sensor's two hits. When full, every second one is dropped."""
+    """Time bin, sensor and both phases of a sensor's two hits. When full, every second one is dropped.
+    add() and extend() are the same rule for one sample and for many: change both. test_light_batch.py compares them."""
 
     def __init__(self, limit):
         self.bin, self.sensor, self.first, self.second = array('i'), array('b'), array('f'), array('f')
@@ -73,9 +74,27 @@ class Samples:
                 del values[1::2]
             self.stride *= 2
 
+    def extend(self, now, sensor, first, second):
+        """add() for arrays of samples in order of arrival. The sensors are those of a light word, 0 to 31."""
+        at = self.wait  # the next sample to keep
+        while at < len(now):
+            picked = np.arange(at, len(now), self.stride)[:self.limit - len(self.bin)]
+            at = int(picked[-1]) + self.stride
+            full = len(self.bin) + len(picked) >= self.limit
+            for values, column in ((self.bin, now), (self.sensor, sensor), (self.first, first), (self.second, second)):
+                values.extend(column[picked].tolist())
+                if full:
+                    del values[1::2]
+            if full:
+                self.stride *= 2
+        self.wait = at - len(now)
+
 
 class Phases:
-    """Keep the first hit for each sensor in a half turn, including late arrivals."""
+    """Keep the first hit for each sensor in a half turn, including late arrivals.
+
+    This is the plain form. A recording uses light_batch._Phases, the same rules for many hits at once: change both.
+    test_light_batch.py compares them."""
 
     def __init__(self):
         self.all_hits = [0] * BINS
@@ -457,7 +476,7 @@ UNDECIDED = {
     'older_report': ('There are next to no repeats, but the version of Walkthrough that made this report gave no result '
                      'for that.', 'Analyze the recording again with this version of Walkthrough.'),
 }
-SPLIT_NEXT = 'Repeat at a different angle. If the loss persists without a split, a split is not necessary for the loss.'
+SPLIT_NEXT = 'Repeat at a different angle. If tracking also stops without a split, a split is not needed for that.'
 OTHER_NEXT = ('Look for a mirror, a window or a glossy surface that this station and the device can both see. Cover it '
               'and record again. This points to a reflection but does not prove one, and it says nothing against '
               'the station.')

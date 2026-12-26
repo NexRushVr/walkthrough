@@ -14,6 +14,7 @@ from time import sleep
 
 import numpy as np
 
+from . import body_names
 from .report import SCHEMA_TAG, SCHEMA_VERSION, check_report, good_poses, load, lower_priority
 
 
@@ -106,7 +107,8 @@ def pack_paths(info, arrays, bases, roles):
                 segments[-1].extend(observed[index].round(3).tolist())
         role = obj(devices.get(serial))
         paths.append({'id': serial, 'role': role.get('confirmed_role') or role.get('guess') or 'Unassigned',
-                      'confidence': None if role.get('confirmed_role') else number(role.get('confidence')),
+                      'confidence': (None if role.get('confirmed_role') or body_names.part(role)
+                                     else number(role.get('confidence'))),
                       'samples': len(selected),
                       'segments': segments})
     return paths, extents

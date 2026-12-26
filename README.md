@@ -15,15 +15,23 @@ Open a recording from openhouse and the main problem is at the top. Each card op
 <table>
 <tr>
 <td width="50%"><p><b>Did I lose tracking?</b><br>See the body part and how long it was gone.</p><img src="docs/images/app-overview.png" alt="Overview marks the right foot on a figure. It lost tracking for 4 seconds"></td>
-<td width="50%"><p><b>When did it happen?</b><br>Jump to the moment, then trim a clip of it.</p><img src="docs/images/app-timeline.png" alt="Timeline shows the right foot lost from 2:00 to 2:04 while the left foot stayed tracked"></td>
+<td width="50%"><p><b>When did it happen?</b><br>Go to the moment, then trim a clip of it.</p><img src="docs/images/app-timeline.png" alt="Timeline shows the right foot lost from 2:00 to 2:04 while the left foot stayed tracked"></td>
+</tr>
+<tr>
+<td><p><b>Did a tracker jump?</b><br>See it even when tracking was never lost.</p><img src="docs/images/app-jump.png" alt="Timeline says your right foot jumped by 23 cm at 3:12. The curve shows it frozen before that, then the jump in red"></td>
+<td><p><b>What happened just now?</b><br>Ready in seconds, while SteamVR is still open.</p><img src="docs/images/app-first-look.png" alt="First look says Tracker 11 lost tracking 3 times while you recorded, the longest for 12 seconds. Below it is the button Run the full check"></td>
 </tr>
 <tr>
 <td><p><b>Which base station should I check?</b><br>Spot a station that may be blocked.</p><img src="docs/images/app-room-map.png" alt="Room map marks base station 1 as possibly blocked"></td>
-<td><p><b>Which tracker is where?</b><br>Check the body part for each tracker.</p><img src="docs/images/app-trackers.png" alt="Trackers shows a figure with the left and right foot trackers confirmed"></td>
+<td><p><b>Which tracker is where?</b><br>Check the body part for each tracker.</p><img src="docs/images/app-trackers.png" alt="Trackers shows a figure with green checks on the head, both hands and both feet"></td>
 </tr>
 <tr>
 <td><p><b>Did a base station move?</b><br>With your own recording, find out if one got bumped.</p><img src="docs/images/app-station-moved.png" alt="Room map says one of four checked stations is not where the map says. Base station 9 moved about 6 cm"></td>
-<td><p><b>Can I keep just that part?</b><br>With your own recording, save a clip or only the active parts.</p><img src="docs/images/app-custom-clip.png" alt="Timeline controls for saving a clip from 1:45 to 2:15 or only the active parts"></td>
+<td><p><b>Can I keep just that part?</b><br>Save a clip of your recording, or only the active parts.</p><img src="docs/images/app-custom-clip.png" alt="Timeline controls for saving a clip from 1:45 to 2:15 or only the active parts"></td>
+</tr>
+<tr>
+<td><p><b>Did my batteries last?</b><br>See each tracker's charge, and if a power pack stopped.</p><img src="docs/images/app-battery.png" alt="Battery has a bar for every device with its charge at the start and the end. No tracker ran low, and the right foot was lowest at 63%"></td>
+<td><p><b>Would another openhouse version have done better?</b><br>Replay your own recording with your version and another one (made-up result here).</p><img src="docs/images/app-another-version.png" alt="Another version says openhouse 9.9.0 did better than 9.8.0: 43 seconds less without tracking. Bars compare both feet and the waist"></td>
 </tr>
 </table>
 
@@ -32,7 +40,7 @@ Open a recording from openhouse and the main problem is at the top. Each card op
 <table>
 <tr>
 <td width="58%"><img src="docs/images/app-tracker-health.png" alt="Health compares eight trackers. The left foot tracker stores a sensor layout that differs from the other seven"></td>
-<td><b>Compare your trackers</b><br><br>See if one tracker stores a different sensor layout than the rest.<br><br>Swap two trackers for one song to find out if the trouble moves along.<br><br>Find it under <b>Trackers &gt; Health</b>. For now it needs four or more Vive Tracker 3.0 (model name VIVE Tracker 3.0 MV).</td>
+<td><b>Compare your trackers</b><br><br>See if one tracker stores a different sensor layout than the rest.<br><br>Swap two trackers for one song to find out if the trouble moves along.<br><br>Find it under <b>Trackers &gt; More detail &gt; Health</b>. For now it needs four or more Vive Tracker 3.0 (model name VIVE Tracker 3.0 MV). The picture shows a demo model.</td>
 </tr>
 </table>
 
@@ -65,7 +73,7 @@ Your movement, what each base station reached and where the radio struggled, all
 <table>
 <tr>
 <td width="58%"><img src="docs/images/app-compare.png" alt="Did my change help? The right foot lost no tracking after the change and had fewer failed radio exchanges"></td>
-<td><b>Compare two recordings</b><br><br>Change one thing and record the same routine again.<br><br>Pick one recording as Before and one as After.<br><br>The changes are listed at the top.<br><br><a href="docs/sessions.md#did-my-change-help">How to compare</a></td>
+<td><b>Compare two recordings</b><br><br>Change one thing and record the same routine again.<br><br>Pick one recording as Before and one as After.<br><br>The changes are listed below them.<br><br><a href="docs/sessions.md#did-my-change-help">How to compare</a></td>
 </tr>
 </table>
 
@@ -79,7 +87,7 @@ Your movement, what each base station reached and where the radio struggled, all
 </tr>
 <tr>
 <td><p><b>Was the laser timing steady?</b><br>Compare how two trackers saw the same station.</p><img src="docs/images/app-laser-timing.png" alt="Laser timing compares both feet on one station"></td>
-<td><p><b>What did the driver say?</b><br>Losses, recoveries and rejected light.</p><img src="docs/images/app-driver-events.png" alt="Driver events lists tracking losses and rejected light"></td>
+<td><p><b>What did the driver say?</b><br>Losses, recoveries and jumps.</p><img src="docs/images/app-driver-events.png" alt="Driver events says when tracking stopped and returned, and that the right foot jumped by 23 cm at 3:12"></td>
 </tr>
 <tr>
 <td><p><b>Make it fit your PC</b><br>Hide device IDs, check storage, pick the replay tool and speed.</p><img src="docs/images/app-replay-settings.png" alt="Replay settings with a switch to hide device IDs, storage, replay tool, speed and folder choices"></td>
@@ -96,6 +104,7 @@ Your movement, what each base station reached and where the radio struggled, all
 
 - **Make a tracking video.** Put your VRChat footage above your moving trackers, or draw tracking over it. This one runs from the command line and needs FFmpeg. [Watch one on X](https://x.com/i/status/2131858299486380403) or [make your own](docs/video.md).
 - **Share without your serials.** [Save a copy](docs/reports.md#before-you-share-a-report) replaces device IDs with labels. Review it before you send it.
+- **Ask a friend.** **Copy answer** on **Overview** copies five plain lines for a chat. They name no device, file or person.
 - **Ask an AI.** Use [ready-made prompts](docs/ai-prompts.md) or [connect an AI client](docs/mcp.md).
 - **Look at real recordings.** Open [a dance](docs/dance-example.md) or [a five-minute session](https://github.com/NexRushVr/walkthrough/releases/tag/example-session-1).
 
@@ -104,7 +113,7 @@ Your movement, what each base station reached and where the radio struggled, all
 You need Windows 10 or 11, an internet connection for the install, and 64-bit Python 3.12.
 
 1. **Get Python.** On the [Python 3.12 page](https://www.python.org/downloads/release/python-31210/), scroll to **Files**, download **Windows installer (64-bit)** and run it. Already have a Python? See the note under step 6.
-2. **Get Walkthrough.** Download [walkthrough-0.2.0-beta.12.zip](https://github.com/NexRushVr/walkthrough/releases/download/v0.2.0-beta.12/walkthrough-0.2.0-beta.12.zip). Right-click it, choose **Extract All** and pick a folder you will keep, not one you clean out. The app runs from that folder.
+2. **Get Walkthrough.** Download [walkthrough-0.2.0-beta.13.zip](https://github.com/NexRushVr/walkthrough/releases/download/v0.2.0-beta.13/walkthrough-0.2.0-beta.13.zip). Right-click it, choose **Extract All** and pick a folder you will keep, not one you clean out. The app runs from that folder.
 3. **Open PowerShell there.** Open the extracted folder. If it only holds another folder, open that too, until you see `pyproject.toml`. Click the address bar, type `powershell` and press Enter.
 4. **Install.** Paste this line and press Enter. You do this once for each version.
 
@@ -130,7 +139,7 @@ Choose **About > Create Start menu shortcut**, then **Create shortcut**. From th
 
 <img src="docs/images/app-about.png" width="300" alt="About shows the version and the button Create Start menu shortcut">
 
-The shortcut starts the copy in the folder you extracted, so keep that folder.
+The shortcut starts the copy in the folder you extracted.
 
 ### Update to a newer version
 
@@ -152,8 +161,11 @@ The shortcut starts the copy in the folder you extracted, so keep that folder.
 **Each time:**
 
 1. Right after something goes wrong, open the openhouse overlay (the openhouse window that starts with SteamVR) and choose **Save last 5 minutes**. openhouse always keeps the last few minutes, so you don't have to start anything first. For a whole dance, choose **Record session** before it and **Stop recording** after it.
-2. Wait until the overlay no longer says **Saving recording...**, then exit SteamVR. Leaving earlier cuts the recording off. Walkthrough does not replay a recording while SteamVR is running.
-3. In Walkthrough choose **Open recording** and pick your newest zip in `Documents\openhouse reports`. Leave it zipped.
+2. Wait until the overlay no longer says **Saving recording...**, then exit SteamVR. Leaving earlier cuts the recording off. Walkthrough does not replay a recording while SteamVR is running. A first look works while it runs.
+3. In Walkthrough choose **Your newest recording** on **Home**. For another one choose **Open recording** and pick the zip in `Documents\openhouse reports`. Leave it zipped.
+
+   <img src="docs/images/app-newest.png" width="620" alt="The button Your newest recording, saved at 21:43 on Home">
+
 4. Wait for the progress bar. Then read the line at the top of **Home** and choose a card.
 
 Stuck? See [the desktop app guide](docs/desktop-app.md).

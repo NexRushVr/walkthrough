@@ -80,7 +80,7 @@ def aliases(events, known=None) -> dict[str, str]:
     serials = set(ids.values())
     labels = {serial: known[serial] for serial in sorted(serials) if serial in known}
     for index, serial in enumerate(sorted(serials - known.keys()), len(known) + 1):
-        labels[serial] = f'Receiver {anonymize._letters(index)}'
+        labels[serial] = f'Receiver {anonymize.letters(index)}'
     labels.update({key: labels[serial] for key, serial in ids.items() if key != serial})
     return labels
 

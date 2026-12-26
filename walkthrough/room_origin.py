@@ -9,6 +9,8 @@ fields called base, which a shared report relabels.
 from dataclasses import dataclass, field
 import re
 
+from .report import station_name
+
 _HEX = r'([0-9A-Fa-f]{8})'
 _NUMBER = r'(\d{1,9}(?:\.\d+)?)'  # a longer number is damage
 # Log("Using room " + id + " (base " + Hex(serial) + ")")
@@ -63,9 +65,9 @@ def base_name(serial):
     return None if serial is None else f'LHB-{serial:08X}'
 
 
-def spoken(base):
-    """A stored station inside a sentence. A report with hidden IDs stores "Base ch 9": say "base station 9"."""
-    return str(base).replace('Base ch ', 'base station ')
+def spoken(base, names=None):
+    """A stored station inside a sentence: "base station 9". names: report.station_names() of a private report."""
+    return station_name(str(base), names).replace('Base station ', 'base station ')
 
 
 @dataclass

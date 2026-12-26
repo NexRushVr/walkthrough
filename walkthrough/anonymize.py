@@ -5,11 +5,12 @@ import json
 from pathlib import Path
 import re
 
-from . import body_roles, driver_log, findings, light_planes, loss_map, occlusion_map, role_map, room3d, timeline_page
+from . import (body_names, body_roles, driver_log, findings, light_planes, loss_map, occlusion_map, role_map, room3d,
+               timeline_page, tool_identity)
 from .verdicts import restore_recoveries
 from .replay import interruptible
-from .report import (OTHER_RUN_ROOM, OldReport, html_page, run_digest, shared_session, verifies, write_json,
-                     write_page)
+from .report import (OTHER_RUN_ROOM, OldReport, base_labels, html_page, letters, run_digest, shared_session, unnumbered,
+                     verifies, write_json, write_page)
 
 SERIAL = re.compile(r'LH[RB]-[0-9A-Z_-]+|OHDG-[0-9A-Z_-]*', re.IGNORECASE)
 SLOT = re.compile(r'(?: slot |/)\d+$', re.IGNORECASE)
@@ -20,7 +21,8 @@ DEVICE_FIELDS = {'device', 'head_device', 'devices'}
 NAME_MAPS = {'devices': 'Tracker', 'bases': 'Base', 'stations': 'Base'}
 # Labels this module gives out. Outside the roster they are kept only in files this module stamped as
 # anonymized whose digest still verifies, so an edited file or a label-shaped original name is replaced.
-LABEL = re.compile(r'(?:Tracker \d+|Base(?: ch)? \d+[a-z]*|Receiver [A-Z]+)', re.IGNORECASE)
+# "Base 2", the older label of a base station without a known channel, is not one of them: it gets a letter.
+LABEL = re.compile(r'(?:Tracker \d+|Base ch \d+[a-z]*|(?-i:Base [A-Z]{1,2}\b)|Receiver [A-Z]+)', re.IGNORECASE)
 RECEIVER_MAPS = {'doorman_receivers', 'receiver_curve_checks', 'receiver_directions'}
 # Both fields come straight from the recording. Match the whole name, including any version or side.
 HARDWARE = re.compile(r'hmd|controller|tracker|generic_tracker|tracking_reference', re.I | re.ASCII)
@@ -64,29 +66,8 @@ HIT_LABEL = re.compile(r'Surface \d{1,6} · estimated bounce point|Horizontal re
 MISSING_LAYERS = ('Body roles', 'Optical coverage', 'Radio loss')
 
 
-def _letters(index):
-    chars = []
-    while index:
-        index, remainder = divmod(index - 1, 26)
-        chars.append(chr(ord('A') + remainder))
-    return ''.join(reversed(chars))
-
-
 def device_labels(devices):
     return {serial: f'Tracker {i}' for i, serial in enumerate(dict.fromkeys(devices), 1)}
-
-
-def base_labels(stations, channels):
-    """Base labels by channel, kept distinct when bases share a channel (a, b, ...)."""
-    names = [f'Base ch {ch}' if type(ch) is int and ch > 0 else f'Base {i}'
-             for i, ch in enumerate(channels, 1)]
-    counts = {name: names.count(name) for name in names}
-    seen = {}
-    for i, name in enumerate(names):
-        if counts[name] > 1:
-            seen[name] = seen.get(name, 0) + 1
-            names[i] = f'{name}{_letters(seen[name]).lower()}'
-    return dict(zip(stations, names))
 
 
 def build_mapping(info, loss):
@@ -108,7 +89,7 @@ def receiver_labels(loss):
     # Recognize both the driver's labeled slots and older serial/slot notation.
     receiver_ids = sorted({SLOT.sub('', name).upper() for name in receivers if name})
     for i, serial in enumerate(receiver_ids, 1):
-        label.setdefault(serial, f'Receiver {_letters(i)}')
+        label.setdefault(serial, f'Receiver {letters(i)}')
     return label
 
 
@@ -174,8 +155,8 @@ def apply(out_dir, mapping, *, shared_recording=None, data=None):
     tracked = {name: label for name, label in labels.items() if not label.startswith('Receiver ')}
     generators = {
         'Tracker': (f'Tracker {i}' for i in count(1)),
-        'Base': (f'Base {i}' for i in count(1)),
-        'Receiver': (f'Receiver {_letters(i)}' for i in count(1)),
+        'Base': (f'Base {unnumbered(i)}' for i in count(1)),
+        'Receiver': (f'Receiver {letters(i)}' for i in count(1)),
     }
 
     def label_name(name, kind):
@@ -217,6 +198,8 @@ def apply(out_dir, mapping, *, shared_recording=None, data=None):
             if field == 'confirmed_role' and value is None:
                 return None
             return value if value == 'static / not worn' else body_roles.placement(value)
+        if field == body_names.FIELD:
+            return body_names.valid(value)
         if field == 'thirds':
             return [redact(item, 'guess') if item is not None else None for item in room3d.rows(value)]
         if field == 'alternatives':
@@ -266,6 +249,7 @@ def apply(out_dir, mapping, *, shared_recording=None, data=None):
             data['recording'] = shared_recording
             for field in ('inputs', 'driver_sidecar', 'receiver_log'):
                 data.pop(field, None)
+        tool_identity.share(data)
         for log in ('current', 'previous'):
             if isinstance(data.get(log), dict):
                 data[log].pop('clock_s', None)  # the time of day of the live log's first minute

@@ -13,7 +13,7 @@ If something just went wrong, choose **Save last 5 minutes** in the openhouse ov
 | File | What to do |
 | --- | --- |
 | Your report, for example `openhouse-report-20000101-120000-12345.zip` | Leave it zipped. It needs one [recording with a supported name](recordings-and-replay.md#use-your-own-session) under `recording/` and a room map at `config/roommap.json`. |
-| Walkthrough, [walkthrough-0.2.0-beta.12.zip](https://github.com/NexRushVr/walkthrough/releases/download/v0.2.0-beta.12/walkthrough-0.2.0-beta.12.zip) | Right-click it and choose **Extract All**. Find the folder containing `pyproject.toml`. |
+| Walkthrough, [walkthrough-0.2.0-beta.13.zip](https://github.com/NexRushVr/walkthrough/releases/download/v0.2.0-beta.13/walkthrough-0.2.0-beta.13.zip) | Right-click it and choose **Extract All**. Find the folder containing `pyproject.toml`. |
 | [openhouse Windows release](https://github.com/YusufOzmen01/openhouse/releases) such as `openhouse-windows-x64.zip` | Extract it separately. Find `apps\lhtool.exe`. The installer leaves it out. Use a release at least as new as the recording. |
 
 ### Run one report
@@ -32,7 +32,7 @@ Run the examples from the folder with `pyproject.toml`. With just NumPy installe
 
 PowerShell shows progress. Walkthrough checks the zip, replay tool, SteamVR, free space and whether it can read the room map. It cannot tell whether a room map matches the recording. A report zip carries its own.
 
-Your browser opens `check-01\index.html`. Read the headline first. Open **Tracker placement** to compare the guesses with where you wore each tracker. For more evidence, expand **Details** and choose **Show what happened** on the row you want. The files stay on your PC. [Review privacy before sharing](reports.md#before-you-share-a-report).
+Your browser opens `check-01\index.html`. Read the headline first. Open **Tracker placement** to check the body parts, first the ones marked **Possibly**. For more evidence, expand **Details** and choose **Show what happened** on the row you want. The files stay on your PC. [Review privacy before sharing](reports.md#before-you-share-a-report).
 
 **Stuck? [Ask an AI tool with these prompts](ai-prompts.md).** Start with P09 and a reviewed summary. Keep the zip private.
 
@@ -56,4 +56,4 @@ With the Walkthrough source, Python and NumPy set up as above, try the local dem
 python -m walkthrough demo --out demo-report --open-index
 ```
 
-In the five-minute demo, Tracker 11 on the right foot loses tracking for four seconds at 120 seconds. The loss row shows 451 recorded sweeps in complete bins. Compare Tracker 10 on the left foot in **Laser timing**. Only the right foot shows a split on base station 1. Both were put into the demo on purpose. The split alone cannot explain the loss. The wireless map uses the full simulated route, including the gap in the replay path.
+In the five-minute demo, Tracker 11 on the right foot loses tracking for four seconds at 120 seconds. The loss row shows 451 recorded sweeps in complete bins. Compare Tracker 10 on the left foot in **Laser timing**. Only the right foot shows a split on base station 1. Both were put into the demo on purpose. It also has a jump of 23 cm on the same foot at 3:12, put there on purpose too. The split alone cannot explain the loss. The wireless map uses the full simulated route, including the gap in the replay path.

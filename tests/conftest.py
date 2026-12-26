@@ -29,8 +29,10 @@ def _no_live_steamvr_driver(request, monkeypatch, tmp_path_factory):
     folders SteamVR is found through point at an empty folder, which child processes inherit, and the
     search is switched off in this process. Tests may set their own LOCALAPPDATA afterwards. Tests
     marked driver_search build fakes in tmp. Tests marked installed_programs keep ProgramFiles and
-    LOCALAPPDATA, because they start a real program; the in-process switch still applies.
+    LOCALAPPDATA, because they start a real program; the in-process switches still apply. The size corrections
+    in that SteamVR would change what a replay is saved under, so they stay out in the same way.
     """
+    monkeypatch.delenv('STEAMVR_PATH', raising=False)
     if request.node.get_closest_marker('driver_search'):
         yield
         return
@@ -39,9 +41,10 @@ def _no_live_steamvr_driver(request, monkeypatch, tmp_path_factory):
         for name in ('LOCALAPPDATA', 'ProgramFiles(x86)', 'ProgramFiles'):
             monkeypatch.setenv(name, str(empty / name.replace('(', '-').replace(')', '')))
     monkeypatch.syspath_prepend(str(PACKAGE_ROOT))
-    from walkthrough import replay
+    from walkthrough import model_scale, replay
 
     monkeypatch.setattr(replay, '_driver_files', lambda: [])
+    monkeypatch.setattr(model_scale, '_runtimes', lambda: [])
     yield
 
 

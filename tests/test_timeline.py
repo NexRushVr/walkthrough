@@ -560,9 +560,8 @@ def test_desktop_trim_keeps_loaded_report(tmp_path, raw, monkeypatch):
     app.dialog = None
     action(tmp_path)
     wait_for_worker(app)
-    assert not app.error and app.result is result and 'PASS' in app.status
+    assert not app.error and app.result is result and app.status == 'Saved clip-2.zip (0:21 to 0:51).'
     assert set(stages) == {'Preparing the clip (background speed)'}
-    assert 'Clip 2 ' in app.status and 'warm-up 15.000000 s' in app.status
     assert (tmp_path / 'clip-2.zip').is_file()
     app.anonymize = True
     app.pick_trim(dict(start_s=21, end_s=51), 3)

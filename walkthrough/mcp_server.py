@@ -29,7 +29,7 @@ from mcp.types import CallToolResult, TextContent
 from pydantic import ConfigDict, Field, ValidationError, create_model
 
 from . import ab, anonymize, catalog, cli, compare, demo, findings, inventory, replay, report, safe_tree
-from . import mcp_help, radio_history, radio_page, saved
+from . import mcp_help, model_scale, radio_history, radio_page, saved
 from . import timeline as activity, trim as cutting
 from .report import REPORTS
 
@@ -79,6 +79,19 @@ def _pinned(folder):
         yield hold.handle
     finally:
         hold.close()
+
+
+def _remove_empty(folder):
+    """Take away an empty folder. False if it stays: it holds something, or a program keeps it open for longer."""
+    for attempt in range(21):
+        try:
+            folder.rmdir()
+            return True
+        except PermissionError:
+            time.sleep(.005 * attempt)  # Windows: a virus scanner or the search index has it open for a moment.
+        except OSError:
+            return False
+    return False
 
 
 def _final(handle):
@@ -209,6 +222,13 @@ class Paths:
             raise replay.InputError(REFUSED)
         return resolved
 
+    def granted(self, path):
+        """Whether a file that the caller did not name lies in a folder that the server may read."""
+        try:
+            return bool(self.check(path))
+        except (OSError, ValueError):
+            return False
+
     @contextmanager
     def hold(self, folder):
         """Keep an output folder in place while writing into it. The result checks it again when called."""
@@ -245,9 +265,7 @@ class Paths:
                 yield verify
         finally:
             for item in reversed(created):
-                try:
-                    item.rmdir()
-                except OSError:
+                if not _remove_empty(item):
                     break
 
     @contextmanager
@@ -369,7 +387,7 @@ _HEADER = _fields('walkthrough_sha256 schema_version session_id run_id recording
 _FLOOR = _fields('y_m evidence device low_plateau_s weak')
 _YAW = _fields('method controller_overlap_s agreement yaw_offset_deg axis usable')
 _BODY = _fields('guess confirmed_role confidence score_type thirds alternatives model hardware_class '
-                'interpretation demo_control',
+                'interpretation demo_control not_received', recognized=_fields('part from looks'),
                 paired_side_evidence=_fields('compared_with median_separation_m agreement_pct seconds'),
                 evidence=_fields('height_p10_m height_m height_p90_m below_head_m radius_head_m forward_m '
                                  'right_m horizontal_swing_p80_m right_pct pose_s aligned_s accel_rms_g_from_1g '
@@ -404,33 +422,49 @@ _PAIR = _fields('device base channel sweeps doubled_sweeps doubled_sweeps_pct se
 _EVENT = _fields('device t kind base attempt contradicting primary previous')
 _GROUP = _fields('device base reason count', runs=_fields('t frames rows correction_base correction unit limit'))
 _LOG = _fields(
-    'recording_offset_s light_window_clock clock_s', timeline=_EVENT, recording_window=_fields('start_s end_s'),
+    'recording_offset_s light_window_clock clock_s not_received', timeline=_EVENT, recording_window=_fields('start_s end_s'),
     rejections=_fields('raw parsed counts_match', bases={'*': None}, groups=_GROUP),
+    model_scale=_fields('available', used={'*': None}), no_position=_fields('device light_s live_s live_on_s'),
     events_per_minute=_fields('minute events'), slow_runframe=_fields('t total_ms stock_display_ms'),
     light_windows=_fields('device t seconds frames used unused_otherwise most_light_unused motion_samples'),
     losses=_fields('device start_s end_s duration_s disconnected_s reacquired_base full_windows frame_totals_note '
-                   'frames used recording_s recorded_sweeps motion_before_pct motion_received motion_expected',
+                   'frames used recording_s recorded_sweeps motion_before_pct motion_received motion_expected worn_s '
+                   'not_received',
                    trigger=_EVENT, overlapping_windows=_fields('end_s note')),
-    radio_link=_fields('device events events_after_gap before_pct rest_pct missing_pct'))
+    radio_link=_fields('device events events_after_gap before_pct rest_pct missing_pct worn_only'),
+    worn=_fields('duration_s', devices={'*': _fields('tracker pose_s joint judged', off=_fields('start_s end_s when'))}),
+    jumps=_fields('jump_m', devices={'*': _fields('jumps large_jumps freezes path path_jump_s',
+                                                  largest_jumps=_fields('recording_s distance_m'),
+                                                  longest_freezes=_fields('recording_s duration_s light_share'))},
+                  left_out=_fields(devices={'*': _fields('large_jumps freezes largest_jump_m')})))
 _EPISODE = _fields('t duration_s')
 _LIVE = _fields('failed span_s recording_offset_s uncovered_s complete pose_rows',
+                not_received=_fields('device main'),
                 room=_fields('solves largest_move_mm largest_turn_deg largest_rms_urad frame_changes'),
                 devices={'*': _fields('pose_rows tracking_s coasting_s coasting_episodes longest_coasting_s lost_s '
                                       'lost_episodes starting_s off_s unknown_s jumps largest_jump_m',
+                                      worn=_fields('coasting_s coasting_episodes lost_s lost_episodes jumps '
+                                                   'largest_jump_m'),
                                       longest_coasting=_EPISODE, longest_lost=_EPISODE,
                                       largest_jumps=_fields('t distance_m'))})
 _CLIP = _fields('start_s end_s severity',
                 evidence=_fields('kind device start_s end_s recovered duration_s severity base frames channel '
-                                 'minute sweeps doubled distance_m missing expected'))
+                                 'minute sweeps doubled distance_m missing expected not_worn'))
 _SECTIONS = {
-    'body_roles': _fields('head_device head_reason', floor=_FLOOR, head_yaw=_YAW, devices={'*': _BODY},
+    'body_roles': _fields('head_device head_reason live_openhouse', replay_tool=_fields('version file'),
+                          floor=_FLOOR, head_yaw=_YAW, devices={'*': _BODY},
                           health=_fields('min_units', devices={'*': _fields(
-                              'model sensors units layout_mm layout_max_mm limit_mm result')})),
+                              'model sensors units layout_mm layout_max_mm limit_mm result')}),
+                          battery=_fields('duration_s', devices={'*': _fields(
+                              'first_s last_s start_pct end_pct lowest_pct power silent off heard_s levels worn_power worn_after '
+                              'pace_pct_h faster others')})),
     'loss_map': _fields('cell_m bearing_step_deg time_bin_s duration_s motion_signal doorman_signal position_note',
                         head_yaw=_YAW, devices={'*': _WIRELESS}, stations={'*': None},
                         doorman_receivers={'*': _fields('trackers trackers_with_bearings', direction=_FIT)}),
     'occlusion_map': _fields('voxel_m min_facing_sensors base_hfov_deg base_vfov_deg body_radius_m head_reason '
-                             'head_device minimum_expected shadow_max_pct lit_min_pct', floor=_FLOOR, bases={'*': _BASE}),
+                             'head_device minimum_expected shadow_max_pct lit_min_pct', floor=_FLOOR, bases={'*': _BASE},
+                             two_stations=_fields('min_stations stations', devices={
+                                 '*': _fields('counted_s two_s unworn_s unworn_two_s')})),
     'light_planes': _fields(pairs=_PAIR),
     'driver_log': _fields('origin_one_keyframe origin_not_seen', current=_LOG, previous=_LOG, replay=_LOG,
                           while_recording=_LIVE, room_origin=_fields(
@@ -442,6 +476,7 @@ _SECTIONS = {
                         devices={'*': _fields('kind', share_pct=dict.fromkeys(activity.CLASSES),
                                               bins=_fields('activity accel_g gyro_dps speed_mps angular_dps'))}),
     'role_map': _fields('cell_m bin_s min_bases min_rate_s base_count coverage_measured',
+                        not_worn=_fields('losses seconds'),
                         stations={'*': None}, devices={'*': None},
                         roles={'*': _fields('known_bins body_roles_pose_s cells', devices={'*': None})},
                         losses=_fields('total', placed=_fields('device role recording_s last_known_s cell'),
@@ -508,6 +543,8 @@ def _snapshot(directory, anonymous, *, verdict=False):
 WORDING = [
     (replay.TOOL_HELP, 'Ask the person running the server to start it with --lhtool set to lhtool.exe from a '
                        'matching or newer Windows release. ' + replay.RELEASES),
+    (replay.EXTRACT_AGAIN, 'Ask the person running the server to extract the openhouse release zip again to a short folder '
+                           'and restart it with --lhtool set to that lhtool.exe.'),
     (replay.SELECTED_ALTERNATIVE, 'Ask the person running the server to restart it with --lhtool set to that tool.'),
     (replay.DRIVER_HELP, 'Ask the person running the server to restart it with --lhtool set to the lhtool.exe '
                          'built with it, with the BUILD.json or VERSION.txt from that build beside it.'),
@@ -626,6 +663,7 @@ class Responses:
 @dataclass
 class Job:
     cancel: Event = field(default_factory=Event)
+    begun: bool = False  # the worker has it, also before the first progress message
     status: dict = field(default_factory=lambda: dict(state='queued', progress=0.0))
 
 
@@ -663,7 +701,7 @@ class Jobs:
             if cancel and job.status['state'] in ('queued', 'running'):
                 job.cancel.set()
                 job.status['cancel_requested'] = True
-                if job.status['state'] == 'queued':
+                if not job.begun:  # Else the worker says it, once its folders are gone.
                     job.status.update(state='cancelled', stage='Cancelled')
             return dict(job.status, job_id=key)
 
@@ -674,6 +712,8 @@ class Jobs:
             with self.lock:
                 job.status.update(fields)
 
+        with self.lock:
+            job.begun = True
         watch = None
         try:
             replay.check_cancel(job.cancel.is_set)
@@ -701,7 +741,7 @@ class Jobs:
                     ran = cli.run_all(path, out, self.anonymous, progress, watch, room=selected,
                                       lhtool=self.paths.executable(), scratch_dir=scratch, pre_roll=pre,
                                       post_roll=post, no_cache=self.paths.no_cache, cache_root=self.paths.cache_root,
-                                      replay_priority=replay_priority)
+                                      replay_priority=replay_priority, granted=self.paths.granted)
                     if ran.recording_note == replay.CUT_OFF_NOTE:
                         messages.append(ran.recording_note)
             update(state='complete', report=out.name, index=f'{out.name}/index.html', progress=1.0, messages=messages)
@@ -1174,7 +1214,8 @@ def _server(paths, anonymous, jobs, wire=None, scans=None):
 def _isolated(folder):
     # Serve is a dedicated stdio process. Keep implicit CLI lookups and temporary files
     # (including catalog.inspect) inside a fresh directory, even if the client sets HOME.
-    env = replay._offline_env(folder)
+    # Each replay finds SteamVR through STEAMVR_PATH, so it takes its size corrections from the copy made here.
+    env = replay._offline_env(folder, model_scale.read())
     keys = ('APPDATA', 'LOCALAPPDATA', 'TMP', 'TEMP', 'TMPDIR', 'LH_STEAM_ROOT', 'LH_STEAM_CONFIG_DIR',
             'STEAMVR_PATH', 'LH_NO_STOCK_HMD', 'LH_TELEMETRY_PORT', 'LH_NO_BASESTATION_POWER')
     saved = {k: os.environ.get(k) for k in keys}

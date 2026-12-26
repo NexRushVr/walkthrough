@@ -40,6 +40,45 @@ def test_anonymized_has_no_serials(run_cli, tmp_path):
     assert '"device":"Tracker 3"' in room
 
 
+def test_a_shared_copy_of_an_older_version_is_shared_again_with_todays_names(run_cli, tmp_path):
+    """It holds "Base 2" for its second station without a known channel, next to "Base ch 1" for channel 1."""
+    from test_origin import zip_with_logs
+
+    run, recording, _ = run_cli
+    zip_with_logs(recording, tmp_path / 'session.zip', origin_seen=False)
+    out = tmp_path / 'share'
+    assert run(out, '--anonymize', source=tmp_path / 'session.zip') == 0
+    data = {path: json.loads(path.read_bytes()) for path in out.glob('*.json')}
+    assert set(data[out / 'occlusion_map.json']['bases']) == {'Base ch 1', 'Base K'}
+
+    def names():
+        origin = json.loads((out / 'driver_log.json').read_bytes())['room_origin']['replay']['base']
+        page = (out / 'index.html').read_text(encoding='utf-8')
+        return origin, 'this room (base station K) was not seen' in page, 'Base ' in page.replace('Base station', '')
+
+    assert names() == ('Base K', True, False)
+    anonymize.apply(out, {})  # shared again, a copy of this version keeps its names
+    assert names() == ('Base K', True, False)
+    older = {path: json.loads(json.dumps(item).replace('Base K', 'Base 2')) for path, item in data.items()}
+    run_id = report.run_digest(older[out / 'body_roles.json']['session_id'], {path.stem: item for path, item in older.items()})
+    for path, item in older.items():
+        report.write_json(path, dict(item, run_id=run_id))
+    restamp_room(out, lambda room: room.update(json.loads(json.dumps(room).replace('Base K', 'Base 2')), run_id=run_id))
+    assert names()[0] == 'Base 2'
+    anonymize.apply(out, {})
+    assert names() == ('Base K', True, False)
+    assert 'Base 2' not in ''.join(path.read_text(encoding='utf-8') for path in out.glob('*.*'))
+
+    # A log can name a station that is not in the room. The older version called it "Base 1".
+    for name, today in (('Base 1', 'Base L'), ('Base M', 'Base M')):
+        path = out / 'driver_log.json'
+        item = json.loads(path.read_bytes())
+        item['room_origin']['replay']['base'] = name
+        report.write_json(path, item)
+        anonymize.apply(out, {})
+        assert names()[0] == today
+
+
 def test_numeric_receiver_label_preserves_report_numbers(run_cli, tmp_path):
     import gzip
 

@@ -371,6 +371,31 @@ def test_app_check(opened, monkeypatch):
     opened.worker.join(30)
 
 
+def test_app_shows_that_the_check_still_runs(opened, monkeypatch):
+    shown, start = [], opened._start
+
+    def slow(*args, progress, **options):
+        for text, fraction in (('Checking the recording', .01), (replay.CUT_OFF_NOTE, .06), ('Replaying recording (normal speed)', .08),
+                               ('Replaying recording (10 s elapsed)', .08), ('Replaying recording (20 s elapsed)', .08),
+                               ('Comparing the base stations', .9)):
+            progress(text, fraction)
+        return sc.Check((), sc.FEW)
+
+    def watched(task, **options):
+        start(lambda progress, cancel: task(lambda *step: (shown.append(step), progress(*step)), cancel), **options)
+
+    monkeypatch.setattr(sc, 'run', slow)
+    monkeypatch.setattr(opened, '_start', watched)
+    checks = list(opened.checks)
+    opened.check_stations()
+    opened.worker.join(30)
+    opened.poll()
+    assert shown == [('Checking the recording and replay tool', .08)] * 2 + [
+        ('Checking the base stations (normal speed)', .08), ('Checking the base stations (10 s elapsed)', .08),
+        ('Checking the base stations (20 s elapsed)', .08), ('Comparing the base stations', .9)]
+    assert opened.status == sc.FEW and not opened.error and opened.checks == checks
+
+
 def test_app_shows_what_the_check_could_not_tell(opened, monkeypatch):
     from test_app_safety import frames
     from walkthrough.app import tips

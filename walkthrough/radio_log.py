@@ -12,8 +12,9 @@ LOG_INTERVAL = timedelta(seconds=30)
 CHANNEL_LOG_DELAY = timedelta(seconds=1)
 LINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+) \[\w+\] (.*)")
 DONGLE = r"OHDG-[\w-]+"
+COUNT, NUMBER = r"\d{1,9}", r"\d{1,9}(?:\.\d+)?"  # a longer number is damage
 DEVICE = re.compile(
-    rf"(LHR-[0-9A-F]{{8}}): (connected on|disconnected from) Doorman Dongle ({DONGLE}) slot (\d+)",
+    rf"(LHR-[0-9A-F]{{8}}): (connected on|disconnected from) Doorman Dongle ({DONGLE}) slot ({COUNT})",
     re.IGNORECASE,
 )
 TELEMETRY = re.compile(rf"Doorman Dongle ({DONGLE}) (link|channels) \(30 s\): (.*)")
@@ -22,17 +23,16 @@ FIRMWARE = re.compile(r"firmware 0x([0-9A-Fa-f]+)")
 RESET_DONGLE = re.compile(rf"Doorman Dongle ({DONGLE}) (opened|closed)$")
 SESSION = re.compile(r"openhouse .+: liblh session started\b")
 REPEATERS = re.compile(r"(main, )?repeaters in use 0x([\dA-Fa-f]+)(?:, (.+))?")
-REPEATER = re.compile(r"repeater (\d+) \(([\w-]+)\)(?: (joined|left))?")
+REPEATER = re.compile(rf"repeater ({COUNT}) \(([\w-]+)\)(?: (joined|left))?")
 LEADING = re.compile(r"in step, leading \(.+\)")
 FOLLOWING = re.compile(r"in step, following the dongle with network base ([\dA-Fa-f]+) \(.+\)")
 LOST_TIMING = "lost the leading dongle's timing"
 CYCLE_RESTART = "its cycle fell behind and restarted"
-NUMBER = r"\d+(?:\.\d+)?"
 SLOT = re.compile(
-    rf"\s*slot (\d+): loss ({NUMBER})%"
-    rf"(?:, ({NUMBER}) kB/s(?:, drops ({NUMBER})/s(?:, rssi (-?\d+)/(-?\d+) dBm)?)?)?"
+    rf"\s*slot ({COUNT}): loss ({NUMBER})%"
+    rf"(?:, ({NUMBER}) kB/s(?:, drops ({NUMBER})/s(?:, rssi (-?{COUNT})/(-?{COUNT}) dBm)?)?)?"
 )
-RELAY_SUFFIX = re.compile(rf", (\d+) answers from a repeater \(({NUMBER})%\)\s*$")
+RELAY_SUFFIX = re.compile(rf", ({COUNT}) answers from a repeater \(({NUMBER})%\)\s*$")
 CHANNELS = re.compile(r"home ([0-9A-F]{4}), mask ([0-9A-F]{4}) \((\d+)/(\d+) on\), avg loss%:(.*)")
 HOP = re.compile(r"(\d{4})=(off|\d{1,3})")
 
@@ -243,7 +243,7 @@ def parse_logs(lines):
     return logs
 
 
-LOG_LINE = re.compile(r'^\w{3} (\w{3}) +(\d+) (\d{4}) (\d\d):(\d\d):(\d\d)\.(\d+) \[\w+\] - (.*)$')
+LOG_LINE = re.compile(r'^\w{3} (\w{3}) +(\d{1,2}) (\d{4}) (\d\d):(\d\d):(\d\d)\.(\d+) \[\w+\] - (.*)$')
 OPENHOUSE_LINE = re.compile(r'^lighthouse: (?:lh: )?\[(?:DEBUG|INFO|WARN|WARNING|ERR|ERROR)\] (.*)$')
 MONTHS = {m: i + 1 for i, m in enumerate(['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'])}
 

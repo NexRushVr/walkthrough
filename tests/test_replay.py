@@ -465,10 +465,10 @@ def test_room_guard_starts_after_copy(replay, session, tmp_path, monkeypatch):
     assert saved.room_note is None and replay.is_saved_room(saved.room)
     prepare = replay._offline_env
 
-    def edit_before_launch(directory):
+    def edit_before_launch(directory, *scales):
         assert (directory / 'roommap.json').read_bytes() == b'{}'
         real_room.write_bytes(b'changed before replay')
-        return prepare(directory)
+        return prepare(directory, *scales)
 
     monkeypatch.setattr(replay, '_offline_env', edit_before_launch)
     result = replay.run(saved, tmp_path / 'scratch', lhtool=fake_lhtool(tmp_path), video_window=(1., 20.))

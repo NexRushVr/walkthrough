@@ -9,7 +9,7 @@ import stat
 import zipfile
 import zlib
 
-from . import extract, findings, replay, report
+from . import extract, findings, model_scale, replay, report
 
 
 DATA = {name + '.json' for name in report.DATA_STEMS}
@@ -181,10 +181,12 @@ def finish_scratch(root, inputs, result):
     """Seal only the outputs of this run. Never adopt an unexpected file into the manifest."""
     replay_dir = result.trace.parent
     expected = {root / MARKER, *(replay_dir / name for name in REPLAY_FILES),
-                *(root / 'pages' / name for name in DATA | PAGES)}
+                *(root / 'pages' / name for name in DATA | PAGES),
+                *model_scale.places(inputs.model_scale or {}, replay_dir / 'no-steamvr')}
     if inputs.recording.parent.parent == root and inputs.recording.parent.name.startswith('intake-'):
         expected.update(path for path in (inputs.recording, inputs.room, inputs.driver_log, inputs.previous_log,
-                                          inputs.openhouse_log, inputs.info) if path is not None)
+                                          inputs.openhouse_log, inputs.openhouse_previous_log, inputs.info)
+                        if path is not None)
     try:
         members = scratch_files(root)
         if {root / name for name in members} != expected or (root / MARKER).read_bytes() != STAMP:

@@ -11,7 +11,7 @@ Both are read here by key, never by position.
 """
 
 from array import array
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import gzip
 from html import escape
 from itertools import chain
@@ -23,6 +23,7 @@ import zlib
 
 import numpy as np
 
+from . import wear
 from .recording import inflated
 from .replay import RunCancelled, check_cancel, worker_cancel
 from .report import recording_time, table
@@ -42,6 +43,7 @@ FRAME_STEP = 2e-5    # metres or quaternion units: a smaller difference between 
 LISTED = 20          # longest episodes and largest jumps kept per device in a report
 NOTICEABLE_S = 1.    # coasting or lost time in a session below this is not worth a finding
 AWAY_S, AWAY_SHARE = 5., .1  # clearly part of the session: this long, or this share of a short one
+STEADY = .9  # tracked for this share of the time it was on: nearly all the while
 SLACK_S = 60.        # a log that ends this long before its recording, or starts this long after, is on another clock
 # The log is optional and can be damaged or edited. What no driver writes is dropped, and the rest still counts.
 FAR = 1e4            # metres, m/s or seconds of offset. No real pose holds a larger number
@@ -58,11 +60,13 @@ MOVED = re.compile(rf'room solve: moved {NUMBER} mm {NUMBER} deg')
 CHANGE = re.compile(r'(\S+): (tracking|coasting|lost|disconnected|uninitialized|acquiring) -> '
                     r'(tracking|coasting|lost|disconnected|uninitialized|acquiring)\s*$')
 OFFLINE = re.compile(r'(\S+?):? disconnected\s*$')
+PAIR = re.compile(rb'"pair":\["([^"\\]{1,64})","([^"\\]{1,64})"\]')  # two trackers as one. SteamVR gets the first
 TITLE = 'While you recorded'
 DIFFERENCE = ('This is what the driver reported live while you recorded. The replay is a new calculation from the '
               'same recording. Replays vary a little from run to run, so a small difference means nothing. Another '
               'driver version or room map can change the replay more.')
 CLEAN = 'No device jumped, or coasted or lost tracking for a second or more.'
+WHOLE = 'The table covers the whole recording, also time in which a tracker was not worn.'
 STOPS_EARLY = 'The driver log stops early, so the rest of the recording is not known.'
 NO_SESSION_LOG = ('No log of the whole session. What the driver did during the recording is under While you '
                   'recorded.')
@@ -79,6 +83,7 @@ class Device:
     coasting: list = field(default_factory=list)   # (start, seconds)
     lost: list = field(default_factory=list)       # (start, seconds): held in place, or hidden
     jumps: list = field(default_factory=list)      # (time, metres)
+    runs: list = field(default_factory=list)       # (index into STATES, start, end), all of its time
     t: np.ndarray = None       # the published poses at a reduced rate: time,
     pos: np.ndarray = None     # position in SteamVR's frame (NaN while the pose was not valid)
     state: np.ndarray = None   # and the index into STATES
@@ -98,6 +103,7 @@ class Sidecar:
     events: int = 0
     skipped: int = 0           # pose and event rows that could not be read
     from_events: bool = False  # no poses in the file: coasting and lost come from the state events
+    pairs: dict = field(default_factory=dict)  # second tracker of a pair -> the main one
 
     @property
     def span_s(self):
@@ -107,20 +113,22 @@ class Sidecar:
 class _Track:
     """Running state for one device."""
     __slots__ = ('rows', 'first', 'last', 'state', 'since', 'seconds', 'coasting', 'lost', 'jumps', 'found',
-                 'previous', 'burst', 'mark', 't', 'xyz', 'states')
+                 'runs', 'previous', 'burst', 'mark', 't', 'xyz', 'states')
 
     def __init__(self):
         self.rows = 0
         self.first = self.last = self.state = self.since = None
         self.found = self.previous = self.burst = self.mark = None
         self.seconds = [0.] * len(STATES)
-        self.coasting, self.lost, self.jumps = [], [], []
+        self.coasting, self.lost, self.jumps, self.runs = [], [], [], []
         self.t, self.xyz, self.states = array('d'), array('f'), bytearray()
 
     def enter(self, state, t):
         if self.state is not None:
             length = max(0., t - self.since)
             self.seconds[self.state] += length
+            if length:
+                self.runs.append((self.state, self.since, self.since + length))
             if length and self.state in (COASTING, LOST):
                 (self.coasting if self.state == COASTING else self.lost).append((self.since, length))
         self.state, self.since = state, t
@@ -184,7 +192,7 @@ class _Track:
         self.leave(self.last, end)
         self.settle()
         return Device(self.rows, self.first, dict(zip(STATES, self.seconds)), self.coasting, self.lost, self.jumps,
-                      np.asarray(self.t), np.asarray(self.xyz, np.float32).reshape(-1, 3),
+                      self.runs, np.asarray(self.t), np.asarray(self.xyz, np.float32).reshape(-1, 3),
                       np.frombuffer(bytes(self.states), np.uint8))
 
 
@@ -216,6 +224,10 @@ def _rows(path, cancel, log):
                     del lines[0]
                 if endless := len(rest) > MAX_LINE:
                     rest, log.complete = b'', False
+                for names in set(PAIR.findall(block)):
+                    main, second = (name.decode('ascii', 'replace') for name in names)
+                    if _named(main) and _named(second) and len(log.pairs) < MAX_DEVICES:
+                        log.pairs[second] = main
                 yield [line for line in lines if b'"pose"' in line or b'"event"' in line]
             if stream.raw.cut is not None:
                 log.complete = False  # a cut-off recording's driver log is cut off too, inside its last line
@@ -390,13 +402,36 @@ def _longest(episodes, origin):
     return [dict(t=_seconds(start - origin), duration_s=_seconds(length)) for start, length in rows]
 
 
-def summarize(log, recording_start=None, duration=None):
+def _recorded(log, start, end):
+    """The log as if it held the recorded time only. It can begin minutes before a recording that was cut shorter, and
+    what the driver did then did not happen while recording."""
+    first, last = max(log.first_t, start), min(log.last_t, end)
+    if last <= first or (first, last) == (log.first_t, log.last_t):
+        return log
+    devices = {}
+    for serial, device in log.devices.items():
+        runs = [(state, max(a, first), min(b, last)) for state, a, b in device.runs if max(a, first) < min(b, last)]
+        coasting, lost = ([(a, b - a) for kind, a, b in runs if kind == state] for state in (COASTING, LOST))
+        devices[serial] = replace(
+            device, first=min(max(device.first, first), last), runs=runs, coasting=coasting, lost=lost,
+            seconds={name: sum(b - a for kind, a, b in runs if kind == i) for i, name in enumerate(STATES)},
+            jumps=[(t, size) for t, size in device.jumps if first <= t <= last])
+    return replace(log, first_t=first, last_t=last, devices=devices,
+                   solves=[row for row in log.solves if first <= row['t'] <= last],
+                   world=log.world[:1] + [row for row in log.world[1:] if first < row[0] <= last])
+
+
+def summarize(log, recording_start=None, duration=None, not_worn=None):
     """The numbers a report keeps: no log text, no file name. None when the log shows no device.
+    not_received lists devices that SteamVR did not get in the whole recording, and the main tracker of their pair.
 
     Times count from the first row of the log. recording_offset_s is that row's time in the recording, or None
-    when the recording's start cannot be placed on the log's clock. It is negative when the log starts before the
-    first recorded report. uncovered_s is the part of the recording after the log's last row, or None like the
+    when the recording's start cannot be placed on the log's clock. What lies outside the recording is left out when
+    its length is known. Without that, the offset is negative when the log starts earlier. uncovered_s is the part of the recording after the log's last row, or None like the
     offset or without the recording's length.
+
+    not_worn: device -> [(start, end)] in recording seconds. A device that did something then gets its numbers
+    without that time too, under worn.
     """
     if log is None or not log.devices:
         return None
@@ -407,13 +442,16 @@ def summarize(log, recording_start=None, duration=None):
         known = type(duration) in (int, float) and math.isfinite(duration) and duration > 0
         end = recording_start + (duration if known else 0)
         if log.first_t <= end + SLACK_S and log.last_t >= recording_start - SLACK_S:
+            log = _recorded(log, recording_start, end) if known else log
             offset = _seconds(log.first_t - recording_start)
             uncovered = _seconds(max(0., end - log.last_t)) if known else None
-    devices = {}
+    devices, never = {}, []
     for serial, device in log.devices.items():
         found = device.seconds['tracking'] + device.seconds['coasting'] + device.seconds['lost']
         starting, off = device.seconds['starting'], device.seconds['off']
         if not found and starting < NOTICEABLE_S:
+            if not log.from_events:
+                never.append(dict(device=serial, main=log.pairs.get(serial)))
             continue  # never on, such as the second tracker of a pair
         if not log.from_events:
             off += device.first - log.first_t  # the driver had no contact with it yet
@@ -431,6 +469,11 @@ def summarize(log, recording_start=None, duration=None):
             largest_jump_m=_seconds(jumps[0][1]) if jumps else None,
             longest_coasting=_longest(device.coasting, log.first_t), longest_lost=_longest(device.lost, log.first_t),
             largest_jumps=[dict(t=_seconds(t - log.first_t), distance_m=_seconds(size)) for t, size in jumps[:LISTED]])
+        spans = [(recording_start + a, recording_start + b) for a, b in (not_worn or {}).get(serial, ())]
+        if offset is not None and spans:
+            row, part = devices[serial], _worn_part(device, spans, log.from_events)
+            if any(row[key] != value for key, value in part.items()):
+                row['worn'] = part
     moves = [row['moved_mm'] for row in log.solves if row['moved_mm'] is not None]
     turns = [row['moved_deg'] for row in log.solves if row['moved_deg'] is not None]
     rms = [row['rms_urad'] for row in log.solves if row['rms_urad'] is not None]
@@ -439,12 +482,35 @@ def summarize(log, recording_start=None, duration=None):
                 frame_changes=max(0, len(log.world) - 1))
     if not devices:
         return None
-    return dict(span_s=_seconds(log.span_s), recording_offset_s=offset, uncovered_s=uncovered,
+    live = dict(span_s=_seconds(log.span_s), recording_offset_s=offset, uncovered_s=uncovered,
                 complete=log.complete, pose_rows=log.pose_rows, devices=devices, room=room)
+    # Only a log of the whole recording can tell that.
+    if never and covers(live):
+        live['not_received'] = never
+    return live
 
 
-def report(path, recording_start=None, duration=None, cancel=None):
+def covers(live):
+    """Whether the log covers the whole recording, but for a moment."""
+    return live.get('uncovered_s') is not None and not _clearly(live, max(0., live['recording_offset_s']) + live['uncovered_s'])
+
+
+def _worn_part(device, spans, from_events):
+    """The same numbers without the time in which the device was not worn: [(start, end)] on the clock of the log."""
+    def left(episodes):
+        return [counts for start, length in episodes if (counts := wear.counted_part(length, max(0., length - sum(
+            max(0., min(start + length, b) - max(start, a)) for a, b in spans))))]
+
+    coasting, lost = left(device.coasting), left(device.lost)
+    jumps = [size for t, size in device.jumps if not any(a <= t <= b for a, b in spans)]
+    return dict(coasting_s=_seconds(sum(coasting)), coasting_episodes=len(coasting),
+                lost_s=_seconds(sum(lost)), lost_episodes=len(lost), jumps=None if from_events else len(jumps),
+                largest_jump_m=_seconds(max(jumps)) if jumps else None)
+
+
+def report(path, recording_start=None, duration=None, cancel=None, not_worn=None):
     """Read the driver log of a recording for its report. None: nothing to show, as without the file.
+    not_worn: device -> [(start, end)] in recording seconds.
 
     The log is optional. Whatever goes wrong with it costs this section and never the report.
     """
@@ -454,7 +520,7 @@ def report(path, recording_start=None, duration=None, cancel=None):
             if log.skipped or not log.complete:
                 raise ValueError
             return None
-        live = summarize(log, recording_start, duration)
+        live = summarize(log, recording_start, duration, not_worn)
         if live is not None:
             # Everything the report says about it later is tried here, where a failure still has a way out.
             json.dumps(live, allow_nan=False)
@@ -494,13 +560,22 @@ def usable(live):
 
     if not isinstance(live, dict) or not number(live.get('span_s')):
         return None
-    devices, room = live.get('devices'), live.get('room', {})
+    devices, room, never = live.get('devices'), live.get('room', {}), live.get('not_received', [])
+    if not isinstance(never, list) or not all(isinstance(row, dict) and _named(row.get('device')) and
+                                              (row.get('main') is None or _named(row['main'])) for row in never):
+        return None
     if (not isinstance(devices, dict) or not devices or not isinstance(room, dict)
             or not number(live.get('recording_offset_s'), optional=True, signed=True)
             or not number(live.get('uncovered_s'), optional=True)
             or not count(room.get('solves'), optional=True) or not number(room.get('largest_move_mm'), optional=True)):
         return None
     for row in devices.values():
+        part = row.get('worn', {}) if isinstance(row, dict) else None
+        if not isinstance(part, dict) or part and not (
+                number(part.get('coasting_s')) and number(part.get('lost_s'))
+                and count(part.get('coasting_episodes')) and count(part.get('lost_episodes'))
+                and count(part.get('jumps'), optional=True) and number(part.get('largest_jump_m'), optional=True)):
+            return None
         if not (isinstance(row, dict)
                 and all(number(row.get(key)) for key in ('tracking_s', 'coasting_s', 'lost_s', 'starting_s', 'off_s',
                                                          'unknown_s', 'longest_coasting_s'))
@@ -512,21 +587,29 @@ def usable(live):
     return live
 
 
-def replay_coasting(section):
+def worn(row):
+    """A device's row of a usable section with only the numbers from while it was worn, as far as the report can
+    tell. The lists of its longest episodes and largest jumps keep them all."""
+    return dict(row, **row.get('worn', {}))
+
+
+def replay_coasting(section, *, while_worn=False):
     """Seconds and episodes of coasting per device in a report's replay section. None where a time is unknown."""
-    return _replay_time(section, 'coasting')
+    return _replay_time(section, 'coasting', while_worn)
 
 
-def replay_lost(section):
+def replay_lost(section, *, while_worn=False):
     """As replay_coasting(), for lost tracking. A device starts out lost: that does not count, and None stands for one
     that the replay never found."""
-    return _replay_time(section, 'lost')
+    return _replay_time(section, 'lost', while_worn)
 
 
-def _replay_time(section, state):
+def _replay_time(section, state, while_worn):
     states = ('tracking', 'coasting', 'lost', 'disconnected', 'acquiring')
     totals, current, unknown, found, tracked = {}, {}, set(), set(), set()
     timeline = section.get('timeline') if isinstance(section, dict) else None
+    offset = section.get('recording_offset_s') if while_worn and isinstance(section, dict) else None
+    offset = offset if type(offset) in (int, float) and math.isfinite(offset) else None
     for event in timeline if isinstance(timeline, list) else ():
         if not isinstance(event, dict):
             continue
@@ -538,7 +621,11 @@ def _replay_time(section, state):
             continue
         total = totals.setdefault(device, [0., 0])
         if (start := current.pop(device, None)) is not None:
-            total[0] += max(0., t - start)
+            length = counts = max(0., t - start)
+            if offset is not None:
+                counts = wear.counted_part(length, wear.worn_seconds(section, device, start + offset, t + offset))
+            total[0] += counts
+            total[1] -= length > 0 and not counts
         if kind == 'tracking':
             found.add(device)
             tracked.add(device)
@@ -554,7 +641,8 @@ def _replay_time(section, state):
 
 
 def affected(row):
-    """Whether a device's live numbers are worth a line: a jump, or a second or more without light."""
+    """Whether a device's live numbers are worth a line: a jump, or a second or more without light, while worn."""
+    row = worn(row)
     return bool(row['jumps']) or max(row['coasting_s'], row['lost_s']) >= NOTICEABLE_S
 
 
@@ -562,7 +650,7 @@ def ranked(live):
     """Affected devices of a usable section, the worst first: lost for clearly part of the session, then by jumps.
     Being found again after a loss is no jump, so the jumps alone would put a long loss last."""
     def rank(item):
-        row = item[1]
+        row = worn(item[1])
         lost = row['lost_s'] if _clearly(live, row['lost_s']) else 0.
         return -lost, -(row['jumps'] or 0), -(row['coasting_s'] + row['lost_s'])
 
@@ -580,6 +668,11 @@ def away(live, row):
     return _clearly(live, row['off_s'] + row['starting_s'])
 
 
+def has_left_out(live):
+    """Whether some device did something while it was not worn, which only the table counts."""
+    return any(row.get('worn') for row in live['devices'].values())
+
+
 def gaps(live):
     """Whether the log says nothing about some device for clearly part of the session."""
     return any(_clearly(live, row['unknown_s']) for row in live['devices'].values())
@@ -595,9 +688,11 @@ def stops_early(live):
 
 
 def notable(live):
-    """Devices of a usable section that need a sentence: the affected ones, then those that were away."""
+    """Devices of a usable section that need a sentence: the affected ones, then those that were away or have
+    something left out."""
     rest = [(serial, row) for serial, row in live['devices'].items()
-            if not affected(row) and (away(live, row) or _clearly(live, row['unknown_s']))]
+            if not affected(row) and (away(live, row) or _clearly(live, row['unknown_s'])
+                                      or affected(dict(row, worn={})))]
     return ranked(live) + rest
 
 
@@ -625,12 +720,15 @@ def _share(seconds, span, *, on=False):
 def statement(live, row):
     """What one device of a usable section did, in plain words, such as: While you recorded, this device was
     coasting for 13.8 of 62 seconds and jumped 35 times, by up to 42 cm."""
-    found = row['tracking_s'] + row['coasting_s'] + row['lost_s']
+    whole, row = row, worn(row)
+    found = whole['tracking_s'] + whole['coasting_s'] + whole['lost_s']
     # Coasting counts against the time the device was on. Only then does a short session on it show as one.
     short = _clearly(live, row['off_s'] + row['unknown_s'])
     parts = []
     if row['coasting_s'] >= .05:
-        parts.append(f"was coasting for {_share(row['coasting_s'], found + row['starting_s'], on=short)}")
+        # How long it was on is no measure for a part of that time.
+        parts.append('was coasting for ' + (_length(row['coasting_s']) if row.get('worn') else
+                                            _share(row['coasting_s'], found + row['starting_s'], on=short)))
     if row['lost_s'] >= .05:
         times = row['lost_episodes']
         parts.append(f"lost tracking {_count(times, 'time')} ({_length(row['lost_s'])} in all)" if times > 1 else
@@ -643,12 +741,12 @@ def statement(live, row):
         text = f"was on for {_length(row['starting_s'])}, but the driver did not find its position"
     elif not parts:
         text = 'did not coast or lose tracking' if row['jumps'] is None else 'did not coast, lose tracking or jump'
-        text += ' while it was on' if short else ''
+        text += ' while it was worn' if row.get('worn') else ' while it was on' if short else ''
     else:
         text = ' and '.join(parts) if len(parts) < 3 else f'{parts[0]}, {parts[1]} and {parts[2]}'
     if found and row['jumps'] is None:
         text += '. This driver log has no poses, so jumps could not be counted'
-    text = f'While you recorded, this device {text}.'
+    text = f'While you recorded, this device {text}.{_left_out(whole, row)}'
     if away(live, row):
         rest = []
         if row['off_s'] >= NOTICEABLE_S:
@@ -661,14 +759,36 @@ def statement(live, row):
     return text
 
 
+def unseen(row):
+    """The one line about a tracker that SteamVR did not get."""
+    pair = f"openhouse used it as the second tracker of a pair with {row['main']}. " if row.get('main') else ''
+    return f'{pair}SteamVR did not get this tracker while you recorded. So its jumps and interruptions are left out.'
+
+
+def _left_out(whole, row):
+    """What the sentence does not count: it happened while the device was not worn."""
+    parts = [f'{_length(gone)} {what}' for key, what in (('coasting_s', 'of coasting'), ('lost_s', 'of lost tracking'))
+             if (gone := whole[key] - row[key]) >= .05]
+    if gone := (whole['jumps'] or 0) - (row['jumps'] or 0):
+        parts.append(_count(gone, 'jump'))
+    if not parts:
+        return ''
+    text = ' and '.join(parts) if len(parts) < 3 else f'{parts[0]}, {parts[1]} and {parts[2]}'
+    return f' Time when it was not worn is left out: {text}.'
+
+
 def replay_note(replay, device):
-    """The replay's numbers for the same device, to read next to the live ones."""
-    coasting, lost = replay_coasting(replay).get(device), replay_lost(replay).get(device)
+    """The replay's numbers for the same device, to read next to the live ones. Both count only while it was worn."""
+    coasting = replay_coasting(replay, while_worn=True).get(device)
+    lost = replay_lost(replay, while_worn=True).get(device)
     if coasting is None or lost is None:
         return ''
     parts = [f"{verb} for {_length(seconds) if seconds >= .1 else 'less than 0.1 seconds'}"
              for verb, (seconds, episodes) in (('coasts', coasting), ('loses tracking', lost)) if episodes]
-    return f" In the replay it {' and '.join(parts) or 'does not coast or lose tracking'}."
+    # A second or so without light on the floor is no reason to speak of being worn.
+    left = any((whole := total(replay).get(device)) and whole[0] - counts[0] >= NOTICEABLE_S
+               for total, counts in ((replay_coasting, coasting), (replay_lost, lost)))
+    return f" In the replay it {' and '.join(parts) or 'does not coast or lose tracking'}{' while it was worn' * left}."
 
 
 def render(data):
@@ -680,7 +800,7 @@ def render(data):
 
 
 def _page(live, replay):
-    replay = replay_coasting(replay)
+    section, replay = replay, replay_coasting(replay)
     offset = live.get('recording_offset_s')
 
     def cell(value, places=1, scale=1.):
@@ -688,6 +808,15 @@ def _page(live, replay):
 
     def at(t):
         return f'Recording {recording_time(offset + t, 1)}' if offset is not None else f'Log +{t:.1f} s'
+
+    def off(device, t, length=0.):
+        """', not worn' for what the sentences leave out."""
+        if offset is None or not live['devices'][device].get('worn'):
+            return ''
+        if not length:
+            return ', not worn' if wear.off_at(section, device, offset + t) else ''
+        there = wear.worn_seconds(section, device, offset + t, offset + t + length)
+        return '' if wear.counted_part(length, there) else ', not worn'
 
     rows, moments = [], []
     for device, row in live['devices'].items():
@@ -697,10 +826,12 @@ def _page(live, replay):
                      cell(row['off_s']), 'Not measured' if row['jumps'] is None else row['jumps'],
                      cell(row['largest_jump_m'], 0, 100.), cell(again[0]) if again else '-'])
         for jump in row['largest_jumps']:
-            moments.append([device, at(jump['t']), 'Jump', f"{jump['distance_m'] * 100:.0f} cm"])
+            moments.append([device, at(jump['t']), 'Jump' + off(device, jump['t']),
+                            f"{jump['distance_m'] * 100:.0f} cm"])
         for kind, name in (('longest_coasting', 'Coasting'), ('longest_lost', 'Lost')):
             for episode in row[kind]:
-                moments.append([device, at(episode['t']), name, f"{episode['duration_s']:.2f} s"])
+                moments.append([device, at(episode['t']), name + off(device, episode['t'], episode['duration_s']),
+                                f"{episode['duration_s']:.2f} s"])
     cut = '' if live.get('complete', True) is True else (' The driver log is cut off or damaged, so part of the '
                                                          'session can be missing here.')
     silent = ' The driver log has gaps. Time it says nothing about is not in the table.' if gaps(live) else ''
@@ -717,7 +848,7 @@ def _page(live, replay):
             f'A jump: the position moved {JUMP_M * 100:.0f} cm or more from where its own speed put it.</p>'
             '<p>Searching: the device was on, but the driver had not found its position yet. Off or out of reach: it '
             'was switched off, out of wireless reach or turned off in openhouse. That is no fault if you did it '
-            f'yourself.{silent}</p>',
+            f'yourself.{silent}</p>' + (f'<p>{WHOLE}</p>' if has_left_out(live) else ''),
             table(['Device', 'Tracked (s)', 'Coasting (s)', 'Coasting episodes', 'Longest coasting (s)', 'Lost (s)',
                    'Searching (s)', 'Off or out of reach (s)', 'Jumps', 'Largest jump (cm)', 'Replay: coasting (s)'],
                   rows, 'while-recording'), solved]

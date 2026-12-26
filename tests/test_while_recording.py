@@ -229,7 +229,7 @@ def test_one_statement_for_each_affected_tracker(tmp_path):
     body = dict(devices={HEAD: dict(guess='head'), HAND: dict(guess='right hand')})
     listed = findings.summarize(body, dict(devices={}), dict(bases={}), dict(pairs=[]), driver, plain=True)
     shown = [(finding, who) for finding, who, _ in listed if finding.source == 'While you recorded']
-    assert len(shown) == 1 and shown[0][0].state == 'Worth checking' and shown[0][1].startswith(HAND)
+    assert len(shown) == 1 and shown[0][0].state == 'Worth checking' and shown[0][1] == f'Possibly your right hand ({HAND})'
 
 
 def test_a_clean_session_says_so_and_many_trackers_stay_short(tmp_path):
@@ -457,7 +457,14 @@ def test_a_live_loss_next_to_what_the_replay_shows():
     assert result.attempt.startswith('Repeat the move facing another way')
     result = headline(devices, (30., HEAD, 'disconnected'))
     assert result.rating == v.CHECK and result.warning.startswith(line)
-    assert result.attempt == 'Keep the device connected until you finish recording.'
+    assert result.attempt == 'If you did not switch it off yourself, check its battery and its wireless link.'
+    # The body part is named as everywhere else, with the ID that the log page lists.
+    from walkthrough import driver_log
+    replay = dict(driver_log.breakdown([], [(0., HAND, 'tracking')]), recording_offset_s=0.)
+    live = dict(span_s=60., complete=True, pose_rows=1, recording_offset_s=0., uncovered_s=0., room={}, devices=devices)
+    named = v.overview(dict(devices={HAND: dict(confirmed_role='left foot')}), dict(replay=replay, while_recording=live),
+                       dict(duration_s=60.), None)
+    assert named.warning.startswith(f'While you recorded, your left foot ({HAND}) lost tracking for 8.0 seconds.')
     # A replay that could not be judged is not compared with anything.
     result = headline(devices, replay=False)
     assert result.rating == v.UNKNOWN and not result.warning
@@ -743,3 +750,34 @@ def test_mcp_keeps_the_fields_and_drops_the_rest(tmp_path):
     assert projected['while_recording']['uncovered_s'] == .01
     projected = mcp_server._project(dict(data, while_recording=dict(failed=True)), mcp_server._HEADER | fields)
     assert projected['while_recording'] == dict(failed=True)
+
+
+def test_only_the_recorded_time_counts(tmp_path):
+    """The log of a recording that was cut shorter covers the time before and after it too."""
+    for name in ('late', 'inside', 'gone'):
+        (tmp_path / name).mkdir()
+    data, page = built(tmp_path / 'late', session(start=START - 30), elapsed=20.)
+    live = data['while_recording']
+    assert (live['span_s'], live['recording_offset_s'], live['uncovered_s']) == (20., 0., 0.)
+    hand = live['devices'][HAND]
+    assert hand['coasting_episodes'] == 0 and hand['tracking_s'] == 20. and hand['off_s'] == 0.  # 13 and 10 seconds before
+    assert hand['largest_jumps'] == [dict(t=10., distance_m=.25)] and 'Recording 0:10.0' in page
+    assert ds.statement(live, hand) == 'While you recorded, this device jumped 1 time, by up to 25 cm.'
+    assert 'covers 20.0 seconds' in page and live['room']['solves'] == 0
+    # An interruption that began before the recording counts from its start.
+    data, _ = built(tmp_path / 'inside', session(start=START - 11), elapsed=20.)
+    assert data['while_recording']['devices'][HAND]['longest_coasting'] == [dict(t=0., duration_s=2.), dict(t=9., duration_s=.8)]
+    # A device that was only on before it was not there.
+    rows = moving(10., serial=HAND, start=START - 20) + [pose(START - 10, HAND, valid=0, connected=0, result=1)]
+    data, _ = built(tmp_path / 'gone', moving(60., serial=HEAD, start=START - 20) + rows, elapsed=20.)
+    assert list(data['while_recording']['devices']) == [HEAD]
+
+
+def test_the_largest_live_jump_gets_its_own_line():
+    """Home can name that device, so Details do not fold it into "more devices"."""
+    names = [f'LHR-ABCDEF{i:02d}' for i in range(5)]
+    rows = {name: on(30., jumps=9 - i, largest_jump_m=.06, largest_jumps=[dict(t=1., distance_m=.06)]) for i, name in enumerate(names)}
+    rows[names[4]].update(jumps=1, largest_jump_m=1.54, largest_jumps=[dict(t=9., distance_m=1.54)])
+    found = lines(away_for(rows))
+    assert [device for _, device, _ in found] == [names[0], names[1], names[4]]
+    assert 'by up to 154 cm.' in found[-1][2] and found[-1][2].endswith('2 more devices coasted, lost tracking or jumped too.')

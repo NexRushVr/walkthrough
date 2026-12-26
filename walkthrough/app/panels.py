@@ -7,10 +7,11 @@ import json
 from imgui_bundle import IM_COL32, imgui, implot
 import numpy as np
 
-from walkthrough import loss_map, replay
-from walkthrough.report import check_report, pct, recording_time, station_name, validated_reports
+from walkthrough import body_names, loss_map, model_scale, replay, tool_identity
+from walkthrough.report import check_report, mapped_names, pct, recording_time, station_name, validated_reports
 
-from . import finding, home, live, radio as radio_over_time, theme, tips, tracker_map, view3d
+from . import (answers, battery, finding, home, live, moments, radio as radio_over_time, theme, tips, tracker_map, try_version,
+               view3d)
 from .textures import Image
 
 
@@ -50,11 +51,11 @@ def room_summary(path):
     return summary, reflections
 
 
-def _clip_label(number, clip, event):
+def _clip_label(number, clip, event, names=None):
     from walkthrough import timeline_page
 
     start, end = timeline_page.clip_times(clip['start_s'], clip['end_s'])
-    return f"#{number}  {start} - {end}    " + timeline_page.evidence(event)
+    return f"#{number}  {start} - {end}    " + timeline_page.evidence(event, names)
 
 
 @dataclass
@@ -72,6 +73,8 @@ class PanelData:
     replay: dict = field(default_factory=dict)
     hits: list = field(default_factory=list)
     live: dict = field(default_factory=dict)  # what the driver did while recording, if the recording has its log
+    times: moments.Moments = field(default_factory=moments.Moments)
+    copied_until: float = 0.
     _roll: tuple | None = None
     _clips: tuple = ()
     origin: dict | None = None  # the room origin facts of the driver log report. Older reports have none.
@@ -82,12 +85,12 @@ class PanelData:
 
     @cached_property
     def losses(self):
-        """Interruptions with a usable time, once the Tracking card has accepted the replay."""
-        from walkthrough import verdicts
+        """Interruptions while worn that have a usable time, once the Tracking card has accepted the replay."""
+        from walkthrough import verdicts, wear
 
         if not self.cards or self.cards['Tracking'].rating == verdicts.UNKNOWN:
             return []
-        return [row for row in self.replay.get('losses') or [] if verdicts.valid_loss(row)
+        return [row for row in wear.counted(self.replay) if verdicts.valid_loss(row)
                 and verdicts._valid(verdicts._time(row, self.replay))]
 
     def clips(self, roll):
@@ -105,18 +108,18 @@ class PanelData:
                 rows = []
                 for clip in clips:
                     number += 1
-                    strongest = max(clip['evidence'], key=lambda e: e['severity'])
-                    label = _clip_label(number, clip, strongest)
+                    strongest = max(clip['evidence'], key=timeline_page.weight)
+                    label = _clip_label(number, clip, strongest, self.station_names)
                     # Keep the Overview interruption visible even when another event is stronger.
                     moment = None
                     if field == 'clips' and tracking and tracking.clip and tracking.moment is not None:
-                        match = next((e for e in clip['evidence'] if e['kind'] == 'loss'
+                        match = next((e for e in clip['evidence'] if e['kind'] == (tracking.kind or 'loss')
                                       and e['device'] == tracking.device
                                       and abs(e['start_s'] - tracking.moment) < .00001), None)
                         if match:
                             moment = tracking.moment
                             if match is not strongest:
-                                label += '\n' + timeline_page.evidence(match)
+                                label += '\n' + timeline_page.evidence(match, self.station_names)
                     rows.append((number, label, clip, moment))
                 groups.append((summary, f'{title} ({len(clips)})', rows))
             self._clips, self._roll = tuple(groups), roll
@@ -126,7 +129,8 @@ class PanelData:
     def role_scores(self):
         return [
             (serial, row.get('confirmed_role') or row['guess'],
-             'Confirmed' if row.get('confirmed_role') else f'{row["confidence"]:.0%} guess',
+             'Confirmed' if row.get('confirmed_role') else 'Recognized' if body_names.part(row) else
+             f'{row["confidence"]:.0%} guess',
              _number(ev['pose_s'], ' s'),
              _number(ev['height_m'], ' m', 2), _number(ev['gyro_rms_dps'], ' \u00b0/s'))
             for serial, row in self.body['devices'].items() if (ev := row['evidence'])
@@ -179,18 +183,21 @@ class PanelData:
                 for serial, row in driver_sidecar.notable(self.live)]
 
     @cached_property
-    def station_rows(self):
-        return [
-            (station_name(name), base['channel'] or '-', f'{sum(d["seen"] for d in base["devices"]):,}',
-             f'{sum(d["expected"] for d in base["devices"]):,}', base['lit_voxels'], base['shadow_voxels'])
-            for name, base in self.coverage['bases'].items()
-        ]
+    def station_names(self):
+        """{stored station: its name}. A private report stores serials, and every page says "Base station 9"."""
+        return mapped_names(self.coverage.get('bases'))
 
     @cached_property
-    def origin_station(self):
-        """The origin of the room these pages show, as the station table names it. None when that is not known."""
-        base = ((self.origin or {}).get('replay') or {}).get('base')
-        return base and station_name(base)
+    def station_table(self):
+        """(columns, rows). The one place that has the serial numbers beside the names, unless IDs are hidden."""
+        names, origin = self.station_names, ((self.origin or {}).get('replay') or {}).get('base')
+        serials = any(station_name(station) != name for station, name in names.items())
+        return ('Base station', 'Role', 'Station channel', *(['Serial number'] if serials else []), 'Laser passes detected',
+                'Expected passes', 'Well-lit areas', 'Areas with very little detected light'), [
+            (names[station], 'Origin' if station == origin else '',
+             base['channel'] or '-', *([station if names[station] != station else ''] if serials else []), f'{sum(d["seen"] for d in base["devices"]):,}',
+             f'{sum(d["expected"] for d in base["devices"]):,}', base['lit_voxels'], base['shadow_voxels'])
+            for station, base in self.coverage['bases'].items()]
 
     @cached_property
     def placed(self):
@@ -220,6 +227,18 @@ class PanelData:
         return health.view(self.body, self.radio, self.replay, self.activity)
 
     @cached_property
+    def not_worn(self):
+        from walkthrough import wear
+
+        return wear.described(self.replay, (self.activity or {}).get('duration_s'), body_names.inside(self.body))
+
+    @cached_property
+    def battery(self):
+        from walkthrough import battery
+
+        return battery.checks(self.body), battery.cells(self.body), battery.strips(self.body)
+
+    @cached_property
     def default_wireless(self):
         lead = self.cards['Wireless'].device
         if not lead or loss_map.exchange_percentage(self.radio['devices'].get(lead, {})) is None:
@@ -242,7 +261,7 @@ class PanelData:
 
     @cached_property
     def blocker_rows(self):
-        return [(station_name(name), b['confidence'], ', '.join(f'{v:.2f}' for v in b['xyz_m']), b['shadow_rays'], b['lit_rays'])
+        return [(self.station_names[name], b['confidence'], ', '.join(f'{v:.2f}' for v in b['xyz_m']), b['shadow_rays'], b['lit_rays'])
                 for name, base in self.coverage['bases'].items() for b in base['blockers']]
 
     @classmethod
@@ -276,7 +295,7 @@ class PanelData:
 
         return cls(body, radio, coverage, room, timelines, summary, activity, roles, cards, warnings,
                    driver.get('replay') or {}, hits, live=driver_sidecar.usable(driver.get('while_recording')) or {},
-                   origin=driver.get('room_origin'))
+                   origin=driver.get('room_origin'), times=moments.Moments.read(result, body, activity))
 
 
 def _number(value, unit='', digits=1):
@@ -330,9 +349,11 @@ def _answer(app, result, *, brief=False):
         imgui.same_line()
         imgui.align_text_to_frame_padding()
         tips.colored(theme.ACCENT, 'Live log' if result.live else 'Replay tracking')
-        imgui.push_font(theme.emphasis(True))
+        imgui.push_font(theme.emphasis(imgui.get_content_region_avail().y >= 300*k))  # as on Home
         tips.text(result.headline)
         imgui.pop_font()
+    if result.also:
+        tips.text(result.also)
     if result.device:
         imgui.align_text_to_frame_padding()
         tips.text(f'{result.device}     {result.placement}')
@@ -346,7 +367,9 @@ def _answer(app, result, *, brief=False):
             if tips.button('Check tracker placement'):
                 app.show_placement(result.device)
     _facts(result.facts)
-    for heading, text in [('What this means', result.meaning), ('What to try', result.attempt)]:
+    left_out(app, result)
+    means = ' '.join(filter(None, (result.meaning, result.source)))
+    for heading, text in [('What this means', means), ('What to try', result.attempt)]:
         imgui.spacing()
         theme.heading(heading, theme.emphasis())
         tips.text(text)
@@ -368,8 +391,20 @@ def _answer(app, result, *, brief=False):
     if tips.button('Open full report', (176*k, 40*k)):
         app.open_report('index.html')
         app.wake()
+    if not brief and tips.button(answers.label(app), (176*k, 40*k)):
+        answers.copy(app)
     # Turning around cannot test the radio link, so its advice gets the test that moves the receiver.
     _guide(app, 'Wireless' if result.radio else 'Tracking')
+
+
+def left_out(app, result):
+    """What the headline does not count, with the way to all of it."""
+    if not result.left_out:
+        return
+    tips.text(result.left_out)
+    if tips.button('Show what was left out'):
+        app.open_report('driver_log.html#worn')
+        app.wake()
 
 
 def _reflection_file(app):
@@ -448,21 +483,27 @@ def _setup(app):
         tips.text('Replay tool selected' if app.anonymize else f'Replay tool: {app.lhtool}')
 
 
-def _replay_warnings(app):
+def _replay_lines(app):
+    """What to know about the replay tool: (color, text). No color is plain text."""
     if app.tool_info and app.driver_info:
-        matched = app.driver_info.endswith(replay.DRIVER_MATCH)
-        tips.colored(theme.ACCENT if matched else theme.WARN, app.driver_info)
+        yield theme.ACCENT if app.driver_info.endswith(replay.DRIVER_MATCH) else theme.WARN, app.driver_info
     if app.tool_info and (app.tool_note or app.tool_warning):
-        tips.text(app.tool_info)
-    for note in (app.tool_note, app.tool_warning):
-        if note:
-            tips.colored(theme.WARN, note)
+        yield None, app.tool_info
+    yield from ((theme.WARN, note) for note in (app.tool_note, app.tool_warning) if note)
+
+
+def _draw_lines(lines):
+    for color, text in lines:
+        if color is None:
+            tips.text(text)
+        else:
+            tips.colored(color, text)
 
 
 def replay_settings(app):
     from . import storage
 
-    _replay_warnings(app)
+    _draw_lines(_replay_lines(app))
     storage.draw(app)
     _setup(app)
 
@@ -508,26 +549,34 @@ def overview(app):
     _overview_rest(app)
 
 
-def overview_notes(app, *, brief=False):
-    """Warnings and job messages. A brief list leaves the report's standing notices to More detail."""
-    data = app.data
+PICK_ROOM = 'Choose the original room map'
+
+
+def overview_lines(app, *, brief=False):
+    """Warnings and job messages: (color, text). A brief list leaves the report's standing notices to More detail."""
+    data, lines = app.data, []
     if data:
         # The full clip warning is already pinned below the page.
         room_note = None if app.result.room_note == replay.CLIP_ROOM_NOTE else app.result.room_note
-        for note in (data.cards['Tracking'].warning, room_note, app.result.recording_note,
-                     *(() if brief else data.warnings)):
-            if note:
-                tips.colored(theme.WARN, note)
+        lines += [(theme.WARN, note) for note in (data.cards['Tracking'].warning, room_note, app.result.recording_note,
+                                                  *(() if brief else data.warnings)) if note]
         if app.loose_recording() is not None:
+            lines.append((None, PICK_ROOM))  # a button
+    lines += _replay_lines(app)
+    if app.error or app.busy:
+        lines.append((theme.BAD if app.error else theme.ACCENT, app.status))
+    return lines
+
+
+def overview_notes(app, *, brief=False):
+    for line in overview_lines(app, brief=brief):
+        if line == (None, PICK_ROOM):
             imgui.begin_disabled(app.busy or app.dialog is not None)
-            if tips.button('Choose the original room map'):
+            if tips.button(PICK_ROOM):
                 app.pick_room()
             imgui.end_disabled()
-    _replay_warnings(app)
-    if app.error or app.busy:
-        imgui.push_style_color(imgui.Col_.text, theme.BAD if app.error else theme.ACCENT)
-        tips.text(app.status)
-        imgui.pop_style_color()
+        else:
+            _draw_lines([line])
 
 
 def _overview_rest(app):
@@ -544,6 +593,9 @@ def _overview_rest(app):
             app.navigate('Base station details')
         if _header('Details   /   Other checks, recording length and devices', 'Details   /   Recording'):
             _details(app)
+        for made in (tool_identity.line(data.body), model_scale.line(data.replay)):
+            if made:
+                tips.colored(home.MUTED, made)
     elif not app.checking_recording:
         tips.text('Open a bug-report ZIP with its recording and room map, or drop a recording with '
                            'roommap.json. For a recording alone, Walkthrough may use the current room map.')
@@ -565,12 +617,15 @@ def _details(app):
     data = app.data
     tips.text('Missing motion samples are gaps in movement data. Failed radio exchanges are reported '
                        'by the receiver. Neither count measures tracking interruptions.')
+    said = set()  # several devices can have the same thing to try
     for i, (row, who, role_link) in enumerate(data.summary):
         imgui.push_id(i)
         tips.colored(theme.WARN if row.state == 'Worth checking' else theme.ACCENT, row.state)
         tips.text(' / '.join(filter(None, (who, row.source))))
         tips.text(row.observation)
-        tips.text(f'What to try - {row.test}')
+        if row.test not in said:
+            tips.text(f'What to try - {row.test}')
+        said.add(row.test)
         if tips.button('Show what happened'):
             app.open_report(row.target)
             app.wake()
@@ -598,7 +653,7 @@ def _details(app):
         ('Base stations', f'{seen} seen, {len(stations)} in the room map' if seen < len(stations) else seen),
         *_origin_line(data),
         ('Floor', _number(data.coverage['floor']['y_m'], ' m', 2)),
-    ))
+    ), (1, 3))  # room for the name of the recording
 
 
 def _origin_line(data):
@@ -635,6 +690,8 @@ def body(app):
         tips.text('Placement guesses come from movement and replay positions. Check them against what you wore.')
         from walkthrough.body_roles import placements
 
+        if legend := body_names.legend(app.data.body):
+            tips.text(legend)
         labels, warnings = placements(app.data.body)
         for warning in warnings:
             tips.colored(theme.WARN, warning)
@@ -651,7 +708,7 @@ def body(app):
         theme.table('motion', ('Device', 'Model', 'Distance below head', 'Movement relative to head',
                                'Movement range covering 95% of positions (m)'), app.data.motion_rows)
     if app.data.live_rows and tips.header('Details   /   While you recorded'):
-        from walkthrough.driver_sidecar import CLEAN, DIFFERENCE, STOPS_EARLY, stops_early
+        from walkthrough.driver_sidecar import CLEAN, DIFFERENCE, STOPS_EARLY, WHOLE, has_left_out, stops_early
 
         tips.text(DIFFERENCE)
         if stops_early(app.data.live):
@@ -663,6 +720,8 @@ def body(app):
         theme.table('while-recording', ('Device', 'Tracked, live', 'Coasting, live', 'Coasting episodes', 'Lost, live',
                                         'Searching, live', 'Off or out of reach, live', 'Jumps, live', 'Largest jump',
                                         'Coasting, replay'), app.data.live_rows)
+        if has_left_out(app.data.live):
+            tips.text(WHOLE)
         if tips.button('Show in the driver log'):
             app.open_report('driver_log.html#while-recording')
             app.wake()
@@ -731,6 +790,8 @@ def tracker_health(app):
     theme.table('health', columns, rows, (1.3, 1.2, 1.5, 1.3, .7, .8, *([.8] * (len(columns) - 7)), 1.2))
     if usual:
         tips.text(usual)
+    if off := app.data.not_worn:
+        tips.text(f'{off} Missing motion samples and radio exchanges cover the whole recording.')
     tips.text(health.CONTEXT)
     if health.compared(app.data.body) and tips.button('Open health report'):
         app.open_report(health.ANCHOR)
@@ -905,10 +966,7 @@ def base_stations(app):
         if _header('Details   /   Station counts and obstructions', 'Details   /   Stations'):
             tips.text('A sweep is a half turn. Seeing it requires light on two sensors. '
                       'Expected sweeps, shadows and blockers are inferred.')
-            origin = app.data.origin_station
-            theme.table('stations', ('Base station', 'Role', 'Station channel', 'Laser passes detected',
-                                     'Expected passes', 'Well-lit areas', 'Areas with very little detected light'),
-                        [(row[0], 'Origin' if row[0] == origin else '', *row[1:]) for row in app.data.station_rows])
+            theme.table('stations', *app.data.station_table)
             if app.data.blocker_rows:
                 theme.table('blockers', ('Base station', 'Confidence', 'Room position (m)', 'Shadow rays', 'Clear rays'),
                             app.data.blocker_rows)
@@ -960,6 +1018,8 @@ def _ruler(app, clips, start, end):
             left = x + width * max(0, (row['start_s']-start)/(end-start))
             right = x + width * min(1, (row['end_s']-start)/(end-start))
             color = IM_COL32(255, 111, 102, 255) if row['kind'] == 'loss' else IM_COL32(255, 199, 63, 255)
+            if row.get('not_worn'):
+                color = IM_COL32(120, 134, 158, 255)
             left = min(left, x + width - 5*k)
             draw.add_rect_filled((left, y+29*k), (max(left+5*k, right), y+52*k), color, 2*k)
             if right - left > 15*k:
@@ -967,7 +1027,7 @@ def _ruler(app, clips, start, end):
             if imgui.is_item_hovered() and left-4*k <= mouse <= max(left+8*k, right):
                 closest = row
     if closest:
-        imgui.set_tooltip(evidence(closest))
+        imgui.set_tooltip('\n'.join(filter(None, (evidence(closest, app.data.station_names), moments.when(app, closest['start_s'])))))
         if imgui.is_item_clicked():
             app.show_moment(closest['device'], closest['start_s'], evidence=closest)
 
@@ -975,10 +1035,11 @@ def _ruler(app, clips, start, end):
 def _movement(app, start_time, end_time):
     data = app.data.activity
     duration = end_time - start_time
+    parts = body_names.owners(app.data.body)  # the headline says the part, the clips say the ID
     for index, (name, row) in enumerate(data['devices'].items()):
         if not app.all_devices and app.focus_device in data['devices'] and name != app.focus_device:
             continue
-        tips.text(f"{name} ({row['kind']})")
+        tips.text(f"{name} ({parts[name].removeprefix('Your ') if name in parts else row['kind']})")
         start = imgui.get_cursor_screen_pos()
         width = max(1, imgui.get_content_region_avail().x)
         height = imgui.get_font_size() * .8
@@ -1011,11 +1072,11 @@ def _focused_label(app, rows):
         for event in clip['evidence']:
             if app.focus_evidence is not None:
                 if event is app.focus_evidence:
-                    return _clip_label(number, clip, event)
+                    return _clip_label(number, clip, event, app.data.station_names)
             elif event['device'] == app.focus_device and abs(event['start_s'] - app.focus_time) < .001:
                 if event['kind'] == 'loss':
-                    return _clip_label(number, clip, event)
-                match = _clip_label(number, clip, event)
+                    return _clip_label(number, clip, event, app.data.station_names)
+                match = _clip_label(number, clip, event, app.data.station_names)
     return match
 
 
@@ -1031,7 +1092,10 @@ def activity(app):
     app.timeline_focus = None
     duration = data['duration_s'] or 1
     if app.focus_time is None and clips:
-        first = max(clips[0][2]['evidence'], key=lambda e: e['severity'])
+        from walkthrough.verdicts import worn_clip
+
+        lead = next((clip for _, _, clip, _ in clips if worn_clip(clip)), clips[0][2])
+        first = max(lead['evidence'], key=timeline_page.weight)
         app.focus_time, app.focus_device = first['start_s'], first['device']
         app.focus_evidence, app.focus_group = first, 'clips'
     focus = app.focus_time
@@ -1039,15 +1103,21 @@ def activity(app):
     if focus is not None and not app.full_time and duration > 30:
         start = max(0., min(focus-15, duration-30))
         end = start + 30
+    start, end = moments.window(app, start, end, duration)
+    moments.box(app)
     if data.get('unplaced_problems'):
         tips.colored(theme.WARN, timeline_page.unplaced_warning(data['unplaced_problems']))
     fast = app.focus_group == 'highlights'
     tips.separator(highlights[1] if fast else f'Problem clips ({len(clips)})')
-    if focus is not None:
+    if focus is not None and not moments.describe(app, clips):
         label = _focused_label(app, highlights[2] if fast else clips)
         tips.text(label or 'No clip matches the selected moment.')
-    tips.text('Time in recording (min:sec)    /    Red marks tracking interruptions. Amber marks other problems.')
+        if clock := moments.sentence(app, focus):
+            tips.text(clock)
+    tips.text('Time in recording (min:sec)    /    Red marks tracking interruptions. Amber marks other problems.'
+              + (' Gray: not worn then.' if any(e.get('not_worn') for _, _, clip, _ in clips for e in clip['evidence']) else ''))
     _ruler(app, clips, start, end)
+    moments.mark(app, start, end)
     if app.data.roles and role_map.find_spot(app.data.placed, app.focus_device, focus):
         if tips.button('See last known spot'):
             app.show_spot(app.focus_device, focus)
@@ -1094,7 +1164,7 @@ def activity(app):
         for number, label, clip, moment in rows:
             tips.text(label)
             if tips.button(f'Focus clip #{number}'):
-                event = max(clip['evidence'], key=lambda e: e['severity'])
+                event = max(clip['evidence'], key=timeline_page.weight)
                 if moment is not None:
                     app.show_moment(app.data.cards['Tracking'].device, moment)
                 else:
@@ -1151,12 +1221,15 @@ def diagnostic(app):
     if tips.button('Open full evidence'):
         app.open_report(page)
         app.wake()
+    said = set()  # several devices can have the same thing to try
     for i, (row, who, _) in enumerate(app.data.summary):
         if row.target.partition('#')[0] == page:
             imgui.separator()
             tips.text(' / '.join(filter(None, (who, row.source))))
             tips.text(row.observation)
-            tips.text(row.test)
+            if row.test not in said:
+                tips.text(row.test)
+            said.add(row.test)
             if tips.button(f'Show what happened##{i}'):
                 app.open_report(row.target)
                 app.wake()
@@ -1172,6 +1245,7 @@ TABS = {
     'Body': body,
     'Tracker map': body_map,
     'Tracker health': tracker_health,
+    'Tracker battery': battery.draw,
     'Wireless loss': radio,
     'Live overlay': live.draw,
     'Export/Share': share,
@@ -1183,6 +1257,7 @@ TABS = {
     'Driver events': diagnostic,
     'Replay settings': replay_settings,
     home.HELP: tips.draw,
+    'Another version': try_version.page,
 }
 
 
@@ -1219,6 +1294,10 @@ def _overview_details(app):
 
 
 def draw(app):
+    from . import first_look
+
+    if app.tab == 'Overview' and first_look.draw(app):
+        return
     found = finding.find(app)
     if found is None:
         page(app)
@@ -1236,11 +1315,15 @@ def draw(app):
 
 def page(app, *, brief=False):
     """The full page. A brief one leaves out the answer that its card already shows."""
+    from . import first_look
     from .sessions import pending_placements, rebuild_placements
 
     app.brief = brief
     tab = app.tab
-    for index, (target, label) in enumerate(home.VIEWS.get(tab, {}).items()):
+    views = home.VIEWS.get(tab, {})
+    if tab == 'Overview' and not (brief and app.can_try_version):
+        views = {}  # nothing to choose from: no recording to replay, or a window too small for the card
+    for index, (target, label) in enumerate(views.items()):
         if index:
             theme.continue_row(label, button=True)
         if tab == target:
@@ -1250,15 +1333,18 @@ def page(app, *, brief=False):
         if tab == target:
             imgui.pop_style_color()
     needs_data = tab in {'Timeline', 'Body', 'Body map', 'Tracker map', 'Wireless loss', 'Base stations',
-                         'Base station details', '3D room', 'Laser timing', 'Driver events', 'Tracker health'}
+                         'Base station details', '3D room', 'Laser timing', 'Driver events', 'Tracker health',
+                         'Tracker battery', 'Another version'}
     if app.data is None and app.checking_recording and (needs_data or tab == 'Export/Share'):
         tips.text('Your results will appear here when the replay finishes.')
         return
     if app.data is None and needs_data:
-        tips.text('Open a recording on Home or Overview to see results.')
+        if not first_look.instead(app):
+            tips.text('Open a recording on Home or Overview to see results.')
         return
     # The maps group by body part and both diagnostic pages include placement labels.
-    if tab in ('Body map', 'Tracker map', 'Driver events', 'Laser timing', 'Tracker health') and pending_placements(app):
+    if tab in ('Body map', 'Tracker map', 'Driver events', 'Laser timing', 'Tracker health', 'Tracker battery',
+               'Another version') and pending_placements(app):
         rebuild_placements(app)
         return
     if app.data and tab not in ('Home', 'Overview', 'Body'):

@@ -28,29 +28,54 @@ def continue_row(label, *, button=False, extra=0):
         imgui.same_line()
 
 
+def _blocks(columns, rows, weights):
+    """[(column numbers, their widths)]. By weight, but never narrower than the longest word, so no name or number breaks.
+
+    Columns that do not fit beside each other follow in a second table, which repeats the first one.
+    """
+    space, gap = imgui.get_content_region_avail().x, 2 * imgui.get_style().cell_padding.x
+    words = [{word for item in column for word in str(item).split()} for column in zip(columns, *rows)]
+    need = [min(space / 2 - gap, max((imgui.calc_text_size(word).x for word in found), default=0) + 2) for found in words]
+    blocks = [[0]]
+    for i in range(1, len(columns)):
+        if len(blocks[-1]) > 1 and sum(need[j] + gap for j in (*blocks[-1], i)) > space:
+            blocks.append([0])
+        blocks[-1].append(i)
+    for block in blocks:
+        free, room, total = list(block), space - gap * len(block), sum(weights[i] for i in block)
+        while tight := [i for i in free if need[i] > room * weights[i] / total]:
+            free = [i for i in free if i not in tight]
+            room, total = room - sum(need[i] for i in tight), sum(weights[i] for i in free)
+        yield block, [max(1., room * weights[i] / total) if i in free else need[i] for i in block]
+
+
 def table(name, columns, rows, weights=None):
     """Use wrapped headers as well as wrapped cells so long labels stay legible."""
-    if not imgui.begin_table(name, len(columns), TABLE_FLAGS):
-        return
-    try:
-        for i, column in enumerate(columns):
-            imgui.table_setup_column(column, imgui.TableColumnFlags_.width_stretch, weights[i] if weights else 1.)
+    rows = [tuple(row) for row in rows]
+    for number, (block, widths) in enumerate(_blocks(columns, rows, weights or [1.] * len(columns))):
+        if number:
+            imgui.spacing()
+        if not imgui.begin_table(f'{name}-{number + 1}' if number else name, len(block), TABLE_FLAGS):
+            continue
+        try:
+            for i, width in zip(block, widths):
+                imgui.table_setup_column(columns[i], imgui.TableColumnFlags_.width_stretch, width)
 
-        def cells(row):
-            for item in row:
-                imgui.table_next_column()
-                imgui.push_text_wrap_pos(0.)
-                imgui.text_unformatted(str(item))
-                imgui.pop_text_wrap_pos()
-                tips.hint(str(item))
+            def cells(row):
+                for i in block:
+                    imgui.table_next_column()
+                    tips.wrap(str(row[i]))
+                    imgui.text_unformatted(str(row[i]))
+                    imgui.pop_text_wrap_pos()
+                    tips.hint(str(row[i]))
 
-        imgui.table_next_row(imgui.TableRowFlags_.headers)
-        cells(columns)
-        for row in rows:
-            imgui.table_next_row()
-            cells(row)
-    finally:
-        imgui.end_table()
+            imgui.table_next_row(imgui.TableRowFlags_.headers)
+            cells(columns)
+            for row in rows:
+                imgui.table_next_row()
+                cells(row)
+        finally:
+            imgui.end_table()
 
 
 def apply(scale=1.0):

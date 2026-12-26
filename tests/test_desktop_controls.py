@@ -74,7 +74,7 @@ def test_custom_clip(timeline, tmp_path, monkeypatch, widgets):
     assert app.result is result and source == result.source
     assert (args['start'], args['end']) == (10.25, 24.75)
     assert args['expected_recording'] == 'a' * 64 and args['expected_room'] == 'b' * 64 and not args['cancel']()
-    assert not app.error and app.status == 'Clip checked'
+    assert not app.error and app.status == 'Saved clip-10.250-24.750.zip (0:10.25 to 0:24.75).'
     assert len(list(tmp_path.glob('*.zip'))) == 1
     app.load(result)
     assert app.clip_range is None

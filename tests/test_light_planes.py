@@ -494,15 +494,15 @@ def test_reader_gives_each_hit_the_bin_of_its_report():
     sink = extract.AnalysisSink()
     ticks = extract.SOB_PERIOD_TICKS[0]
     sink.on_lh2_beam(DEVICE, 0, 0., 0, 0, 0, 0)
-    phases = sink.planes[DEVICE, 0].phases
     sink.on_lh2_sensor(DEVICE, 0, 0., .2 * ticks / 48e6, 0, 0)
-    assert phases.now == -1  # before the recording's clock starts there is no pose to join
     sink.t0, sink.report_bin = 100., 57
-    sink.on_lh2_sensor(DEVICE, 0, 99.9, .21 * ticks / 48e6, 0, 0)
-    assert phases.now == -1 and list(phases.timed.bin) == [-1]
+    sink.on_lh2_sensor(DEVICE, 0, 99.9, .21 * ticks / 48e6, 0, 0)  # before the recording's clock starts: no pose to join
     sink.on_lh2_sensor(DEVICE, 0, 105.7, .22 * ticks / 48e6, 0, 0)
-    assert phases.now == 57 and list(phases.timed.bin) == [-1, 57]
-    assert list(phases.timed.first) == pytest.approx([.2, .2]) and list(phases.timed.second) == pytest.approx([.21, .22])
+    light = sink.planes[DEVICE, 0]
+    light.flush()
+    timed = light.phases.timed
+    assert list(timed.bin) == [-1, 57]
+    assert list(timed.first) == pytest.approx([.2, .2]) and list(timed.second) == pytest.approx([.21, .22])
 
 
 def test_saved_row_from_an_older_version_still_renders(tmp_path):

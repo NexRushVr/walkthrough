@@ -12,7 +12,7 @@ from statistics import median
 
 import numpy as np
 
-from . import verdicts as v
+from . import body_names, jumps, verdicts as v, wear
 from .body_roles import places, placements
 from .report import load, table
 from .verdicts import CHECK, GOOD, UNKNOWN, Verdict, _dict, _number, _role, _rows
@@ -197,7 +197,7 @@ def millimetres(value, *, up=False):
 
 
 def subject(body, device):
-    """A body part is only named as a fact when the player confirmed it."""
+    """A body part is only named as a fact when the player confirmed it or the recording itself shows it."""
     role, confirmed = _role(_dict(_dict(body).get('devices')).get(device))
     return f'Your {role} tracker' if confirmed else device
 
@@ -338,24 +338,30 @@ def context(body, radio=None, replay=None, activity=None):
     timed = isinstance(losses, list) and bool(replay) and v.tracking(replay).rating != UNKNOWN
     # The loss list leaves out a tracker that never had a position or that disconnected. No losses is no zero there.
     followed = {event.get('device') for event in map(_dict, _rows(replay.get('timeline'))) if event.get('kind') == 'tracking'}
-    followed -= {event.get('device') for event in v.lasting_disconnects(replay, length)}
-    clips = activity.get('clips')
-    jumps = Counter(event.get('device') for clip in _rows(clips) for event in v._events(clip)
-                    if event.get('kind') == 'jump') if isinstance(clips, list) else None
+    followed -= {event.get('device') for event in v.stayed_away(replay, length)}
+    unseen = wear.not_received(replay)  # these numbers would say how a tracker did in VR, and it was not there
+    followed -= unseen
+    jumped = jumps.devices(replay)
+    if jumped is not None:  # as many as Home says
+        jumped = Counter({name: row['jumps'] for name, row in jumped.items()})
+    elif isinstance(clips := activity.get('clips'), list):  # an older report has only the marks on its timeline
+        jumped = Counter(event.get('device') for clip in _rows(clips) for event in v._events(clip)
+                         if event.get('kind') == 'jump' and not event.get('not_worn'))
     wireless = _dict(_dict(radio).get('devices'))
     rows = {}
     for name, row in devices.items():
         role, confirmed = _role(row)
         measured = timed and name in followed
-        mine = [loss for loss in losses if loss['device'] == name] if measured else []
+        mine = [loss for loss in wear.counted(replay) if loss['device'] == name] if measured else []
         link = _dict(wireless.get(name))
         missing = percentage(link.get('missing_pct')) if link.get('motion_measured', True) else None
         worn = bool(confirmed) or row.get('guess') != 'static / not worn'
         rows[name] = dict(
             worn_on=labels[name] if worn else STILL, role=role, confirmed=confirmed, worn=worn,
+            seen=_dict(row.get('evidence')).get('pose_s') != 0,  # without any position nobody knows if it was worn
             dark_s=float(sum(v.lasted(loss, replay, length) for loss in mine)) if measured else None,
             interruptions=len(mine) if measured else None,
-            jumps=jumps[name] if jumps is not None else None,
+            jumps=jumped[name] if jumped is not None and name not in unseen else None,
             missing_pct=missing if link else None, exchange_pct=exchange_percentage(link) if link else None)
     pairs = _other_sides({name: row['role'] for name, row in rows.items() if row['role'] and row['worn']})
     for name, row in rows.items():
@@ -396,7 +402,9 @@ def context_note(rows):
     name, = more
     row = rows[name]
     usual = row['others']['dark_s']
-    text = (f"One tracker lost tracking more than the others: {name} ({row['worn_on']}), {time_cell(row)}. "
+    guess = row['worn'] and row['role'] and not row['confirmed']
+    who = body_names.possibly(row['role'], name, inside=True) if guess else f"{name} ({row['worn_on']})"
+    text = (f"One tracker lost tracking more than the others: {who}, {time_cell(row)}. "
             + (f'Your other trackers typically lost {v.seconds(round(usual, 1))}.' if usual
                else 'Most of your other trackers lost none.'))
     if row['other']:
@@ -408,7 +416,7 @@ def usual(rows):
     """The middle of the worn trackers for each number that was measured: what the table is read against."""
     from .loss_map import display_percentage
 
-    worn = [row for row in rows.values() if row['worn']]
+    worn = [row for row in rows.values() if row['worn'] and row['seen']]
     middle = {field: median(values) for field in NUMBERS
               if len(values := [row[field] for row in worn if row[field] is not None]) >= 2}
     parts = []

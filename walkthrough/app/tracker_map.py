@@ -125,3 +125,5 @@ def draw(app, data):
         app.show_moment(device, app.map_moment)
     if data['losses']['unplaced']:
         tips.colored(theme.WARN, 'Some tracking interruptions could not be located. See the map report for reasons.')
+    if off := role_map.left_out(data):
+        tips.text(off)

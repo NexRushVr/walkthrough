@@ -1,14 +1,17 @@
 """One evidence summary for the offline index and desktop Overview."""
 from dataclasses import dataclass, replace
+from functools import partial
 from html import escape
 
-from . import driver_sidecar, health, radio_link, role_map, room_origin, verdicts as v
+from . import (body_names, driver_sidecar, health, jump_verdict, log_stretch, radio_link, role_map, room_origin,
+               verdicts as v, wear)
 from .body_roles import placement
 from .light_planes import (LH2_REQUIRED, MIN_CLEAN_SWEEPS, MIN_PAIRS, MIN_SWEEPS, OTHER_NEXT, UNDECIDED, base_name,
                            clean_text, open_reason, other_text, part_time_next, part_time_text, split_advice, split_text,
                            undecided)
 from .occlusion_map import INCOMPLETE, MIN_EXPECTED, SHADOW_MAX, ranked_stations
-from .report import SCHEMA_TAG, STYLE, load_optional, load_report_set, load_reports, recording_time, station_name, write_page
+from .report import (SCHEMA_TAG, STYLE, load_optional, load_report_set, load_reports, mapped_names, recording_time,
+                     station_name, write_page)
 from .timeline_page import summary as timeline_summary
 
 
@@ -24,6 +27,10 @@ CLOCKS = ('Recording time starts at the first captured report. Each live log sta
           'Do not align them without a shared marker. Replay cannot prove what a game saw.')
 LIMITS = (f'Timing needs {MIN_SWEEPS} sweeps and {MIN_PAIRS} timed pairs per device and base, '
           f'or {MIN_CLEAN_SWEEPS:,} sweeps with next to no repeats.')
+# What an entry of the live log has to do with the recording. The log holds the whole SteamVR session.
+UNPLACED = ' This may be outside the recorded minutes.'
+BEFORE, AFTER = ' That was before the recording began.', ' That was after the recording ended.'
+PARTLY, AROUND = ' Only part of that is in the recording.', ' None of that is in the recording.'
 ORIGIN_FIXED = 'openhouse always lists its origin with 0.0 mm and 1 keyframe. These are fixed values, not measurements.'
 ORIGIN_NOT_SEEN = ' '.join(room_origin.ABSENT_STEPS[:2])
 ANONYMOUS_COMPARISON = ('To compare, restart Walkthrough without --anonymize. Reopen your private original recordings '
@@ -49,13 +56,13 @@ def role(body, device):
     if name == 'unknown':
         label = 'role unknown'
     else:
-        label = f"{name}, {'confirmed' if confirmed else 'guessed'}"
+        label = f"{name}, {'confirmed' if confirmed else 'recognized'}" if confirmed or body_names.part(row) else ''
     index = list(body['devices']).index(device)
-    return f'{device} ({label})', f'body_roles.html#role-{index}'
+    return f'{device} ({label})' if label else body_names.possibly(name, device), f'body_roles.html#role-{index}'
 
 
-def recovery_text(loss, plain=False):
-    name = room_origin.spoken if plain else str
+def recovery_text(loss, plain=False, names=None):
+    name = partial(room_origin.spoken, names=names) if plain else str
     text = ''
     if trigger := loss.get('trigger'):
         text = f" The driver announced a restart on {name(trigger['base'])}"
@@ -82,7 +89,25 @@ def clock(key, section, t, plain=False):
     return name if t is None else f'{name} +{t:.3f} s'
 
 
-def tracking(key, section, plain=False, radio=()):
+def beside_recording(key, section, times, *, moments=False):
+    """One of the sentences above, for times from the live log. None among them: it went on to the end of the log.
+    Empty when all of them are in the recording, and for a replay. moments: separate ones, not a start and an end."""
+    known = [t for t in times if v._number(t)]
+    if key != 'current' or not known:
+        return ''
+    window = section.get('recording_window')
+    if not isinstance(window, dict) or not all(v._number(window.get(at)) for at in ('start_s', 'end_s')):
+        return UNPLACED
+    if min(known) >= window['end_s']:
+        return AFTER
+    if None not in times and max(known) <= window['start_s']:
+        return BEFORE
+    if moments and not any(window['start_s'] <= t <= window['end_s'] for t in known):
+        return AROUND
+    return PARTLY if min(known) < window['start_s'] or max(known) > window['end_s'] else ''
+
+
+def tracking(key, section, plain=False, radio=(), names=None):
     """radio: devices whose slips out of tracking follow missing radio data in the replay."""
     target = f'driver_log.html#{key}'
     replay = key == 'replay'
@@ -93,37 +118,47 @@ def tracking(key, section, plain=False, radio=()):
             or (plain and replay and v.tracking(section).rating == v.UNKNOWN)):
         return Finding(clock(key, section, None), 'Not enough data to verify the tracking intervals.',
                        'Check the original driver events and repeat the recording.', target, state=UNKNOWN)
-    if not section['losses']:
+    losses = wear.counted(section)
+    if not losses:
         if not any(e['kind'] == 'tracking' for e in section['timeline']):
             return Finding(clock(key, section, None), 'No confirmed tracking interval in this stream.',
                            'Record the device tracking before repeating the movement.', target, state=UNKNOWN)
         if any(e['kind'] == 'lost' and e['t'] is None for e in section['timeline']):  # not a startup state
-            return Finding(clock(key, section, None), 'Tracking losses appear without timestamps. '
+            return Finding(clock(key, section, None), 'Tracking interruptions appear without timestamps. '
                            'Insufficient timing evidence to measure them.',
                            'Save a report whose driver log has timestamps.', target, state=UNKNOWN)
         if idle := v.never_tracked(section):
             return Finding(clock(key, section, None), f'{idle[0]} never started tracking.',
-                           'If you wore it, check that it can see a base station.', target, idle[0], state=UNKNOWN)
-        return Finding(clock(key, section, None), 'No tracking interruptions were detected.' if plain else
-                       'No timed transition from tracking into loss.',
+                           v.if_worn(section, idle[0]), target, idle[0], state=UNKNOWN)
+        return Finding(clock(key, section, None), 'No tracking interruptions while the trackers were worn.' if section['losses']
+                       else 'No tracking interruptions were detected.' if plain else
+                       'No timed transition from tracking into an interruption.',
                        'Check the recording covers the symptom and the device was connected.', target, state=CLEAR)
 
-    i, loss = max(enumerate(section['losses']), key=lambda item: v.lasted(item[1], section))
+    i, loss = max(((i, loss) for i, loss in enumerate(wear.interruptions(section)) if wear.counts(loss)),
+                  key=lambda item: v.lasted(item[1], section))
     source = clock(key, section, loss.get('start_s'), plain)
+    ended = next((loss[at] for at in ('end_s', 'disconnected_s') if loss.get(at) is not None), None)
+    beside = beside_recording(key, section, (loss.get('start_s'), ended))
     target += f'-loss-{i}'
     device = loss['device']
     if loss['duration_s'] is None:
         end = 'a disconnect' if 'disconnected_s' in loss else 'the end of the data'
-        return Finding(source, f'Tracking was lost before {end}. Recovery time is unknown.',
-                       'Repeat while connected through recovery. A second loss without disconnect rules out '
+        text = f'Tracking was lost before {end}. Recovery time is unknown.'
+        # On the clock of the live log, "worn after 9:20" would name another moment.
+        return Finding(source, ' '.join(filter(None, (text, wear.part(section, loss) if replay else ''))) + beside,
+                       'Repeat while connected through recovery. A second interruption without disconnect rules out '
                        'disconnect as a necessary condition.', target, device)
 
     text = f"Tracking was lost for {loss['duration_s']:.3f} s."
     if plain:
         brief = ' briefly' if loss['duration_s'] < 1 else ''
         text = f"Tracking stopped{brief} and returned after {v.seconds(loss['duration_s'])}."
-    test = ('Repeat the same motion facing another way, then return to the first direction. '
-            'A similar loss in both directions weakens a viewing-angle explanation.')
+    if part := wear.part(section, loss):
+        text += ' ' + part
+    test = log_stretch.ADVICE if beside in (BEFORE, AFTER) else (
+        'Repeat the same motion facing another way, then return to the first direction. '
+        'A similar interruption in both directions weakens a viewing-angle explanation.')
     if replay:
         sweeps = loss.get('recorded_sweeps')
         if sweeps is None:
@@ -139,7 +174,7 @@ def tracking(key, section, plain=False, radio=()):
     note = radio_link.loss_note(loss) if replay else ''
     if (replay and radio_link.starved(loss)) or device in radio:
         test = radio_link.ADVICE
-    return Finding(source, text + note + recovery_text(loss, plain), test, target, device)
+    return Finding(source, text + beside + note + recovery_text(loss, plain, names), test, target, device)
 
 
 def radio_findings(section):
@@ -151,8 +186,21 @@ def radio_findings(section):
     i, lead = max(found, key=lambda pair: pair[1]['events'])
     others = [row['device'] for _, row in found if row is not lead]
     text = radio_link.pattern(lead) + (f' The same holds for {radio_link.names(others)}.' if others else '')
-    yield Finding(radio_link.SOURCE, f'{text} {radio_link.POINTS_TO}', radio_link.ADVICE,
+    source = radio_link.SOURCE_WORN if radio_link.while_worn(lead) else radio_link.SOURCE
+    yield Finding(source, f'{text} {radio_link.POINTS_TO}', radio_link.ADVICE,
                   f'driver_log.html#replay-radio-{i}', lead['device'])
+
+
+def jump_findings(section):
+    for device, text, test, target in jump_verdict.findings(section):
+        yield Finding('Replay, position', text, test, target, device)
+
+
+def _worn_runs(section, group):
+    """The rejected-light runs of one device from while it was worn. All of them when nobody can tell."""
+    offset = section.get('recording_offset_s')
+    return [run for run in group['runs'] if not v._number(run['t']) or not v._number(offset)
+            or not wear.off_at(section, group['device'], run['t'] + offset)]
 
 
 def light_use(key, section, plain=False):
@@ -165,10 +213,13 @@ def light_use(key, section, plain=False):
                       'Compare parsed runs with the raw warning count before ranking bases.', target, state=UNKNOWN)
     elif r['groups']:
         base = max(r['bases'], key=r['bases'].get)
-        i, group = next((i, g) for i, g in enumerate(r['groups']) if g['base'] == base)
-        yield Finding(clock(key, section, group['runs'][0]['t'], plain),
+        groups = [(i, g) for i, g in enumerate(r['groups']) if g['base'] == base]
+        i, group = next(((i, g) for i, g in groups if _worn_runs(section, g)), groups[0])
+        yield Finding(clock(key, section, (_worn_runs(section, group) or group['runs'])[0]['t'], plain),
                       f"{base} accounts for {r['bases'][base]} of {r['parsed']} rejected-light runs. "
-                      f"This device had {group['count']} for {group['reason']} on that base.",
+                      f"This device had {group['count']} for {group['reason']} on that base."
+                      + beside_recording(key, section, [run['t'] for run in group['runs'] if run['t'] is not None],
+                                         moments=True),
                       'Compare the same turn on a second tracker. If rejections follow one tracker across bases, '
                       'that weakens a single-base explanation.', f'{target}-reject-{i}', group['device'])
     flags = [(i, w) for i, w in enumerate(section['light_windows']) if w['most_light_unused']]
@@ -176,7 +227,8 @@ def light_use(key, section, plain=False):
         i, w = max(flags, key=lambda pair: pair[1]['unused_otherwise'])
         yield Finding(clock(key, section, w['t'], plain),
                       f"The driver marked {w['unused_otherwise']:,} of {w['frames']:,} frames unused otherwise "
-                      f"in the {w['seconds']:g} s window ending here.",
+                      f"in the {w['seconds']:g} s window ending here."
+                      + beside_recording(key, section, (w['t'], w['t'] and w['t'] - w['seconds'])),
                       'Compare a healthy hold. A similar unused share during stable tracking weakens this lead.',
                       f'{target}-unused-{i}', w['device'])
 
@@ -203,8 +255,7 @@ def plane_findings(planes):
         state = FINDING
         if verdict == 'plane_split':
             text = f'Plane split on {count}. Two distinct peaks fit both laser planes in one half turn.'
-            test = ('Repeat at a different angle. If the loss persists without a split, '
-                    'a split is not necessary for the loss.')
+            test = 'Repeat at a different angle. If tracking also stops without a split, a split is not needed for that.'
             if split_text(p):
                 text = f'Plane split on {count}. {split_text(p)}'
             test = split_advice(p) or test
@@ -285,11 +336,7 @@ def tracker_health(body):
 
 def origin_name(optical):
     """Words for a stored station: "base station 9" when this recording knows its channel, else its name."""
-    def name(base):
-        row = optical.get('bases', {}).get(base)
-        channel = row.get('channel') if isinstance(row, dict) else None
-        return f'base station {channel}' if channel else room_origin.spoken(base)
-    return name
+    return partial(room_origin.spoken, names=mapped_names(optical.get('bases')))
 
 
 def origin_rows(driver, optical):
@@ -344,6 +391,9 @@ def while_recording(driver):
     target = 'driver_log.html#while-recording'
     worst = driver_sidecar.ranked(live)
     order, shown, more = list(live['devices']), worst[:LIVE_SHOWN], len(worst) - LIVE_SHOWN
+    furthest = max(worst, key=lambda item: driver_sidecar.worn(item[1])['largest_jump_m'] or 0, default=None)
+    if more > 0 and furthest not in shown and driver_sidecar.worn(furthest[1])['largest_jump_m']:
+        shown[-1] = furthest  # Home can name this one
     for device, row in shown:
         text = driver_sidecar.statement(live, row) + driver_sidecar.replay_note(driver.get('replay'), device)
         if more > 0 and device == shown[-1][0]:
@@ -351,29 +401,40 @@ def while_recording(driver):
         yield Finding(driver_sidecar.TITLE, text, LIVE_TEST, f'{target}-{order.index(device)}', device)
     # A device that was off, out of reach or never found gets no clean bill. An affected one said it above.
     n = sum(driver_sidecar.away(live, row) and not driver_sidecar.affected(row) for row in live['devices'].values())
-    rest = [] if worst else [driver_sidecar.CLEAN[:-1] + ' while it was on.' if n else driver_sidecar.CLEAN]
+    clean = driver_sidecar.CLEAN
+    if n or driver_sidecar.has_left_out(live):
+        clean = f"{clean[:-1]} while it was {'worn' if driver_sidecar.has_left_out(live) else 'on'}."
+    rest, clear = [] if worst else [clean], not worst and not n
     if n:
         what = f"{n}{' other' if worst else ''} device{' was' if n == 1 else 's were'}"
         rest.append(f"{what} off, out of wireless reach or searching for {'its' if n == 1 else 'their'} position for "
                     'some or all of the recording.')
     if driver_sidecar.gaps(live):
+        clear = False
         rest.append('The driver log has gaps, so part of the recording is not known.')
     if early := driver_sidecar.stops_early(live):
+        clear = False
         rest.append(driver_sidecar.STOPS_EARLY)
     if rest:
         tests = [AWAY_TEST] * bool(n) + [REST_TEST] * early
         yield Finding(driver_sidecar.TITLE, ' '.join(rest), ' '.join(tests) or
                       'Nothing to do. This is what the driver reported live while you recorded.',
-                      target, state=CLEAR if rest == [driver_sidecar.CLEAN] else UNKNOWN)
+                      target, state=CLEAR if clear else UNKNOWN)
+    unseen = wear.not_received(driver.get('replay'))
+    for row in live.get('not_received', ()):
+        if row['device'] in unseen:
+            yield Finding(driver_sidecar.TITLE, driver_sidecar.unseen(row), 'Nothing to do.', target, row['device'], state=CLEAR)
 
 
 def summarize(body, radio, optical, planes, driver, *, plain=False):
     """Keep source clocks independent. Never assign a whole-session pattern to a timed loss.
 
     The radio link test changes only the advice of a timed loss, never what the loss is said to be."""
-    radio_devices = radio_link.fired(driver['replay'])
-    rows = [tracking('replay', driver['replay'], plain, radio_devices),
-            tracking('current', driver['current'], plain, radio_devices), *radio_findings(driver['replay']),
+    radio_devices, names = radio_link.fired(driver['replay']), mapped_names(optical.get('bases'), planes['pairs'])
+    rows = [tracking('replay', driver['replay'], plain, radio_devices, names),
+            tracking('current', log_stretch.while_worn(driver['current'], driver['replay']), plain, radio_devices, names),
+            *radio_findings(driver['replay']),
+            *jump_findings(driver['replay']),
             *plane_findings(planes), coverage(optical, has_sweeps=bool(planes['pairs']))]
     if note := radio_link.group_note(radio, driver['replay']):
         rows.insert(3, Finding(radio_link.GROUP_SOURCE, note, radio_link.GROUP_ADVICE, 'loss_map.html'))
@@ -391,7 +452,9 @@ def summarize(body, radio, optical, planes, driver, *, plain=False):
     rows.extend(origin_rows(driver, optical))
     if driver['current'] and (slow := driver['current']['slow_runframe']):
         rows.append(Finding('Live log', f"Across {len(slow)} slow RunFrame calls, the stock display driver took "
-                            f"{sum(s['stock_display_ms'] for s in slow):g} of {sum(s['total_ms'] for s in slow):g} ms.",
+                            f"{sum(s['stock_display_ms'] for s in slow):g} of {sum(s['total_ms'] for s in slow):g} ms."
+                            + beside_recording('current', driver['current'], [s['t'] for s in slow if s['t'] is not None],
+                                               moments=True),
                             'Compare tracking transitions separately from display cost.', 'driver_log.html#current-slow-0'))
     if layout := tracker_health(body):
         rows.append(layout)
@@ -403,8 +466,7 @@ def summarize(body, radio, optical, planes, driver, *, plain=False):
     rows.sort(key=lambda f: (FINDING, UNKNOWN, CLEAR).index(f.state))
     if plain:
         labels = {FINDING: 'Worth checking', UNKNOWN: "Can't tell from this recording", CLEAR: 'No issue detected'}
-        rows = [replace(row, state=labels[row.state], observation=station_name(row.observation)
-                        .replace('Tracking losses', 'Tracking interruptions')
+        rows = [replace(row, state=labels[row.state], observation=station_name(row.observation, names)
                         .replace('Insufficient evidence to count light', 'Too little data to count light')
                         .replace('sweeps seen', 'laser passes detected')) for row in rows]
     return [(row, *role(body, row.device)) if row.device else (row, '', None) for row in rows]
@@ -446,7 +508,7 @@ def notices(driver, planes, optical, roles):
     return warnings
 
 
-def _intro(result, timeline, body, roles=None, wireless=None):
+def _intro(result, timeline, body, roles=None, wireless=None, picture=''):
     symbol, color = {v.GOOD: ('&#10003;', 'var(--lit)'), v.CHECK: ('&#9888;', 'var(--hot)'),
                      v.PROBLEM: ('&#10006;', '#e34545'), v.UNKNOWN: ('&minus;', 'var(--muted)')}[result.rating]
     facts = ''.join(f'<div><dt>{escape(key)}</dt><dd>{escape(value)}</dd></div>' for key, value in result.facts)
@@ -466,10 +528,13 @@ def _intro(result, timeline, body, roles=None, wireless=None):
         target = role_map.spot_id(roles, result.device, result.moment) if roles else None
         actions.append(f'<a href="role_map.html#{target or "role-" + escape(result.spot)}">See last known spot</a>')
     warning = f'<p class="warn">{escape(result.warning)}</p>' if result.warning else ''
+    if result.left_out:
+        warning += f'<p class="sub">{escape(result.left_out)} <a href="driver_log.html#worn">Show what was left out</a></p>'
+    also = f'<p>{escape(result.also)}</p>' if result.also else ''
     return f"""<section class="answer">
 <span class="badge" style="color:{color}">{symbol} {result.rating}</span> &nbsp; {'Live log' if result.live else 'Replay tracking'}
-<h1>{escape(result.headline)}</h1>{who}<dl>{facts}</dl>{warning}
-<h2>What this means</h2><p>{escape(result.meaning)}</p>
+<h1>{escape(result.headline)}</h1>{also}{who}{picture}<dl>{facts}</dl>{warning}
+<h2>What this means</h2><p>{escape(' '.join(filter(None, (result.meaning, result.source))))}</p>
 <h2>What to try</h2><p>{escape(result.attempt)}</p><div class="actions">{''.join(actions)}</div></section>"""
 
 
@@ -494,13 +559,14 @@ def write_index(path, recording, note=None, recording_note=None):
     links = ''.join(f'<li><a href="{name}">{title}</a></li>' for name, title in PAGES if not absent.get(name))
     warning = ''.join(f'<p class="warn">{escape(text)}</p>\n' for text in (note, recording_note) if text)
     warning += ''.join(f'<p class="warn">{escape(w)}</p>' for w in notices(driver, planes, optical, layer))
-    rows = []
+    rows, said = [], set()  # several devices can have the same thing to try
     for finding, device, role_link in summarize(*reports, plain=True):
         who = f'<a href="{role_link}">{escape(device)}</a>' if role_link else escape(device)
         heading = f'{who} &middot; ' if who else ''
+        test = f'<p class="sub"><b>What to try</b> &middot; {escape(finding.test)}</p>' if finding.test not in said else ''
+        said.add(finding.test)
         rows.append(f'<article><strong>{heading}{escape(finding.source)}</strong>'
-                    f'<p>{escape(finding.observation)} <a href="{finding.target}">Show what happened</a></p>'
-                    f'<p class="sub"><b>What to try</b> &middot; {escape(finding.test)}</p>'
+                    f'<p>{escape(finding.observation)} <a href="{finding.target}">Show what happened</a></p>{test}'
                     f'<p class="status">{escape(finding.state)}</p></article>')
     tests = ''.join(f'<details><summary>{escape(name)}</summary><ol>'
                     + ''.join(f'<li>{escape(step)}</li>' for step in steps)
@@ -521,7 +587,7 @@ grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));padding:18px;
 dt{{color:var(--muted)}}dd{{font-size:1.4rem;font-weight:600;margin:0}}main{{overflow-wrap:anywhere}}
 #glossary dl{{display:block}}#glossary dt{{font-weight:bold}}#glossary dd{{font-size:1rem;margin:0 0 12px}}
 </style></head><body><main><header><p class="sub">{escape(recording)}</p></header>
-{annotate(_intro(result, timeline, body, usable, wireless))}{warning}
+{annotate(_intro(result, timeline, body, usable, wireless, jump_verdict.picture(driver.get('replay'), result)))}{warning}
 <nav aria-label="Analysis pages"><ul>{links}</ul></nav>
 <details><summary>Try this test</summary>
 <p>Keep the same trackers and room map. {comparison}</p>{tests}</details>
@@ -531,6 +597,6 @@ Neither count measures tracking interruptions.</p>{annotate(''.join(rows))}</det
 <details><summary>Expert &middot; Driver events and laser timing</summary>
 <p>{CLOCKS} Check guessed placements against what you wore.</p>
 <p><a href="driver_log.html">Driver log and precise times</a> &middot;
-<a href="light_planes.html">Laser timing by device</a></p></details>{section()}</main></body></html>
-'''
+<a href="light_planes.html">Laser timing by device</a></p></details>'''
+    page += f'{section(page)}</main></body></html>\n'
     write_page(path, page, reports[0].get('session_id', ''))

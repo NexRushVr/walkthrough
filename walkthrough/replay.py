@@ -3,7 +3,7 @@
 from contextvars import ContextVar
 import ctypes
 from ctypes import wintypes
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 import hashlib
 import json
@@ -123,6 +123,17 @@ class EmptyReplay(LHToolError):
     """The replay tool ran to its end, reported no error and placed no device."""
 
 
+EXTRACT_AGAIN = 'Extract the openhouse release zip again to a short folder and choose its lhtool.exe.'
+
+
+class ToolNotStarted(LHToolError):
+    """Windows did not start the replay tool: a damaged file, another kind of file or a path that is too long."""
+
+    def __init__(self):
+        text = f'Windows cannot start this lhtool.exe. The file may be damaged or in a folder with a very long path. {EXTRACT_AGAIN}'
+        super().__init__(text, recovery=text)
+
+
 class InsufficientSpace(OSError):
     """The scratch volume has less than the estimated space needed."""
 
@@ -183,12 +194,15 @@ class Inputs:
     original_name: str | None = None
     openhouse_log: Path | None = None
     previous_log: Path | None = None
+    openhouse_previous_log: Path | None = None  # of the session before openhouse_log
     info: Path | None = None
     archive: Path | None = None
     clip: dict | None = None
     archive_hash: str | None = None
     room_hash: str | None = None
     recording_signature: tuple | None = None
+    # SteamVR's size corrections by driver folder, read once per analysis (see model_scale). None: not read yet.
+    model_scale: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -197,6 +211,9 @@ class ReplayResult:
     roommap: Path
     stdout: Path
     verify_hit: Callable | None = None
+    # extract.read_poses parses every row of the trace. When all of them pass check_row it leaves the file's
+    # signature here, and validate_result need not read an unchanged trace a second time.
+    checked_trace: list = field(default_factory=list, compare=False)
 
 
 def open_text(path):
@@ -553,7 +570,7 @@ def _intake_zip(archive, scratch, cancel):
     if log is not None:
         selected.append(log)
     diagnostics = {'openhouse_log': 'logs/openhouse.txt', 'previous_log': 'steamvr/vrserver.previous.txt',
-                   'info': 'info.txt'}
+                   'openhouse_previous_log': 'logs/openhouse.previous.txt', 'info': 'info.txt'}
     extra = {field: source.split('/')[-1] for field, source in diagnostics.items() if source in members}
     selected.extend((diagnostics[field], name) for field, name in extra.items() if (diagnostics[field], name) != log)
     try:
@@ -658,7 +675,8 @@ def _new_scratch(parent, prefix):
     return Path(safe_tree.mkdtemp(prefix=prefix, dir=parent))
 
 
-def _offline_env(directory):
+def _offline_env(directory, scales=None):
+    """The surroundings of a replay: private folders only. Of the real SteamVR it gets the correction files in scales."""
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith(('LH_', 'OPENHOUSE_'))}
     for key, sub in (('APPDATA', 'appdata'), ('LOCALAPPDATA', 'localappdata'),
                      ('TEMP', 'temp'), ('TMP', 'temp'), ('TMPDIR', 'temp'),
@@ -666,6 +684,10 @@ def _offline_env(directory):
                      ('STEAMVR_PATH', 'no-steamvr')):
         path = safe_tree.make_dir(directory / sub)
         env[key] = str(path)
+    if scales:
+        from . import model_scale
+
+        model_scale.put(scales, Path(env['STEAMVR_PATH']))
     env.update(LH_NO_STOCK_HMD='1', LH_TELEMETRY_PORT='0', LH_NO_BASESTATION_POWER='1',
                LH_SOLVER_THREADS=os.environ.get('LH_SOLVER_THREADS', '8'))
     return env
@@ -773,6 +795,7 @@ class Build:
     version: str | None = None
     commit: str | None = None
     dirty: bool = False
+    suffix: str = field(default='', compare=False)  # what its version text says after the release number: not a release
 
     @property
     def number(self):
@@ -811,7 +834,7 @@ def _parse_build(text, commit=None):
         return None
     if not (isinstance(commit, str) and re.fullmatch('[a-f0-9]{7,40}', commit, re.I)):
         commit = match[2]
-    return Build(match[1], commit, bool(match[3]))
+    return Build(match[1], commit, bool(match[3]), match[0][match.end(1):].lower())
 
 
 def lhtool_build(tool):
@@ -1204,7 +1227,14 @@ def prepare(source, scratch, tool, stage, cancel=None, room_override=None, *, an
     stage(_compare_versions(tool, recorded, anonymize=anonymize, origin=origin), .04)
     if driver is not None:
         stage(driver_note(tool, driver, anonymize=anonymize, origin=origin), .04)
-    return inputs, tool
+    return with_scales(inputs), tool
+
+
+def with_scales(inputs):
+    """The inputs with SteamVR's size corrections as they are now. The replay and the name of its saved copy use these."""
+    from . import model_scale
+
+    return replace(inputs, model_scale=model_scale.read())
 
 
 def measure(inputs, scratch, stage, cancel, cut_off=None):
@@ -1262,12 +1292,24 @@ def full_speed(handle=None, on=True):
         return False
 
 
+def _no_error_boxes():
+    """A replay has no window, so Windows must not open an error box for it and wait. Child programs inherit this."""
+    if os.name == 'nt':
+        kernel = ctypes.windll.kernel32
+        kernel.SetErrorMode(kernel.GetErrorMode() | 0x8001)  # SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX
+
+
 def _run_session(command, directory, env, stdout, stderr, cancel, progress=None, replay_priority='normal'):
     with stdout.open('xb') as out, stderr.open('xb') as err:
         _check_steamvr()
         check_cancel(cancel)
-        with subprocess.Popen(command, cwd=directory, env=env, stdout=out, stderr=err,
-                              creationflags=PRIORITY_FLAGS[replay_priority] | NO_WINDOW) as process:
+        _no_error_boxes()
+        try:
+            process = subprocess.Popen(command, cwd=directory, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                       creationflags=PRIORITY_FLAGS[replay_priority] | NO_WINDOW)
+        except OSError as error:
+            raise ToolNotStarted() from error
+        with process:
             if replay_priority != 'background':
                 full_speed(getattr(process, '_handle', None))
             elapsed = 0
@@ -1340,6 +1382,29 @@ def _failure_message(stderr, stdout, exit_code, keep_scratch, used=None, *, empt
     return message
 
 
+UNREADABLE = (ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError, RecursionError)
+
+
+def check_row(row, video=False):
+    """Refuse a trace row that a report could not use. True for a device's row, False for one of another kind."""
+    if not isinstance(row, dict):
+        raise ValueError
+    if 'state' not in row:
+        return False
+    if (not isinstance(row['serial'], str) or not isinstance(row['state'], str)
+            or not math.isfinite(row['t']) or row['valid'] not in (True, False)):
+        raise ValueError
+    if row['valid']:
+        if len(row['position']) != 3 or not all(map(math.isfinite, row['position'])):
+            raise ValueError
+        if len(row['orientation']) != 4 or not all(map(math.isfinite, row['orientation'])):
+            raise ValueError
+        if not video and row['state'] == 'tracking':
+            if not math.isfinite(row['ft']) or not math.isfinite(row['pt']):
+                raise ValueError
+    return True
+
+
 def validate_result(result, cancel, *, video=False):
     """Parse the entire replay before reuse, independently of any clip's parity window."""
     from . import driver_log, extract
@@ -1352,8 +1417,10 @@ def validate_result(result, cancel, *, video=False):
                 video_tracking.stations(json.loads(result.roommap.read_bytes()), events)
         else:
             extract.room_data(result.roommap, result.stdout)
-        for _ in driver_log.replay_rows(result.stdout, 0.):
+        for _ in driver_log.replay_rows(result.stdout, 0., every=True):
             check_cancel(cancel)
+        if file_signature(result.trace.stat()) in result.checked_trace:
+            return
         samples = 0
         with open_text(result.trace) as stream:
             for index, line in enumerate(stream):
@@ -1361,26 +1428,10 @@ def validate_result(result, cancel, *, video=False):
                     check_cancel(cancel)
                 if not line.strip():
                     continue
-                row = json.loads(line)
-                if not isinstance(row, dict):
-                    raise ValueError
-                if 'state' not in row:
-                    continue
-                if (not isinstance(row['serial'], str) or not isinstance(row['state'], str)
-                        or not math.isfinite(row['t']) or row['valid'] not in (True, False)):
-                    raise ValueError
-                if row['valid']:
-                    if len(row['position']) != 3 or not all(map(math.isfinite, row['position'])):
-                        raise ValueError
-                    if len(row['orientation']) != 4 or not all(map(math.isfinite, row['orientation'])):
-                        raise ValueError
-                    if not video and row['state'] == 'tracking':
-                        if not math.isfinite(row['ft']) or not math.isfinite(row['pt']):
-                            raise ValueError
-                samples += 1
+                samples += check_row(json.loads(line), video)
         if not samples:
             raise ValueError
-    except (ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError, RecursionError) as error:
+    except UNREADABLE as error:
         raise ValueError('Cannot read replay poses, events or room map. Check the recording and replay tool.') from error
 
 
@@ -1405,15 +1456,18 @@ def restore_result(root, identity, names, scratch, cancel, *, video=False):
 def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, progress=None, keep_scratch=False,
         video_window: tuple[float, float] | None = None, duration=None, room_digest=None,
         anonymize=False, reuse_replay=False, cache_root=None, replay_priority='normal',
-        learn_room: float | None = None) -> ReplayResult:
+        learn_room: float | None = None, first_seconds: float | None = None, skip_seconds: float = 0.) -> ReplayResult:
     """Replay a capture and return its scratch outputs only after the guard passes.
 
     With learn_room, replay at most that many seconds without a room map, so lhtool learns the room.
+    With first_seconds, replay only that many seconds, with the room map. With skip_seconds, tracking starts that much later.
     """
     if replay_priority not in REPLAY_PRIORITIES:
         raise ValueError('Choose background, normal or fast replay speed.')
     _check_steamvr()
     check_cancel(cancel)
+    if inputs.model_scale is None:
+        inputs = with_scales(inputs)
     tool = find_lhtool(lhtool)
     location = _scratch_location(scratch)
     if duration is None:
@@ -1431,6 +1485,11 @@ def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, pro
     elif learn_room is not None:
         duration = min(duration, learn_room)
         options = [*FULL_OPTIONS, '--to', f'{learn_room:.1f}']
+    elif first_seconds is not None:
+        duration = min(duration, first_seconds)
+        options = [*FULL_OPTIONS, '--to', f'{first_seconds:.1f}']
+    if skip_seconds:
+        options = [*options, '--from', f'{skip_seconds:.1f}']
     _require_space(location, scratch_needed(inputs, duration))
 
     directory = _new_scratch(location, 'replay-')
@@ -1480,7 +1539,7 @@ def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, pro
         root = cache_root or saved.location()
         executable = extract.sha256(tool, cancel)
         identity = saved.replay_key(extract.sha256(capture, cancel), extract.sha256(result.roommap, cancel),
-                                    tool, executable, options, anonymize)
+                                    tool, executable, options, anonymize, inputs.model_scale)
         hit = restore_result(root, identity, saved.REPLAY_FILES, location, cancel, video=video_window is not None)
         if hit:
             verify = partial(saved.verify_replay, identity, inputs, tool, options, anonymize, cancel)
@@ -1491,7 +1550,7 @@ def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, pro
     if progress:
         progress(f'Replaying recording ({replay_priority} speed)', .08)
     command = _tool_command(tool) + ['session', capture.name, *SESSION_OPTIONS, *options]
-    env = _offline_env(directory)
+    env = _offline_env(directory, inputs.model_scale)
     real_room = _real_room()
     copied_room = room if video_window is not None else None
     before = _room_snapshot(real_room, copied_room=copied_room)

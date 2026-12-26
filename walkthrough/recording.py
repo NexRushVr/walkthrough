@@ -11,7 +11,7 @@ reports into device data, so that the numbers can be cross-checked against
   src/transport/usb/tick_unwrapper.hpp  48 MHz tick unwrapping (shared per device)
 
 Ported from openhouse 9167d6c and updated against 73fc4ea, including gzip and joined capture
-segments. Wired buttons reports are routed and counted but not decoded (see _ButtonsParser).
+segments. Of the wired buttons reports only the battery report is decoded (see _ButtonsParser).
 Devices on upstream's Doorman Dongle (USB 6767:0727, upstream doorman_dongle.cpp) are recorded as wired-kind
 endpoints (IMU 0x20, light 0x21/0x28, buttons) with interface = slot and the device's own serial; they decode
 like wired devices. For them only, the IMU parser also hands the 8-bit sample sequence byte to Sink.on_imu_seq.
@@ -461,7 +461,7 @@ class Packet:
 
     def clear(self):
         self.pulses = []          # (sensor, ts32, width) in chronological order
-        self.lh2 = []             # (type, channel, sensor, ts24, half_tick, bit26, bit27)
+        self.lh2 = []             # (channel, light words of it in order), see _light
         self.has_imu = False
         self.imu_raw = None
         self.imu_ts = 0
@@ -720,23 +720,21 @@ class Wv2Decoder:
                 return self.controller_sub != 0xff and self.optical_sub != 0xff
             if self.optical_sub == 1:
                 e = n
-                channel = -1
+                words = None
                 while q < e:
                     b = p[off + q]
                     if (b & 1) == 0:
                         if q + 4 > e:
                             break
                         (w,) = _U32.unpack_from(p, off + q)
-                        if channel == -1:
+                        if words is None:
                             return False
-                        if (w & 2) == 0:
-                            out.lh2.append((1, channel, -1, (w >> 2) & 0xffffff, 0, (w >> 26) & 1, (w >> 27) & 1))
-                        else:
-                            out.lh2.append((0, channel, w >> 27, (w >> 3) & 0xffffff, (w >> 2) & 1, 0, 0))
+                        words.append(w)
                         q += 4
                     else:
                         if (b & 0xf) == 1:
-                            channel = b >> 4
+                            words = []
+                            out.lh2.append((b >> 4, words))
                         q += 1
                 if q != e:
                     return False
@@ -773,14 +771,49 @@ class Sink:
     # Doorman Dongle endpoints only: the sample's 8-bit sequence byte (byte 16 of the 17-byte wired sample, upstream
     # ohcodec.h "acc[3], gyro[3] s16, t u32, seq u8"), called just before on_imu for the same new sample
     def on_imu_seq(self, serial, ep, host, ticks, seq): pass
-    def on_battery(self, serial, ep, host, raw): pass
+    # raw = the device's battery byte: percent in the low seven bits, 0x80 while it charges. The wired report also
+    # carries the battery voltage in millivolts, the radio packet does not (None)
+    def on_battery(self, serial, ep, host, raw, millivolts=None): pass
     def on_lh2_beam(self, serial, ep, host, ticks, channel, bit26, bit27): pass
     def on_lh2_sensor(self, serial, ep, host, time_s, channel, sensor): pass
+
+    # the sensor hits between two beam words, in order. A sink that wants many of them at once takes them here
+    def on_lh2_hits(self, serial, ep, host, times_s, channel, sensors):
+        for time_s, sensor in zip(times_s, sensors):
+            self.on_lh2_sensor(serial, ep, host, time_s, channel, sensor)
+
     def on_pulse(self, serial, ep, host, ticks, width, sensor): pass
     def on_aux(self, serial, ep, host): pass
     # something the decoder read but did not decode: an endpoint of unknown kind, a report on one,
     # or a wired buttons report (what = a short description; ep = the endpoint id)
     def on_skipped(self, what, ep, host): pass
+
+
+def _light(parser, host, channel, words):
+    """Unwrap the 24-bit times of one station's light words and hand them to the sink."""
+    ticks, sink = parser.dev.ticks, parser.sink
+    last = ticks.last
+    times, sensors = [], []
+    for w in words:
+        # As TickUnwrapper.unwrap(raw, 24), without a call for each of 25,000 words a second.
+        t = last & -0x1000000 | (w >> 3 if w & 2 else w >> 2) & 0xffffff
+        if t < last - 0x800000:
+            t += 0x1000000
+        elif last + 0x800000 < t:
+            t -= 0x1000000
+        if last < t:
+            last = t
+        if w & 2:
+            times.append(t * TICK + (HALF_TICK if w & 4 else 0.0))
+            sensors.append(w >> 27)
+        else:
+            if times:
+                sink.on_lh2_hits(parser.serial, parser.ep, host, times, channel, sensors)
+                times, sensors = [], []
+            sink.on_lh2_beam(parser.serial, parser.ep, host, t, channel, (w >> 26) & 1, (w >> 27) & 1)
+    ticks.last = last
+    if times:
+        sink.on_lh2_hits(parser.serial, parser.ep, host, times, channel, sensors)
 
 
 class _WirelessParser:
@@ -857,12 +890,8 @@ class _WirelessParser:
         if pkt.has_event:
             ticks.unwrap(pkt.event_ts, 32)
             self.sink.on_aux(self.serial, self.ep, host)
-        for (typ, channel, sensor, ts24, half, bit26, bit27) in pkt.lh2:
-            t = ticks.unwrap(ts24, 24)
-            if typ == 1:
-                self.sink.on_lh2_beam(self.serial, self.ep, host, t, channel, bit26, bit27)
-            else:
-                self.sink.on_lh2_sensor(self.serial, self.ep, host, t * TICK + (HALF_TICK if half else 0.0), channel, sensor)
+        for channel, words in pkt.lh2:
+            _light(self, host, channel, words)
         for (sensor, ts, width) in pkt.pulses:
             t = ticks.unwrap(ts, 32)
             if sensor < 0xf7:
@@ -893,15 +922,12 @@ class _ImuParser:
     def parse(self, host, data, last):
         if len(data) < 1 + 3 * 17 or data[0] != 0x20:
             return
-        stamps = []
-        for i in range(3):
-            (raw,) = _U32.unpack_from(data, 1 + 17 * i + 12)
-            stamps.append(self.dev.ticks.unwrap(raw, 32))
-        oldest = min(range(3), key=lambda i: (stamps[i], i))
-        for k in range(3):
-            i = (k + oldest) % 3
-            (raw,) = _U32.unpack_from(data, 1 + 17 * i + 12)
-            t = self.dev.ticks.unwrap(raw, 32)
+        unwrap = self.dev.ticks.unwrap
+        raw = [_U32.unpack_from(data, at)[0] for at in (13, 30, 47)]
+        stamps = [unwrap(stamp, 32) for stamp in raw]
+        oldest = stamps.index(min(stamps))
+        for i in ((0, 1, 2), (1, 2, 0), (2, 0, 1))[oldest]:
+            t = unwrap(raw[i], 32)
             new = self.last_imu_ticks is None or t > self.last_imu_ticks
             if not new:
                 continue
@@ -909,7 +935,7 @@ class _ImuParser:
             known = self.dev.accel_range >= 0 and self.dev.gyro_range >= 0
             if self.seq:
                 self.sink.on_imu_seq(self.serial, self.ep, host, t, data[1 + 17 * i + 16])
-            self.sink.on_imu(self.serial, self.ep, host, t, struct.unpack_from('<6h', data, 1 + 17 * i), True, known)
+            self.sink.on_imu(self.serial, self.ep, host, t, _IMU6.unpack_from(data, 1 + 17 * i), True, known)
 
 
 class _OpticalParser:
@@ -943,34 +969,32 @@ class _OpticalParser:
         elif rid == 0x28 and len(data) >= 2:
             p = 2
             end = p + min(data[1], len(data) - 2)
-            channel = -1
+            channel, words = -1, []
             while p < end:
                 b = data[p]
-                if b & 1:
-                    if (b & 0xf) == 3:
-                        if p + 4 > end:
-                            return
-                        (w,) = _U32.unpack_from(data, p)
-                        ticks.unwrap((w >> 4) & 0xffffff, 24)
-                        self.sink.on_aux(self.serial, self.ep, host)
-                        p += 4
-                    else:
-                        if (b & 0xf) == 1:
-                            channel = b >> 4
-                        p += 1
+                if not b & 1:
+                    if channel == -1 or p + 4 > end:
+                        break
+                    words.append(_U32.unpack_from(data, p)[0])
+                    p += 4
                     continue
-                if p + 4 > end:
-                    return
-                (w,) = _U32.unpack_from(data, p)
-                p += 4
-                if channel == -1:
-                    return
-                if (w & 2) == 0:
-                    t = ticks.unwrap((w >> 2) & 0xffffff, 24)
-                    self.sink.on_lh2_beam(self.serial, self.ep, host, t, channel, (w >> 26) & 1, (w >> 27) & 1)
-                else:
-                    t = ticks.unwrap((w >> 3) & 0xffffff, 24)
-                    self.sink.on_lh2_sensor(self.serial, self.ep, host, t * TICK + (HALF_TICK if w & 4 else 0.0), channel, w >> 27)
+                if (b & 0xf) == 3:
+                    if p + 4 > end:
+                        break
+                    _light(self, host, channel, words)
+                    words = []
+                    ticks.unwrap((_U32.unpack_from(data, p)[0] >> 4) & 0xffffff, 24)
+                    self.sink.on_aux(self.serial, self.ep, host)
+                    p += 4
+                    continue
+                if (b & 0xf) == 1:
+                    if words:
+                        _light(self, host, channel, words)
+                        words = []
+                    channel = b >> 4
+                p += 1
+            if words:
+                _light(self, host, channel, words)
 
     def _pulse(self, host, t, w, sensor):
         if sensor < 0xf7:
@@ -981,13 +1005,19 @@ class _OpticalParser:
 
 class _ButtonsParser:
     """ButtonsReportParser (wired buttons interface, report 0x01): buttons, trigger, axes and a
-    battery byte. Not ported: no analysis here uses them. The C++ only reads the device clock
-    (ticks.Last()) and never advances it, so skipping these reports changes no other data."""
+    battery byte. Only the battery report (type 0x0400) is ported: no analysis here uses the others. The C++
+    only reads the device clock (ticks.Last()) and never advances it, so skipping them changes no other data.
 
-    def __init__(self, sink, ep):
-        self.sink, self.ep = sink, ep
+    Bytes 12-13 of the battery report hold the voltage, which the C++ does not read. Known from recordings:
+    it follows the percentage and steps up when the charging bit is set."""
+
+    def __init__(self, sink, serial, ep):
+        self.sink, self.serial, self.ep = sink, serial, ep
 
     def parse(self, host, data, last):
+        if len(data) > 14 and data[0] == 0x01 and data[1] | data[2] << 8 == 0x0400:
+            self.sink.on_battery(self.serial, self.ep, host, data[14], data[12] | data[13] << 8)
+            return
         self.sink.on_skipped('wired buttons report (not decoded)', self.ep, host)
 
 
@@ -1020,7 +1050,7 @@ class Decoder:
         elif e.kind == KIND_OPTICAL:
             st['parser'] = _OpticalParser(dev, self.sink, e.serial, e.ep)
         elif e.kind == KIND_BUTTONS:
-            st['parser'] = _ButtonsParser(self.sink, e.ep)
+            st['parser'] = _ButtonsParser(self.sink, e.serial, e.ep)
         else:
             st['parser'] = _WirelessParser(dev, self.sink, e.serial, e.ep)
         self.eps[e.ep] = st

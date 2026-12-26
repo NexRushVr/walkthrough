@@ -8,6 +8,8 @@ Time starts with the first captured report. Hover over a band for its measuremen
 Select an orange marker to jump to its problem clip. The longest quiet
 stretches appear at the bottom. Fast highlights have their own ranking after the
 problem list. The index count and total cover problem clips alone.
+Clips from [time when a tracker was not worn](diagnostics.md#time-when-a-tracker-was-not-worn)
+stay in the list and say **not worn**. In the app, **Timeline** also names that time.
 
 In the desktop app, open **Timeline > More detail** and expand **Details / Clip length and replay checks**
 (**Details / Clips** in a narrow window). Adjust **Seconds to include before**
@@ -16,6 +18,11 @@ The list updates as overlapping windows join or separate. Choose **Trim this cli
 and a folder for the private zip. Trimming needs the original recording, so this
 button is available only for a local recording opened in private mode. The demo
 has synthetic measurements and no underlying recording to cut.
+
+Do you know the time of day, from a stream or a video? Choose **Find a clock time...** on **Timeline** and type
+it, such as `21:43` or `21:43:12`. The page shows that minute or second, and the nearest marked problem. An interruption, a
+jump or a freeze up to 15 seconds away goes before rejected light. The button is there when
+Walkthrough is sure of the clock: see [Which moment was that?](desktop-app.md#desktop-app).
 
 To choose the exact start and end yourself, expand **Save a custom clip or active parts** on the same page.
 Type the seconds, or select a moment on the timeline and choose **Use this moment**. Then choose
@@ -54,7 +61,7 @@ python -m walkthrough trim report.zip --active-only --out active-clips
 - **Active only** creates one numbered zip per continuous non-quiet stretch. It skips stretches without any tracked position.
   By default these are the visible ranges. Optional buffers add context to each independently.
   Even if the added context overlaps, the recordings are never joined. A quiet session
-  can yield no files. Seconds with timed problem evidence (a loss, rejection, jump,
+  can yield no files. Seconds with timed problem evidence (a loss, rejection, jump, freeze,
   sample gap or split activity) are never quiet, so a loss while you stand still
   stays in the active clips. If the driver log cannot be lined up with the recording,
   its problems have no time. The Timeline then says how many could not be placed,
@@ -149,8 +156,11 @@ Fastest windows rank by the largest ratio to a device's fast threshold.
 
 Problem clips are sorted by their strongest evidence in this order.
 
-1. Replay losses, longest first, through recovery, disconnect or capture end.
-2. Replay jumps over 0.8 m between adjacent direct poses, largest first.
+1. Interruptions in the replay, longest first, through recovery, disconnect or the end of the recording. A
+   disconnect of a second or longer has a mark at the moment it began.
+2. Replay jumps of 15 cm or more, largest first, then freezes. See
+   [A tracker jumped or froze](diagnostics.md#a-tracker-jumped-or-froze). Older reports have only
+   jumps over 0.8 m between adjacent direct poses. At most 20 jumps and 20 freezes per device get a marker.
 3. Parsed bursts of rejected frames on the replay clock, ranked by frame count.
 4. Consecutive seconds with at least five missing samples and at least 5% missing,
    ranked by missing share. These use the same device-clock gaps as **Wireless details**.

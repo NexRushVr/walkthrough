@@ -327,6 +327,32 @@ def test_app_status_line_with_a_room_note(crash, tmp_path, monkeypatch, saved_ro
     assert app.status == replay.CUT_OFF_NOTE == app.result.recording_note
 
 
+@pytest.mark.parametrize('size, scale', [((1200, 735), 1), ((1280, 720), 1.5), ((820, 500), 2)])
+def test_app_status_line_is_never_cut(tmp_path, monkeypatch, size, scale):
+    pytest.importorskip('imgui_bundle')
+    from imgui_bundle import imgui
+
+    from test_app_safety import frames
+    from walkthrough.app.main import App
+
+    app = App(tmp_path / 'reports', tmp_path / 'scratch')
+    monkeypatch.setattr(app, '_keep_tool_current', lambda: None)
+    app.status, seen, wrapped = replay.CUT_OFF_NOTE, {}, imgui.text_colored
+
+    def draw(color, text):
+        wrapped(color, text)
+        seen[text] = tuple(imgui.get_item_rect_max())
+
+    monkeypatch.setattr(imgui, 'text_colored', draw)
+    with frames(app, size, scale) as render:
+        app.navigate('Live overlay')
+        render()
+        render()
+    assert not app.draw_failures
+    (text, (right, bottom)), = ((text, box) for text, box in seen.items() if text.startswith(replay.CUT_OFF_CAUSE))
+    assert text in (replay.CUT_OFF_CAUSE, replay.CUT_OFF_NOTE) and right <= size[0] and bottom <= size[1]
+
+
 @pytest.mark.parametrize('anonymize', [False, True])
 def test_app_shows_the_notice(crash, tmp_path, monkeypatch, anonymize):
     pytest.importorskip('imgui_bundle')

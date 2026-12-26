@@ -83,12 +83,51 @@ The command line and **Advanced > Replay settings** show your driver's version a
 
 With `--anonymize`, these messages show versions only, without build hashes or paths.
 
+## Try another openhouse version
+
+`lhtool.exe` replays a recording with the tracking code of its own openhouse version. In the app, **Overview > More detail > Another version** replays the open recording with your replay tool and with a second `lhtool.exe`, and compares the time without tracking.
+
+1. Download the openhouse Windows release zip of the other version and choose **Extract All**. Walkthrough downloads nothing by itself.
+2. Open your recording, go to **Overview > More detail > Another version** and choose **Choose the other lhtool.exe**. It is in the `apps` folder.
+3. Wait for both replays. Each takes about as long as a fresh replay of the recording. The other version goes first, so one that cannot read your recording says so at once. **Cancel** ends the running one. For a recording longer than 15 minutes you can choose **First 10 minutes** under **More detail**.
+
+Pick the `lhtool.exe` only from a release you trust: Walkthrough starts it on your PC.
+
+**What is counted.** All time in which a version used no base station light for a quarter of a second or longer. That is a little more than the interruptions on **Overview**, which start when a version itself says *lost*. Versions differ in how long they bridge a gap before that, so *lost* alone would favour the more patient one. Trackers that look not worn are left out, and so is time in which a tracker sent nothing, because it was switched off or out of radio reach. Time when a tracker [was not worn](diagnostics.md#time-when-a-tracker-was-not-worn) is left out for both versions, and the answer says so.
+
+**At the start.** Counting starts when both versions have found a tracker. If one of them needs up to 30 seconds longer, the card says so but does not count it: two real versions started 8 seconds apart, on all trackers. If it needs longer, or never finds the tracker, that time counts as without tracking. A tracker that only one of the versions knows is named and not compared. So is one that neither version found.
+
+**When a difference counts.** Two replays from the same start usually give the same numbers. Chance shows when the start moves a little: we compared 72 pairs of replays of the same version that started 0.7 or 1.4 seconds apart, 2 minutes each, and they differed by up to 4.1 seconds. So a difference counts only when all of this is true:
+
+- It is more than 5 seconds for all trackers together. With many interruptions the margin grows to 5% of the time without tracking. One interruption adds at most 1 second to it, so a controller that lies in a drawer does not hide what happened to a foot.
+- It comes from at least three separate moments of about the same length that point the same way. More are needed when some point the other way, or when one is much longer than the rest. Moments less than 5 seconds apart count as one, also on different trackers: maybe somebody just stood in the way.
+- It is more than twice the margin, or both versions were replayed again.
+
+| Answer | Meaning |
+|---|---|
+| Better, Worse | The difference counts. The card also names trackers that went the other way. |
+| About the same | The difference is within the margin. Single trackers can still differ by more than 5 seconds: the card names them. |
+| Can't tell | The difference is close to the margin, it comes from too few moments, or the replays cannot be compared. The card says which. |
+
+**Repeat both replays** helps when the difference is close to the margin. Each repeat starts 0.7 seconds later than the one before, so chance can show. The difference must then be larger than what each version differed from itself. A repeat adds no new moments, so when there were too few, try another recording.
+
+If a version stops before the end of the recording, there is no answer. The card says where it stopped. An older version can meet something in a newer recording that it does not know.
+
+**What this cannot show.** A replay is not the live session: SteamVR, a busy PC and settings of the other version are not part of it. The lights, base stations, radio and room map are those of the recording, so it cannot show what a version changes there. It does not tell how steady or exact the positions were. One recording is one session: try a second one before you decide.
+
+These replays are never mixed with your reports or saved analyses. They are kept in memory until you open another recording.
+
 ## Reopen a recording
 
 Choose **Advanced > Replay settings > Use saved analysis** to reuse an offline replay. Walkthrough checks the
-recording and room map contents, the replay tool and options, the analysis version and the
+recording and room map contents, the replay tool and options, SteamVR's
+[size corrections](diagnostics.md#read-the-session-diagnostics), the analysis version and the
 anonymization setting. It rebuilds the pages with your current logs, reflections and Timeline
 buffers. A missing or damaged entry triggers a fresh run.
+
+An analysis that beta 12 or earlier saved does not have the size corrections. So the first time you open such a
+recording again, it is replayed once more. After that it opens quickly. On a PC without SteamVR's file the older
+analysis is used, and Walkthrough only adds what that version did not read yet: battery reports and jumps.
 
 The private store in `%LOCALAPPDATA%\Walkthrough\Analyses` can contain device names, room maps,
 motion traces and replay events **even for anonymous reports**. Keep it private. Walkthrough

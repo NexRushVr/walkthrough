@@ -12,7 +12,7 @@ GROUPS = {
         'Sensor': "A small light-sensitive part of a tracker that detects passing laser light.",
         'Pose': "The estimated position and rotation of a tracked device.",
         'Fresh pose': "A newly calculated, usable position that passes Walkthrough's position checks.",
-        'Tracking loss': "A period when the tracking software can no longer provide a tracked position for a device.",
+        'Tracking interruption': "A period when the tracking software can no longer provide a tracked position for a device.",
         'Recovery / reacquisition': "The moment the tracking software finds a usable position again.",
         'Coasting': "The software temporarily estimates movement from earlier tracking and motion information.",
         'Replay': "A reconstruction of tracking using a saved recording and room information.",
@@ -146,7 +146,11 @@ GROUPS = {
         'Tracker health': "A check of whether one tracker differs from your others. A swap test then helps to tell whether a problem comes from the tracker or from where you wear it.",
         'Stored sensor layout': "The positions of a tracker's own sensors, as kept inside the tracker. The tracking software uses them to work out where the tracker is.",
         'Swap test': "Wearing two trackers in each other's place for one song, to see whether a problem moves with the tracker or stays with the body part.",
-        'Position jump': "A moment when a tracker's position moved further in one step than a body part can.",
+        'Charging': "The device gets power, from a cable or a power pack. Its battery report does not say which.",
+        'Power pack': "A small battery you wear that charges a tracker while you play. Many have a button that switches them on.",
+        'Drain per hour': "How much charge a device lost per hour on its own battery, measured while it had no power.",
+        'Position jump': "A moment when a tracker's position ended up 5 cm or more away from where its own speed led.",
+        'Freeze': "A moment when a tracker's position stood still for half a second or longer while its motion sensors were moving.",
         'Other side': "The tracker worn on the matching body part of your other side, such as the other foot.",
     },
     'Driver events, clips and streaming': {
@@ -176,7 +180,7 @@ GROUPS = {
 DEFINITIONS = {term: copy for group in GROUPS.values() for term, copy in group.items()}
 # Include alternative spellings and the plain labels shown alongside expert terms.
 ALIASES = {
-    'Tracking interruption': 'Tracking loss', 'Tracking losses': 'Tracking loss',
+    'Tracking loss': 'Tracking interruption', 'Tracking losses': 'Tracking interruption',
     'Missing motion sample': 'Missing sample', 'Movement sample': 'Motion sample',
     'Failed exchange': 'Failed radio exchange',
     'Receiver direction': 'Receiver bearing fit', 'Direction estimate': 'Receiver bearing fit',
@@ -194,7 +198,7 @@ ALIASES = {
     'Body placement': 'Body role', 'Station channels': 'Station channel',
     'Home channel': 'Home channels', 'Suggested channels': 'Channel split',
     'Recording library': 'Catalog', 'Anonymized': 'Anonymize',
-    'Sensor layout': 'Stored sensor layout',
+    'Sensor layout': 'Stored sensor layout', 'Jumped': 'Position jump', 'Froze': 'Freeze',
     'Origin': 'Room origin', 'Origin station': 'Room origin', 'Origin base station': 'Room origin',
 }
 for term in DEFINITIONS:
@@ -223,16 +227,21 @@ def terms(text):
 
 
 def tooltip(text):
-    return '\n\n'.join(f'{term} - {DEFINITIONS[term]}' for term in terms(text))
+    found = terms(text)
+    if text.strip().casefold() not in ('tracker', 'trackers'):
+        found = [term for term in found if term != 'Tracker']  # nearly every sentence has this word
+    return '\n\n'.join(f'{term} - {DEFINITIONS[term]}' for term in found)
 
 
-def section():
-    groups = []
+def section(markup):
+    """The words of this page only. The whole list is four times as long as a report and stays in the app."""
+    found, groups = set(terms(re.sub(r'<style>.*?</style>|<[^>]*>', ' ', markup, flags=re.S))), []
     for name, entries in GROUPS.items():
-        rows = ''.join(f'<dt>{escape(term)}</dt><dd>{escape(copy)}</dd>' for term, copy in entries.items())
-        groups.append(f'<h3>{name}</h3><dl>{rows}</dl>')
-    return ('<details id="glossary"><summary>Help &amp; glossary</summary>'
-            '<p>Use Find in this page to look up a term.</p>' + ''.join(groups) + '</details>')
+        rows = ''.join(f'<dt>{escape(term)}</dt><dd>{escape(copy)}</dd>' for term, copy in entries.items() if term in found)
+        if rows:
+            groups.append(f'<h3>{name}</h3><dl>{rows}</dl>')
+    return ('<details id="glossary"><summary>Words on this page</summary>'
+            '<p>Walkthrough explains more words under Help &amp; glossary.</p>' + ''.join(groups) + '</details>')
 
 
 # Only match report markup we generate. Preserve code, SVG, embedded data and existing titles.

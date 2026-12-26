@@ -499,7 +499,7 @@ def test_context_puts_each_tracker_beside_the_others_and_its_other_side():
     assert health.other_cell(rows, names['rfoot']) == 'Left foot: 500 milliseconds in 1 interruption'
     assert health.other_cell(rows, names['chest']) == '-'
     assert health.context_note(rows) == (
-        f"One tracker lost tracking more than the others: {names['chest']} (Possibly your chest), "
+        f"One tracker lost tracking more than the others: possibly your chest ({names['chest']}), "
         '6 seconds in 3 interruptions. Most of your other trackers lost none. Where it is worn can explain this.')
 
 
@@ -582,6 +582,38 @@ def test_a_tracker_without_tracking_or_gone_has_no_time_and_is_no_yardstick(even
     assert health.time_cell(rows[gone]) == 'Not measured'
     verdict, *_ = health.view(body, radio, replay, activity)
     assert verdict.device == gone and 'tracks' not in verdict.meaning
+
+
+def test_a_pause_of_a_tenth_of_a_second_does_not_hide_the_numbers():
+    from walkthrough import driver_log
+
+    names, body, radio, _, activity = session(layout=dict(rfoot=.53))
+    changes = [(0, name, 'tracking') for name in names.values()]
+    for away, known in ((.12, True), (2., False)):
+        states = changes + [(5, names['rfoot'], 'disconnected'), (5 + away, names['rfoot'], 'tracking')]
+        replay = dict(driver_log.breakdown([], states), recording_offset_s=0)
+        assert (health.context(body, radio, replay, activity)[names['rfoot']]['dark_s'] is not None) == known
+
+
+def test_the_jumps_are_counted_as_on_home():
+    from test_jump_verdict import row
+    from walkthrough import jumps
+
+    names, body, radio, replay, activity = session()
+    small, large = [(float(i), .06) for i in range(1, 31)], [(60. + i, .2) for i in range(25)]
+    replay['jumps'] = dict(jump_m=.05, devices={names['rfoot']: row(small + large), names['lfoot']: row([], [(9., 1.)])})
+    marks = [*jumps.events(replay), dict(kind='jump', device=names['chest'], start_s=5., end_s=5.1, distance_m=1.)]
+    activity['clips'] = [dict(start_s=0, end_s=100, severity=60, evidence=marks)]
+    assert sum(mark['device'] == names['rfoot'] for mark in marks) == 20  # the timeline marks the largest ones only
+    assert 'Your right foot jumped 55 times in the replay' in health.v.overview(
+        body, dict(replay=replay), activity, None).headline
+    rows = health.context(body, radio, replay, activity)
+    assert {key: rows[names[key]]['jumps'] for key in WORN} == dict.fromkeys(WORN, 0) | dict(rfoot=55)
+    _, _, columns, cells, _ = health.view(body, radio, replay, activity)
+    assert next(line for line in cells if line[0] == names['rfoot'])[columns.index('Position jumps')] == '55'
+    # An older report has only the marks of its timeline.
+    del replay['jumps']
+    assert health.context(body, radio, replay, activity)[names['rfoot']]['jumps'] == 20
 
 
 def test_context_without_the_numbers_says_not_measured():
@@ -716,6 +748,12 @@ def test_help_explains_the_new_words_and_leaves_ordinary_sentences_alone():
     assert 'Swap test' in glossary.terms('The swap test tells the tracker from the place.')
     for ordinary in ('Jump to the moment', 'Show on timeline', 'Check tracker placement', 'Health'):
         assert not {'Position jump', 'Tracker health', 'Other side'} & set(glossary.terms(ordinary))
+    # What a tracker is gets explained at its own label only. The word is in nearly every sentence.
+    assert not glossary.tooltip('Your left foot tracker and your waist tracker were put down.')
+    assert all(glossary.DEFINITIONS['Tracker'] in glossary.tooltip(label) for label in ('Tracker', 'Trackers'))
+    # The words of a headline lead to what they mean.
+    assert glossary.terms('Your right foot jumped by 23 cm.') == ('Position jump',)
+    assert glossary.terms('Your right foot froze for 1.8 seconds.') == ('Freeze',)
     assert all(term in glossary.GROUPS['Body measurements, maps and statistics'] for term in
                ('Tracker health', 'Stored sensor layout', 'Swap test', 'Position jump', 'Other side'))
     assert not [copy for copy in glossary.DEFINITIONS.items() if 'sister' in ' '.join(copy).lower()]

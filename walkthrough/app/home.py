@@ -8,7 +8,7 @@ from imgui_bundle import IM_COL32, imgui
 
 from walkthrough import glossary, verdicts as v
 from walkthrough.report import recording_time
-from . import theme, tips
+from . import moments, theme, tips
 
 DESTINATIONS = dict(zip(v.CARDS, ('Overview', 'Timeline', 'Base stations', 'Body', 'Wireless loss', 'Reflections')))
 # Internal route names also identify saved panel state and drawing failures.
@@ -20,9 +20,10 @@ ADVANCED = ('Radio over time', 'Sessions', 'Base station details', 'Reflections'
             'Driver events', 'Replay settings')
 HELP = 'Help & glossary'
 ROOM = {'Base stations': 'Coverage', 'Body map': 'By tracker', '3D room': '3D', 'Reflections': 'Reflections'}
-TRACKERS = {'Body': 'Placement', 'Tracker map': 'By tracker', 'Tracker health': 'Health'}
+TRACKERS = {'Body': 'Placement', 'Tracker map': 'By tracker', 'Tracker health': 'Health', 'Tracker battery': 'Battery'}
 WIRELESS = {'Wireless loss': 'This recording', 'Radio over time': 'History'}
-VIEWS = {tab: group for group in (ROOM, TRACKERS, WIRELESS) for tab in group}
+OVERVIEW = {'Overview': 'This session', 'Another version': 'Another version'}
+VIEWS = {tab: group for group in (OVERVIEW, ROOM, TRACKERS, WIRELESS) for tab in group}
 
 
 def parent(tab):
@@ -35,6 +36,7 @@ def title(tab):
     return LABELS.get(root, root)
 
 
+CARDS_H = 368  # two rows of cards
 INK = IM_COL32(245, 247, 255, 255)
 MUTED = IM_COL32(177, 191, 213, 255)
 BLUE = IM_COL32(139, 191, 255, 255)
@@ -291,12 +293,38 @@ def timeline_check(app):
     original = activity.get('pre_roll_s', 15.), activity.get('post_roll_s', 10.)
     if app.clip_roll == original:
         return check
-    count = len(data.clips(app.clip_roll)[0][2])
+    count = sum(v.worn_clip(clip) for _, _, clip, _ in data.clips(app.clip_roll)[0][2])
     return replace(check, headline=f'{count} {"clip" if count == 1 else "clips"} with your current settings.')
 
 
+def short_left(text, page):
+    """What the headline does not count, without the times, for a low window. The page has all of it."""
+    count = text.rpartition('This leaves out ')
+    return f"Time when a tracker was not worn is left out{': ' + count[2] if count[1] else '.'} See {page}." if text else ''
+
+
+def _texts(full, short, width):
+    """The lines below the headline. Where the cards would not fit below all of it, the first finding loses its details."""
+    full, short = ([line for texts in lines if (line := ' '.join(filter(None, texts)))] for lines in (full, short))
+    space = imgui.get_style().item_spacing.y
+    taken = sum(imgui.calc_text_size(line, wrap_width=width).y + space for line in full) + imgui.get_frame_height() + space
+    for line in full if imgui.get_content_region_avail().y - taken >= CARDS_H*theme.scale() else short:
+        tips.text(line)
+
+
+def _second(app, result):
+    """The button for the jump or freeze that came second, beside the one for the headline."""
+    if result.second:
+        label = 'Show the jump' if ' jumped ' in result.also.partition('. ')[0] else 'Show the freeze'
+        theme.continue_row(label, button=True)
+        if tips.button(label):
+            app.show_moment(*result.second)
+
+
 def _results(app, cards, priority, width):
+    from . import jump_pictures
     from .sessions import pending_placements, rebuild_placements
+    from . import first_look
 
     k = theme.scale()
     name = 'Demo recording' if app.result.synthetic else str(app.data.body.get('recording') or 'Recording')
@@ -313,6 +341,7 @@ def _results(app, cards, priority, width):
     theme.continue_row('Live overlay (OBS)', button=True)
     if tips.button('Live overlay (OBS)'):
         app.navigate('Live overlay')
+    first_look.newest_button(app)
     if not app.anonymize and width >= 760*k:
         theme.continue_row('Did my change help?', button=True)
         _compare(app)
@@ -325,14 +354,24 @@ def _results(app, cards, priority, width):
     headline = result.headline
     if not priority and all(card.rating == v.GOOD for card in cards.values()):
         headline = 'All six checks look good.'
-    imgui.push_font(theme.emphasis(True))
+    jump = jump_pictures.row(app.data, result) if lead == 'Tracking' and width >= 760*k else None
+    top = imgui.get_cursor_screen_pos()
+    if jump:
+        imgui.begin_group()
+        imgui.push_text_wrap_pos(imgui.get_cursor_pos_x() + width - 262*k)
+    imgui.push_font(theme.emphasis(imgui.get_content_region_avail().y >= 300*k))  # else it alone would fill the window
     tips.text(headline)
     imgui.pop_font()
+    text_width = width - 262*k if jump else width
     if lead == 'Tracking' and result.clip and result.moment is not None:
         when = recording_time(result.moment, 2).removesuffix('.00')
-        tips.text(f'At {when}, {result.device} stopped reporting a position.')
+        clock, known = moments.sentence(app, result.moment), v.identity(result) if result.kind else result.source
+        # The headline about interruptions has no time, and "That was at 21:43" has to say what. So this line always stays.
+        said = '' if result.kind else f'At {when}, {result.device} stopped reporting a position.'
+        _texts(((said, clock, result.line, known), (result.also,)), ((said, clock, result.also),), text_width)
         if tips.button('Show on timeline'):
             app.show_moment(result.device, result.moment)
+        _second(app, result)
         if result.radio and result.device in app.data.wireless_names:
             theme.continue_row('Check wireless', button=True)
             if tips.button('Check wireless'):
@@ -342,19 +381,44 @@ def _results(app, cards, priority, width):
             if tips.button('Check placement'):
                 app.show_placement(result.device)
     else:
+        known, also = v.identity(result), result.also if lead == 'Tracking' else ''
+        _texts(((known,), (also,)), ((also or known,),), text_width)
         label = title(DESTINATIONS[lead]) if lead != 'Reflections' else lead
         if tips.button('View ' + label):
             app.navigate(DESTINATIONS[lead])
-    imgui.spacing()
+        if also:
+            _second(app, result)
+        if known and result.device in app.data.body['devices']:
+            theme.continue_row('Check placement', button=True)
+            if tips.button('Check placement'):
+                app.show_placement(result.device)
+    if jump:
+        imgui.pop_text_wrap_pos()
+        imgui.end_group()
+        height = max(118*k, imgui.get_item_rect_size().y)
+        jump_pictures.path(jump, '', small=True)(imgui.get_window_draw_list(), top.x + width - 244*k, top.y, 244*k, height, k)
+        imgui.set_cursor_screen_pos((top.x, top.y + height))
+        imgui.dummy((1, 1))
+    # Clips can be left out without an interruption, such as position jumps on the floor.
+    if left := cards['Timeline'].left_out or cards['Tracking'].left_out:
+        # Two rows of cards come first. The pages behind them say it in full.
+        said = v.in_recording if cards['Tracking'].live else str
+        room = imgui.get_content_region_avail().y - imgui.calc_text_size(said(left), wrap_width=width).y >= CARDS_H*k
+        tips.text(said(left if room else short_left(left, 'Overview' if cards['Tracking'].left_out else 'Timeline')))
+    if imgui.get_content_region_avail().y >= CARDS_H*k:  # in a low window the first row of cards needs this space
+        imgui.spacing()
     return False
 
 
 def _start(app, width, gap):
+    from . import first_look
+
     k = theme.scale()
     if app.checking_recording:
         theme.heading('Checking your recording...', theme.emphasis())
         tips.text('Your results will appear here when the replay finishes.')
         imgui.spacing()
+        first_look.brief(app)
         _action(app, True, width)
         return
     imgui.push_font(theme.emphasis(True))
@@ -370,6 +434,8 @@ def _start(app, width, gap):
         tips.colored(theme.BAD, app.status)
     else:
         tips.text('Open an openhouse bug-report ZIP with your recording and room map.')
+    first_look.brief(app)
+    first_look.newest_tile(app, width)
     columns = 2 if width >= 692*k else 1
     for i in range(2):
         if i % columns:

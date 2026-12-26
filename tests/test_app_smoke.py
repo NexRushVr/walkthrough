@@ -376,7 +376,7 @@ def test_progress_cancel_before_writing(tmp_path, analysis):
     assert stages[0] == 'Opening recording'
     assert stages[stages.index('Replaying recording (normal speed)'):] == [
         'Replaying recording (normal speed)', 'Extracting tracking data', 'Analyzing body roles', 'Analyzing wireless loss',
-        'Analyzing base station coverage', 'Building 3D room', 'Checking laser planes and driver events',
+        'Checking laser planes and driver events', 'Analyzing base station coverage', 'Building 3D room',
         'Summarizing symptoms', 'Writing reports']
     assert sorted({fraction for _, fraction in seen}) == [fraction for _, fraction in seen]
     assert not out.exists() and not list(scratch.iterdir())
@@ -492,6 +492,7 @@ def test_closed_edge_views_are_removed(tmp_path, monkeypatch):
     page.write_text('<p>page</p>', encoding='utf-8')
     share.open_page(page, scratch)
     profile = Path(launched[0][1].split('=', 1)[1])
+    assert '--disable-features=msEdgeStartupBoost' in launched[0]  # else Edge can add itself to the autostart
     (profile / 'Default').mkdir()
     (profile / 'Default' / 'Preferences').write_text('{}', encoding='utf-8')
     (profile / 'lockfile').write_bytes(b'')  # what Edge keeps while the window is open

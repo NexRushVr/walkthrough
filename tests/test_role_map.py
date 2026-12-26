@@ -103,6 +103,50 @@ def test_unplaced_losses_are_counted_once(tmp_path):
     assert 'Unplaced tracking interruptions' in html
 
 
+def off_body(driver, device, *spans, gone=()):
+    """device was not worn in these times, and the interruptions with these numbers are left out."""
+    section = driver['replay']
+    for i, loss in enumerate(section['losses']):
+        loss.update(recording_s=loss['start_s'], duration_s=.5)
+        if i in gone:
+            loss['worn_s'] = 0
+    section['worn'] = {'devices': {device: dict(tracker=True, off=[dict(start_s=a, end_s=b, when='between') for a, b in spans])}}
+    return driver
+
+
+def test_time_not_worn_is_on_no_map_and_in_no_rate(tmp_path):
+    info, a, body = session(bins=300, devices=(HEAD, FOOT), roles=('head', 'left foot'))
+    a['pos'][100:200, 1, [0, 2]] = 2.  # the foot tracker lies ten seconds in a corner
+    driver = off_body(replay((FOOT, 5.), (FOOT, 12.), (FOOT, 20.05)), FOOT, (10., 20.), gone=[1])
+    data, html = build(tmp_path, info, a, body, driver)
+    assert data['not_worn'] == dict(losses=1, seconds=10.)
+    assert data['roles']['feet']['cells'] == [[4, 4, 200, 200, 0, 1]] and data['roles']['feet']['known_bins'] == 200
+    assert data['devices'][FOOT] == [[4, 4, 200, 200, 0, 1]] and data['roles']['head']['known_bins'] == 300
+    assert role_map.totals(data, 'feet')['rate'] == pytest.approx(3)  # one in twenty seconds, not in thirty
+    # Its last known position is from the corner, so nobody knows where the wearer lost it.
+    assert [row['reason'] for row in data['losses']['unplaced']] == [
+        'Its last known position is from time when it was not worn.']
+    line = 'Time when a tracker was not worn is not on this map. This leaves out 1 interruption.'
+    assert role_map.left_out(data) == line and role_map.usable(data)
+    assert f'{line} <a href="driver_log.html#worn">Show what was left out</a>' in html
+    assert 'without the time when a tracker was not worn' in html
+
+
+def test_only_interruptions_while_not_worn(tmp_path):
+    info, a, body = session(bins=300)
+    data, html = build(tmp_path, info, a, body, off_body(replay((HAND, 12.)), HAND, (10., 20.), gone=[0]))
+    assert data['losses']['total'] == 0 and 'No tracking interruptions while the trackers were worn.' in html
+    assert 'No replay tracking interruptions' not in html
+    assert role_map.summary(data) == 'Body-part map: no tracking interruptions while the trackers were worn.'
+    data, html = build(tmp_path / 'none', info, a, body, off_body(replay(), HAND, (10., 20.)))
+    assert role_map.left_out(data) == 'Time when a tracker was not worn is not on this map.'
+    assert 'No replay tracking interruptions to place' in html
+    data, html = build(tmp_path / 'worn', info, a, body, off_body(replay(), HAND))
+    assert 'not_worn' not in data and role_map.left_out(data) == '' and 'not worn' not in html
+    for odd in (None, 3, {}, dict(losses='x'), dict(losses=-1)):
+        assert role_map.left_out(dict(data, not_worn=odd)) == '' and role_map.render(dict(data, not_worn=odd)) == role_map.render(data)
+
+
 def test_untimed_losses_and_no_replay(tmp_path):
     info, a, body = session()
     data, _ = build(tmp_path, info, a, body, replay((HEAD, 2.), offset=None))

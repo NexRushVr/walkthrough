@@ -100,8 +100,11 @@ def test_late_reconnect_is_not_shutdown(run_cli, tmp_path):
     assert [(e['t'], e['kind']) for e in section['timeline'] if e['device'] == DEVICES[1]] == [
         (0, 'tracking'), (25.5, 'disconnected'), (27, 'tracking')]
     cards = verdicts.checks(*reports, activity, None, None)
-    for name in ('Tracking', 'Timeline'):
-        assert cards[name].rating == verdicts.CHECK and 'disconnected' in cards[name].headline
+    assert cards['Tracking'].rating == cards['Timeline'].rating == verdicts.CHECK
+    assert 'disconnected at 0:25' in cards['Tracking'].headline
+    assert cards['Timeline'].headline == '1 clip to review. See 0:25.'  # the moment has a mark
+    assert [(e['kind'], e['start_s'], e['duration_s']) for e in activity['clips'][0]['evidence']] == [
+        ('disconnect', 25.55, 1.5)]  # recording time, half a tenth after the replay's clock
     assert cards['Tracking'].headline in (out / 'index.html').read_text(encoding='utf-8')
 
     # A second, terminal disconnect cannot excuse the earlier one.

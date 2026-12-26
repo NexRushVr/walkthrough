@@ -4,6 +4,7 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import re
+import zipfile
 
 import pytest
 
@@ -11,8 +12,9 @@ pytest.importorskip('imgui_bundle')
 from imgui_bundle import imgui
 
 from test_app_safety import frames, press
+from test_cli import run_cli
 from walkthrough import anonymize, findings, loss_map, report, station_check as sc
-from walkthrough.app import home, main, panels, theme, tips
+from walkthrough.app import finding, home, main, panels, theme, tips
 
 SCALES = (1, 1.5, 2)
 
@@ -183,10 +185,32 @@ def test_status_line_of_the_station_check(app, monkeypatch, check, color):
         assert colors['Storage checked'] == theme.GOOD
 
 
+@pytest.mark.parametrize('check', [
+    sc.Check((sc.Station('9', sc.UNKNOWN),), sc.DISAGREE),
+    sc.Check((sc.Station('9', sc.SAME, .2, .1), sc.Station('4', sc.SAME, .1, .1)))])
+def test_the_room_card_says_what_the_station_check_found(app, check):
+    """The status line goes with the next message. Then the card was as if nobody had asked."""
+    before = finding._room(app)
+    app.station_check = check
+    after = finding._room(app)
+    assert after.headline == before.headline and not any(text == check.summary for _, text in before.notes)
+    assert after.notes == ((theme.WARN if check.problem else finding.SOFT, check.summary), *before.notes)
+
+
+def test_the_second_finding_comes_after_what_belongs_to_the_headline(app):
+    """"Its position moved away" was about the tracker of the headline, and stood below a sentence about another one."""
+    card = app.data.cards['Tracking']
+    second = 'The replay never found a position for Tracker 4, but it did track while you recorded.'
+    app.data.cards['Tracking'] = replace(card, also=second)
+    lines = finding._overview(app).lines
+    assert lines.index(card.meaning) < lines.index(second) and lines[-1] == second
+
+
 # ---- names ---------------------------------------------------------------------------------------------------
 
 def test_station_names():
-    for name, shown in (('Base ch 9', 'Base station 9'), ('Base ch 2a', 'Base station 2a'), ('Base 3', 'Base 3'),
+    for name, shown in (('Base ch 9', 'Base station 9'), ('Base ch 2a', 'Base station 2a'), ('Base K', 'Base station K'),
+                        ('Base 3', 'Base station M'),  # the third station of the list, in a copy of an older version
                         ('LHB-ABCDEF01', 'LHB-ABCDEF01'), ('Database ch 9', 'Database ch 9'),
                         ('Base ch 1 accounts for 2. Base ch 13 too.', 'Base station 1 accounts for 2. Base station 13 too.')):
         assert report.station_name(name) == shown
@@ -195,12 +219,15 @@ def test_station_names():
 
 
 def test_a_station_without_a_channel_is_not_called_by_a_number_it_does_not_have():
-    # With hidden IDs "Base 2" is only the second station of the list. "Base ch 2" is channel 2: another station.
-    loss = dict(trigger=dict(base='Base 2', contradicting='Base 2', primary='Base ch 2'), reacquired_base='Base ch 2')
-    assert findings.recovery_text(loss, True) == (
-        ' The driver announced a restart on Base 2, the contradicting base, after it disagreed with base station 2. '
-        'Tracking returned using base station 2.')
-    assert findings.recovery_text(dict(reacquired_base='Base 2'), True) == ' Tracking returned using Base 2.'
+    # With hidden IDs "Base L" is the second station without a known channel: no number, and none of A, b and c, which are
+    # the channels of 1.0 stations. "Base ch 2" is channel 2: another station.
+    # Copies of older versions hold "Base 2" for it.
+    for stored in ('Base L', 'Base 2'):
+        loss = dict(trigger=dict(base=stored, contradicting=stored, primary='Base ch 2'), reacquired_base='Base ch 2')
+        assert findings.recovery_text(loss, True) == (
+            ' The driver announced a restart on base station L, the contradicting base, after it disagreed with base station 2. '
+            'Tracking returned using base station 2.')
+        assert findings.recovery_text(dict(reacquired_base=stored), True) == ' Tracking returned using base station L.'
 
 
 OLD_NAMES = re.compile(r'\bBase ch \d|[Ss]tation on channel|\bchannel 1\b|\bLaser planes\b')
@@ -221,6 +248,119 @@ def test_saved_pages_use_one_name(result):
     assert 'Base ch 1' in json.loads((result.out / 'loss_map.json').read_bytes())['stations']
     room = (result.out / 'room3d.html').read_text(encoding='utf-8')
     assert 'Base station ${' in room and '`Ch ${' not in room
+
+
+SERIAL = 'LHB-000000{:02X}'
+
+
+@pytest.fixture
+def private(tmp_path, result, monkeypatch):
+    """The demo as a report with IDs shown stores it: serial numbers, and one saved station that was never seen."""
+    checked = panels.validated_reports
+
+    def with_serials(*args, **kwargs):
+        reports, extras = json.loads(re.sub(r'Base ch (\d+)', lambda found: SERIAL.format(int(found[1])),
+                                            json.dumps(checked(*args, **kwargs))))
+        bases, pair = reports[2]['bases'], reports[3]['pairs'][0]
+        bases[SERIAL.format(99)] = dict(bases[SERIAL.format(1)], channel=0, active_s=0., devices=[], blockers=[])
+        pair['base'] = SERIAL.format(pair['channel'])
+        clip = extras['timeline']['clips'][0]
+        clip['evidence'].append(dict(kind='rejection', device='Tracker 11', base=SERIAL.format(4), frames=30, severity=200.,
+                                     start_s=clip['start_s'], end_s=clip['start_s'] + 1))
+        reports[4]['replay']['rejections'] = dict(raw=1, parsed=1, counts_match=True, bases={SERIAL.format(9): 1}, groups=[
+            dict(device='Tracker 11', base=SERIAL.format(9), reason='unknown', count=1, runs=[dict(t=10., frames=30)])])
+        return reports, extras
+
+    monkeypatch.setattr(panels, 'validated_reports', with_serials)
+    app = main.App(tmp_path, tmp_path)
+    app.load(replace(result))
+    assert app.data and not app.error, app.status
+    return app
+
+
+def test_every_page_of_the_app_names_a_station_by_its_channel(private, drawn, monkeypatch):
+    tables, table = {}, theme.table
+    monkeypatch.setattr(theme, 'table', lambda name, columns, rows, *args: (
+        tables.update({name: (columns, rows)}), table(name, columns, rows, *args))[1])
+    monkeypatch.setattr(imgui, 'collapsing_header', lambda label, _draw=imgui.collapsing_header: (_draw(label), True)[1])
+    seen = {}
+    with frames(private) as render:
+        for tab in ('Overview', 'Timeline', 'Base stations', 'Base station details', 'Laser timing', 'Driver events'):
+            private.navigate(tab)
+            render()
+            drawn.clear()
+            render()
+            seen[tab] = [text for text in drawn if 'LHB-' in text or re.search(r'[Bb]ase station \d', text)]
+            assert not private.draw_failures
+    assert set(tables['stations'][1][0]) >= {'Base station 1', SERIAL.format(1)}
+    assert 'Serial number' in tables['stations'][0]
+    unknown, serials = SERIAL.format(99), {SERIAL.format(n) for n in (1, 4, 9, 13, 99)}
+    for tab, texts in seen.items():
+        assert any('ase station ' in text for text in texts), tab
+        # Serial numbers stand in one table only. A station without a known channel has no other name.
+        shown = {text for text in texts if 'LHB-' in text and not text.startswith(unknown)}
+        assert shown == (serials - {unknown} if tab.startswith('Base station') else set()), tab
+    assert any('Base station 9 accounts for 1 of 1 rejected-light runs.' in text for text in seen['Driver events'])
+    assert any('Tracking returned using base station ' in text for text in seen['Driver events'])
+    assert any('30 frames, Base station 4' in text for text in seen['Timeline'])
+
+
+def test_saved_pages_of_a_private_report_name_the_station_by_its_channel(run_cli, tmp_path):
+    from fixtures.make_synthetic import STATION
+    from test_diagnostics import DEVICE, TRIGGER, rejection
+
+    run, recording, _ = run_cli
+    room = json.loads(recording.with_name('roommap.json').read_bytes())
+    room['rooms'][0]['bases'][0]['origin'] = True
+    archive = tmp_path / 'session.zip'
+    with zipfile.ZipFile(archive, 'w') as z:
+        z.write(recording, 'recording/' + recording.name)
+        z.writestr('config/roommap.json', json.dumps(room))
+        z.writestr('info.txt', f'{STATION} channel 1 2.0: seen, 0.0 mm, 1 keyframes')
+        z.writestr('logs/openhouse.txt', '2025-01-04 04:00:00.000 [INFO] ' + rejection())
+    pages = {}
+    for name, options in (('private', ()), ('shared', ('--anonymize',))):
+        assert run(tmp_path / name, *options, source=archive) == 0
+        for page in (tmp_path / name).glob('*.html'):
+            text = re.sub(r'<script\b.*?</script>|<style\b.*?</style>', '', page.read_text(encoding='utf-8'), flags=re.S)
+            pages[name, page.stem] = re.sub(r'<[^>]+>', ' ', text)
+    for stem in ('index', 'driver_log', 'occlusion_map', 'role_map'):
+        private, shared = pages['private', stem], pages['shared', stem]
+        assert 'Base station 1' in private and 'Base station 1' in shared, stem
+        # The serial number stands once beside the name, where that page lists the stations.
+        assert private.count(STATION) == (stem in ('driver_log', 'occlusion_map')), stem
+        assert STATION[-4:] not in private.replace(STATION, '') and STATION[-4:] not in shared, stem
+
+
+def test_two_stations_on_one_channel_keep_apart():
+    bases = {SERIAL.format(n): dict(channel=channel) for n, channel in ((7, 2), (8, 2), (9, 0), (10, 5), (11, None))}
+    names = report.mapped_names(bases)
+    assert list(names.values()) == ['Base station 2a', 'Base station 2b', SERIAL.format(9), 'Base station 5', SERIAL.format(11)]
+    # A shared copy says the same, and a letter where the channel is not known.
+    labels = report.base_labels(bases, [row['channel'] for row in bases.values()])
+    shared = report.mapped_names({labels[key]: row for key, row in bases.items()})
+    assert list(shared.values()) == ['Base station 2a', 'Base station 2b', 'Base station K', 'Base station 5', 'Base station L']
+    assert report.mapped_names(None) == report.mapped_names([]) == {} and report.mapped_names({'X': 3}) == {'X': 'X'}
+
+
+def test_the_laser_timing_row_names_the_station_as_the_laser_timing_page_does(result):
+    """The room map can lack a station, and a replay of a few seconds names no channel. The light itself still does."""
+    from walkthrough import light_planes
+
+    body, radio, optical, planes, driver = panels.validated_reports(result.out)[0]
+    del planes['pairs'][1:]
+    planes['pairs'][0].update(base=SERIAL.format(77), channel=11)
+    page = light_planes.render(planes)
+    assert f'Base station 11 ({SERIAL.format(77)})' in page
+    known = next(iter(optical['bases'].values()))
+    for bases in ({}, {SERIAL.format(77): dict(known, channel=0)}):
+        rows = findings.summarize(body, radio, dict(optical, bases=dict(optical['bases'], **bases)), planes, driver, plain=True)
+        said, = [row.observation for row, *_ in rows if 'aser timing' in row.source]
+        assert 'Base station 11 ' in said and 'LHB-' not in said
+    # A channel that the room map knows stays, and so does the letter of a copy with hidden IDs.
+    assert report.mapped_names({SERIAL.format(7): dict(channel=2), 'Base K': dict(channel=0)}, [
+        dict(base=SERIAL.format(7), channel=3), dict(base='Base K', channel=11), dict(base=None, channel=4)]) == {
+            SERIAL.format(7): 'Base station 2', 'Base K': 'Base station K'}
 
 
 def test_guides_use_one_name():

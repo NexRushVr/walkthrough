@@ -108,7 +108,7 @@ def test_documented_app_controls():
     labels = {home.LABELS.get(tab, tab) for tab in home.PRIMARY + home.ADVANCED}
     labels.add(privacy.LABEL)
     labels.update(home.WIRELESS.values())
-    labels.update(home.TRACKERS.values())  # view buttons are drawn from this table, not from a label in the code
+    labels.update((home.TRACKERS | home.OVERVIEW).values())  # view buttons are drawn from these tables, not from a label in the code
     labels.add('Advanced')
     for source in (ROOT / 'walkthrough/app').glob('*.py'):
         controls = re.findall(r"(?:button|combo|header|Action)\(f?'([^'#]+)", source.read_text(encoding='utf-8'))

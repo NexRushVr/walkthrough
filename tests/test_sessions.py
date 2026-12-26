@@ -405,6 +405,9 @@ def test_inventory_needs_report_and_scratch_provenance(run_cli, tmp_path):
 def test_scratch_manifest_covers_full_run_and_refuses_edits(run_cli, tmp_path):
     run, source, scratch = run_cli
     archive = pack(tmp_path, source, (source.parent / 'roommap.json').read_bytes())
+    with zipfile.ZipFile(archive, 'a') as bundle:
+        for name in ('logs/openhouse.txt', 'logs/openhouse.previous.txt', 'steamvr/vrserver.previous.txt'):
+            bundle.writestr(name, 'a log line\n')
     assert run(tmp_path / 'out', '--keep-scratch', source=archive) == 0
     root, = scratch.glob('walkthrough-*')
     replay_dir, = root.glob('replay-*')
@@ -870,6 +873,90 @@ def room_pair():
     return a, b
 
 
+def test_the_comparison_names_a_station_by_its_channel():
+    a, b = room_pair()
+    b[2]['bases']['LHB-11223344']['channel'] = 5  # changed in between
+    for side in (a, b):
+        side[2]['bases']['LHB-ABCDEF01'] = dict(deepcopy(side[2]['bases'][STATION]), channel=0)
+        side[2]['bases'][STATION]['channel'] = 9
+    result = compare.analyze(a, b, roles=['left foot'])
+    assert station_rows(result) == [('Base ch 2 / Base ch 5', 'both'), ('Base ch 9', 'both'), ('Base K', 'both')]
+    page = compare.render(result)
+    for name in ('Base station 9', 'Base station 2 / Base station 5', 'Base station K'):
+        assert f'>{name}</td>' in page
+    assert 'LHB-' not in page + json.dumps(result)
+
+
+def station_rows(result):
+    return [(base['base'], base['side']) for base in result['pairs'][0]['bases']]
+
+
+def more_stations(side, **channels):
+    """Saved stations under serials ending in the given letters. None: the log names it, the room map lacks it."""
+    for end, channel in channels.items():
+        if channel is None:
+            side[4]['replay']['timeline'].append(dict(device='first', kind='rejection', base=f'LHB-FFFFFF{end}'))
+        else:
+            side[2]['bases'][f'LHB-FFFFFF{end}'] = dict(deepcopy(side[2]['bases'][STATION]), channel=channel)
+
+
+def test_the_comparison_tells_stations_without_a_channel_apart():
+    a, b = synthetic('first', 'one'), synthetic('second', 'two')
+    more_stations(a, AA=0, AB=0, AC=7, AD=0, AE=None)
+    more_stations(b, AA=0, AB=0, AC=0, AD=6, AE=None, BA=0, BB=7, BC=3)
+    more_stations(a, CA=0, CC=3)
+    result = compare.analyze(a, b, roles=['left foot'])
+    rows = dict(zip((s or t for s, t in compare.base_pairs(a, b)), station_rows(result)))
+    assert len(rows) == 11 and len(set(rows.values())) == 11
+    assert rows.pop(STATION) == ('Base ch 1', 'both')
+    assert {key[-2:]: row for key, row in rows.items()} == {
+        # The letters of recording A. AD had its channel in B only, so L is followed by N.
+        'AA': ('Base K', 'both'), 'AB': ('Base L', 'both'), 'AD': ('Base ch 6', 'both'), 'AE': ('Base O', 'both'),
+        # BB took over channel 7 from AC. Both are in the room map of B.
+        'AC': ('Base ch 7a', 'both'), 'BB': ('Base ch 7b', 'B'),
+        # Two stations of one recording each. The page says which recording, so each keeps the name it has there.
+        'CC': ('Base ch 3', 'A'), 'BC': ('Base ch 3', 'B'),
+        # B calls BA "Base N" too, but there it follows AC, which has no channel in B.
+        'CA': ('Base N', 'A'), 'BA': ('Base N', 'B')}
+    page = compare.render(result)
+    assert all(f'>Base station {name}</td>' in page for name in ('K', 'L', 'N', 'O', '6', '7a', '7b', '3'))
+    # In a report with hidden IDs a station that only the log names has its letter already.
+    a[4]['replay']['timeline'][-1]['base'] = 'Base R'
+    assert compare.own_labels(a)['Base R'] == 'Base R'
+    a[4]['replay']['timeline'][-1]['base'] = 'Base K'
+    assert compare.own_labels(a)['Base K'] == 'Base O'
+
+    # BA is "Base M" in B, but that is AC here.
+    a, b = synthetic('first', 'one'), synthetic('second', 'two')
+    more_stations(a, AA=0, AB=0, AC=0)
+    more_stations(b, AB=0, AC=0, BA=0)
+    assert station_rows(compare.analyze(a, b, roles=['left foot'])) == [
+        ('Base ch 1', 'both'), ('Base L', 'both'), ('Base M', 'both'), ('Base K', 'A'), ('Base N', 'B')]
+
+
+def test_a_comparison_calls_a_station_what_its_report_calls_it_with_hidden_ids(run_cli, tmp_path):
+    """The labels of the page, of compare.json and of the MCP answer mean the same stations as every other page."""
+    from test_origin import zip_with_logs
+
+    run, recording, _ = run_cli
+    zip_with_logs(recording, tmp_path / 'session.zip', origin_seen=False)
+    folders = [tmp_path / name for name in ('private', 'shared')]
+    assert run(folders[0], source=tmp_path / 'session.zip') == 0
+    assert run(folders[1], '--anonymize', source=tmp_path / 'session.zip') == 0
+    private, shared = map(inventory.report_set, folders)
+    place = lambda side: {tuple(row['base_xyz_m']): station for station, row in side[2]['bases'].items()}
+    hidden = {station: place(shared)[xyz] for xyz, station in place(private).items()}
+    assert sorted(hidden.values()) == ['Base K', 'Base ch 1']
+    # A report of an older version called the same station "Base 2". Shared again, it is "Base K" there too.
+    older = json.loads(json.dumps(shared).replace('Base K', 'Base 2'))
+    hidden['Base 2'] = 'Base K'
+    for side in (private, shared, older):
+        device = list(side[0]['devices'])[0]
+        result = compare.analyze(side, side, [f'A:{device}=B:{device}'])
+        for (s, t), row in zip(compare.base_pairs(side, side), result['pairs'][0]['bases'], strict=True):
+            assert row['base'] == hidden.get(s or t, s or t)
+
+
 def hide_ids(side):
     side[0].pop('inputs')
     side[0]['anonymized'] = True
@@ -1211,7 +1298,7 @@ def test_shared_channel_bases_keep_distinct_anonymous_labels():
 
     labels = anonymize.base_labels(['LHB-00000000', 'LHB-1A2B3C4D', 'LHB-11223344', 'LHB-12345678'], [1, 2, 2, None])
     assert labels == {'LHB-00000000': 'Base ch 1', 'LHB-1A2B3C4D': 'Base ch 2a', 'LHB-11223344': 'Base ch 2b',
-                      'LHB-12345678': 'Base 4'}
+                      'LHB-12345678': 'Base K'}
     assert len(set(labels.values())) == 4
 
 

@@ -13,7 +13,8 @@ import threading
 import traceback
 
 
-VERSION = '0.2.0b12'
+VERSION = '0.2.0b13'
+NOT_YET = 'Not comparable yet'
 FATAL = ('Walkthrough hit a problem and has to close. Details were saved to the Walkthrough folder '
          'in your local app data.')
 UNSAVED = 'Walkthrough hit a problem and has to close. Details could NOT be saved.'
@@ -41,6 +42,7 @@ MESSAGES = {
     'share': 'Could not save the share bundle. Check the destination folder.',
     'clip': 'Could not save the clip.',
     'stations': 'Could not check the base stations. Check the recording and room map.',
+    'versions': 'Could not compare the two versions. Check the recording and room map.',
     'sessions': 'Could not read the catalog or compare the reports.',
     'radio': 'Could not update radio history.',
     'watch': 'Radio watch stopped unexpectedly.',

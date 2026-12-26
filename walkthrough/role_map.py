@@ -6,11 +6,12 @@ from pathlib import Path
 
 import numpy as np
 
+from . import wear
 from .body_roles import known_poses, placement
 from .light_planes import LH2_REQUIRED
 from .loss_map import CELL
 from .occlusion_map import radio_impaired
-from .report import fmt, groups, load, map_svg, recording_time, table, write_report
+from .report import fmt, groups, load, map_svg, recording_time, station_marker, station_names, table, write_report
 
 TITLE = 'Where each body part spent time'
 ROLES = ('head', 'hands', 'hips', 'feet', 'other')
@@ -29,7 +30,7 @@ def role_group(label):
     return GROUPS.get(words[-1].lower(), 'other') if words else 'other'
 
 
-def _place(loss, offset, info, valid, a, device_role):
+def _place(loss, offset, info, valid, worn, a, device_role):
     """Return (role, bin, cell) for a loss start, or a reason why it has no place in the room."""
     device, start = loss.get('device'), loss.get('start_s')
     if offset is None or not isinstance(start, (int, float)) or not math.isfinite(offset + start):
@@ -48,12 +49,19 @@ def _place(loss, offset, info, valid, a, device_role):
     if not len(known):
         return 'No known position before the loss.'
     j = int(known[-1])
+    if not worn[j, i]:
+        return 'Its last known position is from time when it was not worn.'
     cell = np.floor(a['pos'][j, i, [0, 2]] / CELL).astype(int)
     return device_role[device], j, (int(cell[0]), int(cell[1]))
 
 
 def analyze(info, a, body, driver):
     valid = known_poses(a)
+    section = driver.get('replay') or {}
+    # A tracker on the floor shows no body part. Neither its time nor its interruptions belong on the map.
+    worn, times = valid.copy(), np.arange(len(valid)) * info['bin_s']
+    for i, device in enumerate(info['devices']):
+        worn[:, i] &= wear.worn_at(section, device, times)
     seen = a['seen']
     step = info['bin_s']
     devices = info['devices']
@@ -71,7 +79,7 @@ def analyze(info, a, body, driver):
         role = device_role[device] = role_group(label)
         group = roles[role]
         group['devices'][device] = label
-        keep = valid[:, i]
+        keep = worn[:, i]
         group['known_bins'] += int(keep.sum())
         group['body_roles_pose_s'] = round(group['body_roles_pose_s'] + ((row.get('evidence') or {}).get('pose_s') or 0.), 3)
         if not keep.any():
@@ -86,11 +94,11 @@ def analyze(info, a, body, driver):
             total = cells[role].setdefault(key, [0, 0, 0, 0])
             for column, value in enumerate(values):
                 total[column] += int(value)
-    section = driver.get('replay') or {}
     offset = section.get('recording_offset_s')
     placed, unplaced = [], []
-    for loss in section.get('losses') or []:
-        where = _place(loss, offset, info, valid, a, device_role)
+    losses = wear.counted(section)
+    for loss in losses:
+        where = _place(loss, offset, info, valid, worn, a, device_role)
         if isinstance(where, str):
             unplaced.append({'device': loss.get('device'), 'start_s': loss.get('start_s'), 'reason': where})
             continue
@@ -101,13 +109,15 @@ def analyze(info, a, body, driver):
                        'last_known_s': round((j + .5) * step, 3), 'cell': list(key)})
     for role in ROLES:
         roles[role]['cells'] = [[*key, *values] for key, values in sorted(cells[role].items())]
-    return {'recording': info['recording'], 'cell_m': CELL, 'bin_s': step, 'min_bases': MIN_BASES,
+    gone, seconds = len(wear.interruptions(section)) - len(losses), float((valid & ~worn).sum() * step)
+    return {**({'not_worn': {'losses': gone, 'seconds': round(seconds, 1)}} if gone or seconds else {}),
+            'recording': info['recording'], 'cell_m': CELL, 'bin_s': step, 'min_bases': MIN_BASES,
             'min_rate_s': MIN_RATE_S, 'base_count': len(info['stations']),
             'coverage_measured': bool(light.any()),
             'stations': dict(zip(info['stations'], np.asarray(a['base_pos'], float).reshape(-1, 3).tolist())),
             'roles': roles,
             'devices': {d: [[*k, *v] for k, v in sorted(grid.items())] for d, grid in by_device.items()},
-            'losses': {'total': len(section.get('losses') or []), 'placed': placed, 'unplaced': unplaced}}
+            'losses': {'total': len(losses), 'placed': placed, 'unplaced': unplaced}}
 
 
 def rate(starts, seconds, minimum):
@@ -203,15 +213,33 @@ def totals(data, role):
 
 
 def reconcile(data):
-    """The loss-start check: placed in cells + unplaced = the replay losses in driver_log.json."""
+    """The loss-start check: placed in cells + unplaced = the replay losses that count in driver_log.json."""
     losses = data['losses']
     in_cells = sum(totals(data, role)['starts'] for role in ROLES)
     unplaced = len(losses['unplaced'])
     return in_cells, unplaced, losses['total'], in_cells == len(losses['placed']) and in_cells + unplaced == losses['total']
 
 
+def _gone(data):
+    """How many interruptions are not on the map, as the tracker was not worn. None when no time is missing."""
+    row = data.get('not_worn')
+    count = row.get('losses') if isinstance(row, dict) else None
+    return count if type(count) is int and count >= 0 else None
+
+
+def left_out(data):
+    """What this map leaves out, in one line. Empty when it leaves nothing out."""
+    gone = _gone(data)
+    if gone is None:
+        return ''
+    more = f' This leaves out {gone} interruption{"" if gone == 1 else "s"}.' if gone else ''
+    return 'Time when a tracker was not worn is not on this map.' + more
+
+
 def summary(data):
     in_cells, unplaced, total, ok = reconcile(data)
+    if not total and _gone(data):
+        return 'Body-part map: no tracking interruptions while the trackers were worn.'
     if not total:
         return 'Body-part map: no replay tracking interruptions to place.'
     text = f'Body-part map: {in_cells} of {total} replay tracking interruptions placed by last known position'
@@ -238,7 +266,7 @@ def checks(data):
                      f'{fmt(t["known_s"], 1)} s. {verdict}')
     in_cells, unplaced, total, ok = reconcile(data)
     lines.append(f'Tracking interruptions: {in_cells} placed in cells + {unplaced} unplaced = {in_cells + unplaced}; '
-                 f'driver_log.json lists {total} replay tracking interruption{"" if total == 1 else "s"}. '
+                 f'driver_log.json counts {total} replay tracking interruption{"" if total == 1 else "s"}. '
                  + ('Matches.' if ok else '<strong>Does not match.</strong>'))
     return lines
 
@@ -455,10 +483,10 @@ def spot_maps(data, markers):
     return ''.join(parts) + '</section>' + SELECTOR
 
 
-def render(data, *, short_stations=True):
+def render(data, *, short_stations=True, names=None):
     if not usable(data):
         return '<p>Tracker map unavailable. The saved positions or interruption records are incomplete.</p>'
-    markers = [(p[0], p[2], s[-4:] if short_stations else s) for s, p in data['stations'].items()]
+    markers = [(p[0], p[2], station_marker(s, names, short_stations)) for s, p in data['stations'].items()]
     notes = []
     if not data['coverage_measured']:
         notes.append(f'<p>Coverage was not measured: no recorded light. {LH2_REQUIRED}</p>')
@@ -467,7 +495,10 @@ def render(data, *, short_stations=True):
                      'than two bases, so every visited cell shows weak coverage.</p>')
     losses = data['losses']
     if not losses['total']:
-        notes.append('<p>No replay tracking interruptions to place on the map.</p>')
+        notes.append('<p>No tracking interruptions while the trackers were worn.</p>' if _gone(data) else
+                     '<p>No replay tracking interruptions to place on the map.</p>')
+    if off := left_out(data):
+        notes.append(f'<p>{off} <a href="driver_log.html#worn">Show what was left out</a></p>')
     unplaced = [(row['device'] or '-', recording_time(row['start_s'], 3), row['reason'].replace('before the loss', 'before the tracking interruption'))
                 for row in losses['unplaced']]
     placed = [(row['device'], ROLE_TITLES.get(row['role'], row['role']), recording_time(row['recording_s'], 3),
@@ -487,7 +518,8 @@ def render(data, *, short_stations=True):
     return (''.join(notes) + selector
             + '<details><summary>Expert · Body parts in the room and totals check</summary>'
             + f'<p>Each square is a {data["cell_m"]:g} m floor cell in the room frame of Wireless details, seen from '
-            f'above. Dwell counts {step:g} s bins with a known position, the fresh poses that Body roles uses. '
+            f'above. Dwell counts {step:g} s bins with a known position, the fresh poses that Body roles uses'
+            f'{", without the time when a tracker was not worn" if off else ""}. '
             f'Weak coverage counts those bins with fewer than {data["min_bases"]} base stations contributing a seen '
             'sweep, that is two or more sensors lit as on Base-station coverage. A device with no recorded light, '
             'or a bin with too few usable motion samples, has no coverage measurement. Tracking interruptions from the '
@@ -515,4 +547,4 @@ def run(cache, out):
     body = json.loads((out / 'body_roles.json').read_bytes())
     driver = json.loads((out / 'driver_log.json').read_bytes())
     data = analyze(info, arrays, body, driver)
-    return write_report(out, 'role_map', TITLE, data, render(data))
+    return write_report(out, 'role_map', TITLE, data, render(data, names=station_names(info['stations'], info['channels'])))

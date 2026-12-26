@@ -30,6 +30,7 @@ LOG_ADVICE = ('The live log covers the whole session, not only the recording. Th
               'those times: where you were, where the receivers were and what else was switched on.')
 
 SOURCE = 'Wireless, whole recording'
+SOURCE_WORN = 'Wireless, while it was worn'
 ADVICE = ('Check the radio link first. If this device uses a dongle, move the dongle closer and into clear view '
           'on a USB extension cable, away from the PC, USB 3 devices and Wi-Fi routers. '
           "If it uses the headset's own radio, switch off Bluetooth and Wi-Fi devices you do not need. "
@@ -105,8 +106,18 @@ def silence(got, gone, meta, step):
     return moved, np.where(empty & (moved == 0), full, moved)
 
 
-def measure(info, received, missing, states):
-    """One row per wireless device that tracked: missing motion samples before it left tracking and otherwise."""
+def _worn(count, step, off):
+    """Which bins of the recording lie in time that counts. off: [(start, end)] in recording seconds."""
+    middle, keep = (np.arange(count) + .5) * step, np.ones(count, bool)
+    for start, end in off:
+        keep &= (middle < start) | (middle >= end)
+    return keep
+
+
+def measure(info, received, missing, states, off=None):
+    """One row per wireless device that tracked: missing motion samples before it left tracking and otherwise.
+    off: device -> [(start, end)] in recording seconds, when it was not worn. Nothing from then counts, and the row
+    says so (worn_only)."""
     start, step = info.get('capture_start'), info.get('bin_s')
     if not _number(start) or not _number(step) or step <= 0:
         return []
@@ -123,20 +134,25 @@ def measure(info, received, missing, states):
         live = max(0, int((first - start) / step) + 1)
         before = np.zeros(len(got), bool)
         after_gap = 0
-        times = [t for t in times if int((t - start) / step) < len(got)]  # nothing was recorded around later ones
+        spans = (off or {}).get(device) or ()
+        worn = _worn(len(got), step, spans)
+        times = [t for t in times if int((t - start) / step) < len(got)  # nothing was recorded around later ones
+                 and not any(a <= t - start <= b for a, b in spans)]
         for t in times:
             end = int((t - start) / step)
-            window = slice(max(live, end - width), max(live, end + 1))
+            window = np.arange(max(live, end - width), max(live, end + 1))
+            window = window[worn[window]]
             before[window] = True
             expected = int(got[window].sum() + silent[window].sum())
             after_gap += expected > 0 and 100 * int(silent[window].sum()) >= EVENT_GAP_PCT * expected
-        rest = ~before
+        rest = ~before & worn
         rest[:live] = False
         lost, expected = int(silent[before].sum()), int(got[before].sum() + silent[before].sum())
         rest_lost, rest_expected = int(gone[rest].sum()), int(got[rest].sum() + gone[rest].sum())
         rows.append(dict(device=device, events=len(times), events_after_gap=int(after_gap),
                          before_pct=_pct(lost, expected), rest_pct=_pct(rest_lost, rest_expected),
-                         missing_pct=_pct(lost + rest_lost, expected + rest_expected)))
+                         missing_pct=_pct(lost + rest_lost, expected + rest_expected),
+                         **(dict(worn_only=True) if spans else {})))
     return rows
 
 
@@ -169,6 +185,11 @@ def fired(section):
     return [device for device, row in rows(section).items() if follows(row)]
 
 
+def while_worn(row):
+    """Whether the numbers of this row leave out time when the device was not worn."""
+    return isinstance(row, dict) and row.get('worn_only') is True
+
+
 def names(devices):
     devices = list(devices)
     return ' and '.join(filter(None, (', '.join(devices[:-1]), devices[-1]))) if devices else ''
@@ -182,22 +203,25 @@ def shares(row):
 def pattern(row, subject='it'):
     before, rest = shares(row)
     return (f"In the half second before {subject} started coasting or lost tracking ({row['events']} times), "
-            f"{before} of its motion samples were missing. In the rest of the recording, {rest} were missing.")
+            f"{before} of its motion samples were missing. In the rest of the "
+            f"{'time it was worn' if while_worn(row) else 'recording'}, {rest} were missing.")
 
 
-def measured(row):
+def measured(row, subject=None):
     """What was counted for a device below the rule, or nothing. It may show the pattern weakly, so no claim."""
     events, after_gap = (row.get('events'), row.get('events_after_gap')) if isinstance(row, dict) else (0, 0)
     if type(events) is not int or type(after_gap) is not int or not 0 <= after_gap <= events or not events:
         return ''
+    subject, then = subject or row['device'], ' while it was worn' if while_worn(row) else ''
     if events == 1:
-        return f"{row['device']} left tracking once, {'' if after_gap else 'not '}right after missing radio data."
-    return (f"{row['device']} left tracking {events} times, "
+        return f"{subject} left tracking once{then}, {'' if after_gap else 'not '}right after missing radio data."
+    return (f"{subject} left tracking {events} times{then}, "
             f"{f'{after_gap} of them' if after_gap else 'never'} right after missing radio data.")
 
 
-def loss_motion(info, received, missing, origin, losses):
-    """Motion samples around each replay loss: the share missing just before it and how many arrived during it."""
+def loss_motion(info, received, missing, origin, losses, off=None):
+    """Motion samples around each replay loss: the share missing just before it and how many arrived during it.
+    off: as for measure(). A device that lay there may have been switched off."""
     start, step = info.get('capture_start'), info.get('bin_s')
     if not _number(start) or not _number(origin) or not _number(step) or step <= 0:
         return
@@ -209,8 +233,10 @@ def loss_motion(info, received, missing, origin, losses):
         if meta is None or not _wireless(meta) or not _number(loss.get('start_s')):
             continue
         i = info['devices'].index(loss['device'])
+        worn = _worn(len(received), step, (off or {}).get(loss['device']) or ())
         end = int((offset + loss['start_s']) / step)
-        window = slice(max(0, end - width), max(0, end + 1))
+        window = np.arange(max(0, end - width), min(len(received), max(0, end + 1)))
+        window = window[worn[window]]
         got, gone = (np.asarray(a)[:, i].astype(np.int64) for a in (received, missing))
         gone, got = int(silence(got, gone, meta, step)[1][window].sum()), int(got[window].sum())
         loss['motion_before_pct'] = _pct(gone, gone + got)
@@ -220,9 +246,9 @@ def loss_motion(info, received, missing, origin, losses):
         # Complete bins only, as for the recorded sweeps of the same loss.
         first = max(0, math.ceil((offset + loss['start_s']) / step))
         last = min(len(received), math.floor((offset + loss['end_s']) / step))
-        if first < last:
-            loss['motion_received'] = int(received[first:last, i].sum())
-            loss['motion_expected'] = int(round(rate * (last - first) * step))
+        if first < last and (count := int(worn[first:last].sum())):
+            loss['motion_received'] = int(received[first:last, i][worn[first:last]].sum())
+            loss['motion_expected'] = int(round(rate * count * step))
 
 
 def starved(loss):
@@ -249,8 +275,9 @@ def loss_note(loss, when=''):
     when: the time of the loss, for a text about more than one."""
     if starved(loss):
         only = f'At {when}, only' if when else 'Only'
+        part = 'the part of it when it was worn' if _number(loss.get('worn_s')) else 'this interval'
         return (f" {only} {loss['motion_received']:,} of about {loss['motion_expected']:,} motion samples arrived "
-                'in this interval. Radio data was missing too, or the device was switched off. '
+                f'in {part}. Radio data was missing too, or the device was switched off. '
                 'Blocked light alone does not explain it.')
     if gap_before(loss):
         return f" {loss['motion_before_pct']:.0f}% of motion samples were missing in the half second before it."

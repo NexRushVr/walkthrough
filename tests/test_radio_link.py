@@ -345,7 +345,7 @@ def test_a_live_log_loss_of_a_device_that_fired_gets_radio_advice():
                                   (1., STEADY, 'tracking'), (9., STEADY, 'lost'), (9.5, STEADY, 'tracking')]])
     row = summary(section, current=live)[1]
     assert (row.source, row.device, row.test) == ('Live log +0:05.00', TRACKER, radio_link.ADVICE)
-    assert row.observation == 'Tracking stopped and returned after 2 seconds.'
+    assert row.observation == 'Tracking stopped and returned after 2 seconds. This may be outside the recorded minutes.'
     live['losses'] = live['losses'][1:]
     other = next(row for row in summary(section, current=live) if row.source.startswith('Live log'))
     assert other.device == STEADY and other.test.startswith('Repeat the same motion facing another way')

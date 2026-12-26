@@ -10,7 +10,7 @@ import zipfile
 
 import numpy as np
 
-from . import extract, replay, report, saved
+from . import battery, extract, jumps, replay, report, saved
 
 
 FILES = saved.ANALYSIS_FILES
@@ -25,6 +25,7 @@ class Analysis:
     pending: tuple | None = None
     identity: str | None = None
     anonymize: bool = False
+    tool_hash: str = ''
 
     def verify(self, cancel):
         if self.identity:
@@ -74,6 +75,32 @@ def _restore(root, identity, scratch, inputs, recording_hash, cancel):
     return result, cache
 
 
+def _completed(cache, recording, result, stage, cancel):
+    """Add what an older version did not save yet: battery reports from the recording, jumps from the saved replay.
+    So no new replay is needed. Returns the path that an analysis is saved by, None when nothing was missing."""
+    with np.load(cache, allow_pickle=False) as arrays:
+        missing = {'battery', 'jumps'} - set(arrays.files)
+        start = json.loads(str(arrays['info']))['capture_start']
+    if not missing:
+        return None
+    found = {}
+    if 'battery' in missing:
+        stage('Reading battery reports', .55)
+        found['battery'] = battery.read(recording, start, cancel).devices
+    if 'jumps' in missing:
+        stage('Looking for jumps', .55)
+        watch = jumps.Watch()
+        # This checks every row as well, so saving need not read the replay a second time.
+        extract.read_poses(result.trace, start, [], 0, cancel=cancel, checked=result.checked_trace, watch=watch)
+        found['jumps'] = watch.result(start)
+    # Added to the verified private copy. Packing all of a long analysis again takes seconds that no Cancel can end.
+    with zipfile.ZipFile(cache, 'a', zipfile.ZIP_DEFLATED) as file:
+        for name, value in found.items():
+            with file.open(f'{name}.npy', 'w') as member:
+                np.lib.format.write_array(member, np.asarray(json.dumps(value)), allow_pickle=False)
+    return cache.replace(cache.with_name('cache.npz'))
+
+
 def _check_decoded(cache, recording_hash):
     info, _ = report.load(cache)
     if info['inputs']['recording']['sha256'] != recording_hash:
@@ -109,7 +136,8 @@ def analyze(source, scratch, tool, stage, cancel, room, *, anonymize=False, reme
         raise replay.InputError(replay.INPUT_CHANGED)
     inputs = replace(inputs, room_hash=room_hash, archive_hash=archive_hash, recording_signature=signature)
     tool_hash = extract.sha256(tool, cancel)
-    identity = saved.replay_key(recording_hash, room_hash, tool, tool_hash, replay.FULL_OPTIONS, anonymize)
+    identity = saved.replay_key(recording_hash, room_hash, tool, tool_hash, replay.FULL_OPTIONS, anonymize,
+                                inputs.model_scale)
     pending = None
     if reuse:
         root = cache_root or saved.location()
@@ -134,8 +162,12 @@ def analyze(source, scratch, tool, stage, cancel, room, *, anonymize=False, reme
                     _check_decoded(cache, recording_hash)
                 saved.verify_replay(identity, inputs, tool, replay.FULL_OPTIONS, anonymize, cancel)
                 pending = root, identity
+            elif need_arrays and (completed := _completed(cache, inputs.recording, result, stage, cancel)):
+                cache = completed
+                saved.verify_replay(identity, inputs, tool, replay.FULL_OPTIONS, anonymize, cancel)
+                pending = root, identity
             if hit:
-                return Analysis(_noted(inputs, cache), tool, result, cache, pending, identity, anonymize)
+                return Analysis(_noted(inputs, cache), tool, result, cache, pending, identity, anonymize, tool_hash)
 
     room_digest = hashlib.sha256()
     cut = []  # found by the scan, and said later, once, by whoever shows the result
@@ -159,4 +191,4 @@ def analyze(source, scratch, tool, stage, cancel, room, *, anonymize=False, reme
     saved.verify_replay(identity, inputs, tool, replay.FULL_OPTIONS, anonymize, cancel)
     if reuse:
         pending = root, identity
-    return Analysis(_noted(inputs, cache), tool, result, cache, pending, identity, anonymize)
+    return Analysis(_noted(inputs, cache), tool, result, cache, pending, identity, anonymize, tool_hash)

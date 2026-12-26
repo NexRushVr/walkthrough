@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import stat
 
-from . import extract, inventory, replay, report, safe_tree
+from . import extract, inventory, model_scale, replay, report, safe_tree
 from .app.safety import _private_directory
 
 
@@ -66,9 +66,13 @@ def key(*parts):
     return hashlib.sha256(data.encode()).hexdigest()
 
 
-def replay_key(recording, room, tool, executable, options, anonymize):
-    return key(recording, room, executable, vars(replay.lhtool_build(tool)),
-               replay.SESSION_OPTIONS, options, anonymize)
+def replay_key(recording, room, tool, executable, options, anonymize, scales=None):
+    build = replay.lhtool_build(tool)
+    # A replay without size corrections keeps the name it always had, and so do these three: a further field would hide
+    # every analysis that an older version saved. The hash of the tool tells two builds apart in any case.
+    corrected = [model_scale.digests(scales)] if scales else []
+    return key(recording, room, executable, dict(version=build.version, commit=build.commit, dirty=build.dirty),
+               replay.SESSION_OPTIONS, options, anonymize, *corrected)
 
 
 def verify_replay(identity, inputs, tool, options, anonymize, cancel=None):
@@ -78,7 +82,7 @@ def verify_replay(identity, inputs, tool, options, anonymize, cancel=None):
         if inputs.recording_signature and replay.file_signature(inputs.recording.stat()) != inputs.recording_signature:
             raise replay.InputError(replay.INPUT_CHANGED)
         current = replay_key(extract.sha256(inputs.recording, cancel), extract.sha256(inputs.room, cancel),
-                             tool, extract.sha256(tool, cancel), options, anonymize)
+                             tool, extract.sha256(tool, cancel), options, anonymize, inputs.model_scale)
     except OSError as error:
         raise replay.InputError(replay.INPUT_CHANGED) from error
     if current != identity:

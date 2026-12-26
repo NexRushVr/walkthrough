@@ -1,6 +1,7 @@
 """Guess body roles from the recording cache."""
 import argparse
 from html import escape
+import json
 from pathlib import Path
 
 import numpy as np
@@ -10,6 +11,8 @@ from .report import angle, deg, fmt, good_poses, load, lower_priority, pct, quat
 
 TITLE = 'Where each device was worn'
 NOT_WORN = 'static / not worn'
+NO_POSITION = 'No position in the replay'
+ON_BODY = .8  # with less of its known positions from the time it was worn, the guess is made from that time alone
 ROLES = {'head', 'chest', 'waist', *(side + part for side in ('', 'left ', 'right ')
                                    for part in ('hand', 'foot', 'knee', 'elbow'))}
 
@@ -23,6 +26,12 @@ def placement(value):
 def not_worn(row):
     """Switched on but lying still, by the classifier's own label. A confirmed placement overrules that guess."""
     return isinstance(row, dict) and not row.get('confirmed_role') and row.get('guess') == NOT_WORN
+
+
+def no_position(row):
+    """Whether the replay never knew where this device was."""
+    found = row.get('evidence') if isinstance(row, dict) else None
+    return isinstance(found, dict) and found.get('pose_s') == 0
 
 
 def places(role):
@@ -326,16 +335,19 @@ def analyze(info, a):
 
 def placements(data):
     """Report every duplicate, keeping confirmed assignments distinct from guesses."""
+    from . import body_names
+
     labels = {}
     groups = {}
     for device, item in data['devices'].items():
         confirmed = item.get('confirmed_role')
         role = placement(confirmed or item.get('guess'))
         if role == 'unknown':
-            labels[device] = 'Placement unknown'
+            labels[device] = NO_POSITION if no_position(item) else 'Placement unknown'
             continue
-        labels[device] = f'Confirmed {role}' if confirmed else f'Possibly your {role}'
-        groups.setdefault(role, []).append(device)
+        labels[device] = f'Confirmed {role}' if confirmed else body_names.label(item) or body_names.possibly(role)
+        if not item.get('not_received'):  # the second tracker of a pair is worn beside the first
+            groups.setdefault(role, []).append(device)
     warnings = []
     for role, devices in groups.items():
         if len(devices) > places(role):
@@ -346,6 +358,8 @@ def placements(data):
 
 
 def render(data):
+    from . import body_names
+
     rows = []
     interpretations = []
     for d, item in data['devices'].items():
@@ -367,6 +381,7 @@ def render(data):
     labels, conflicts = placements(data)
     warnings = ''.join(f'<p><strong>{escape(w)}</strong></p>' for w in conflicts)
     return ('<section><h2>Check tracker placement</h2>' + warnings + note
+            + (f'<p>{escape(legend, quote=False)}</p>' if (legend := body_names.legend(data)) else '')
             + '<p>Guesses come from movement. Placement confidence is a matching score, '
             'not the chance that a guess is correct.</p>'
             + table(['Device', 'Body placement'], labels.items(), 'role')
@@ -389,9 +404,63 @@ def render(data):
 
 
 def _health(data):
-    from . import health
+    from . import battery, health
 
-    return health.section(data)
+    return health.section(data) + battery.section(data)
+
+
+def settle(cache, out, section):
+    """Bring this page in line with when each tracker was worn. Only the driver events tell that, and they come later.
+
+    A tracker that turned about its joint was worn, however still it was. Where it lay before says nothing about
+    its place on the body: a chest tracker on the floor looks like a foot. A spare that was at rest all the time was
+    not worn, however far its position jumped. The battery needs the time off the body too."""
+    from . import battery, body_names, wear
+
+    path = Path(out) / 'body_roles.json'
+    unseen = wear.not_received(section)
+    if not unseen and (not isinstance(section, dict) or not isinstance(section.get('worn'), dict)):
+        return path
+    data, changed, again = json.loads(path.read_bytes()), bool(unseen), []
+    for device in unseen & data['devices'].keys():
+        data['devices'][device]['not_received'] = True
+    for device, row in data['devices'].items():
+        worn = wear.wore(section, device)
+        if row.get('confirmed_role') or body_names.part(row):
+            continue
+        if worn and (not_worn(row) or wear.worn_pose_seconds(section, device) < ON_BODY * row['evidence']['pose_s']):
+            again.append(device)
+        elif worn is False and not not_worn(row):
+            row.update(guess=NOT_WORN, confidence=1.)
+            changed = True
+    if again:
+        info, arrays = load(cache, 'pos', 'quat', 'kind', 'motion', 'base_pos')
+        fresh = analyze(info, _on_body(info, arrays, section))['devices']
+        for device in again:
+            row, new = data['devices'][device], fresh[device]
+            row.pop('paired_side_evidence', None)
+            row.update({key: new[key] for key in ('guess', 'confidence', 'thirds', 'alternatives', 'paired_side_evidence')
+                        if key in new}, evidence=dict(new['evidence'], pose_s=row['evidence']['pose_s']))
+            if not_worn(row):
+                row.update(guess='unknown', confidence=.15)
+        changed = True
+    block = data.get('battery')
+    if block and any(wear.spans(section, device) for device in block['devices']):
+        data['battery'], changed = battery.measure(cache, section), True
+    return write_report(Path(out), 'body_roles', TITLE, data, render(data), replace=True) if changed else path
+
+
+def _on_body(info, a, section):
+    """The same arrays without what each device measured while it was not worn."""
+    from . import wear
+
+    kind, motion = a['kind'].copy(), a['motion'].copy()
+    for i, device in enumerate(info['devices']):
+        for start, end, when in wear.spans(section, device):
+            if when != wear.WHOLE:
+                part = slice(round(start / info['bin_s']), round(end / info['bin_s']))
+                kind[part, i] = motion[part, i] = 0
+    return dict(a, kind=kind, motion=motion)
 
 
 def main(*, priority=lower_priority):
@@ -406,16 +475,26 @@ def main(*, priority=lower_priority):
 def run(cache, out, *, entries=None):
     info, arrays = load(cache, 'pos', 'quat', 'kind', 'motion', 'base_pos')
     data = analyze(info, arrays)
+    from . import body_names
+
+    still = [device for device, row in data['devices'].items() if row['guess'] == NOT_WORN]
+    facts = body_names.recognize(info, arrays, still)
     if entries:
         from .catalog import apply_roles
 
         apply_roles(data, entries)
+    body_names.store(data['devices'], facts)
     from . import health
 
     # Each tracker's stored sensor layout against the others of its model. An analysis saved without sensor
     # positions has no block, and neither has a report made before this check: both read as not measured.
     if (block := health.measure(cache)) is not None:
         data['health'] = block
+    from . import battery
+
+    # Charge, charging and drain per device. An analysis saved before battery reports were read has no block.
+    if (block := battery.measure(cache)) is not None:
+        data['battery'] = block
     return write_report(Path(out), 'body_roles', TITLE, data, render(data))
 
 

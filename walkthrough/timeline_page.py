@@ -3,9 +3,10 @@
 from html import escape
 from itertools import groupby
 
+from .jump_verdict import cm
 from .report import recording_time as clock, station_name, table
 from .timeline import CLASSES
-from .verdicts import seconds
+from .verdicts import seconds, worn_clip
 
 TITLE = 'Timeline'
 COLORS = dict(zip(CLASSES, ('var(--line)', 'var(--lit)', 'var(--blue)', 'var(--block)', 'var(--visited)')))
@@ -38,32 +39,46 @@ def summary(data):
     unit = 'clip' if len(clips) == 1 else 'clips'
     count = data.get('unplaced_problems', 0)
     unplaced = f' {count} problem event{"s" if count != 1 else ""} could not be placed in time.' if count else ''
+    off = sum(not worn_clip(clip) for clip in clips)
+    off = f' {off} of them {"is" if off == 1 else "are"} from time when the tracker was not worn.' if off else ''
     return (f'{data["quiet_pct"]:.0f}% of this session was quiet. '
-            f'{len(clips)} suggested {unit}, total {clip_times(0, total)[1]}.{unplaced}')
+            f'{len(clips)} suggested {unit}, total {clip_times(0, total)[1]}.{off}{unplaced}')
 
 
-def evidence(row):
+def weight(event):
+    """What to name first of the marks in one clip. One from time when the tracker was not worn comes last."""
+    return not event.get('not_worn'), event['severity']
+
+
+def evidence(row, names=None):
+    """names: report.station_names() of a private report, which stores serials."""
     kind = row['kind']
     if kind == 'loss':
         kind = 'tracking interruption'
         duration = row.get('duration_s')
         detail = seconds(duration) if row['recovered'] and duration is not None else 'recovery time unknown'
+    elif kind == 'disconnect':
+        kind = 'disconnected'
+        detail = f"no tracking for {seconds(row['duration_s'])}" if row.get('duration_s') is not None else 'did not come back'
     elif kind == 'jump':
-        detail = f'{row["distance_m"]:.2f} m'
+        detail = cm(row['distance_m'])
+    elif kind == 'freeze':
+        detail = seconds(row['duration_s'])
     elif kind == 'sample gap':
         kind = 'missing motion samples'
         detail = f'{row["missing"]} of {row["expected"]} missing'
     elif kind == 'rejection':
-        detail = f'{row["frames"]} frames, {station_name(str(row["base"]))}'
+        detail = f'{row["frames"]} frames, {station_name(str(row["base"]), names)}'
     elif kind == 'split activity':
         detail = (f'Base station {row["channel"]}, {row["doubled"]}/{row["sweeps"]} doubled sweeps '
                   f'in minute {row["minute"] + 1}')
     else:
         detail = f'{row["severity"]:.2f} times fast threshold'
-    return f'{row["device"]} at {clock(row["start_s"], 2)}, {kind} ({detail})'
+    worn = ', not worn' if row.get('not_worn') else ''
+    return f'{row["device"]} at {clock(row["start_s"], 2)}, {kind} ({detail}{worn})'
 
 
-def _bands(data, *, markers=False):
+def _bands(data, *, markers=False, names=None):
     duration = data['duration_s'] or 1
     scale = 1000 / duration
     parts = ['<div class="tracks"><span>Recording time</span><div class="ticks">']
@@ -73,7 +88,7 @@ def _bands(data, *, markers=False):
         for row in clip['evidence']:
             left = 100 * row['start_s'] / duration
             width = 100 * (row['end_s'] - row['start_s']) / duration
-            title = escape(evidence(row))
+            title = escape(evidence(row, names))
             parts.append(f'<a href="#clip-{number}" aria-label="{title}" title="{title}" '
                          f'style="left:{left:.4f}%;width:{width:.4f}%"></a>')
     parts.append('</div>')
@@ -104,29 +119,29 @@ def _bands(data, *, markers=False):
     return ''.join(parts) + '</div>'
 
 
-def _clips(data, clips, first):
+def _clips(data, clips, first, names=None):
     parts = []
     for number, clip in enumerate(clips, first):
         start, end = clip['start_s'], clip['end_s']
         first_time, last_time = clip_times(start, end)
-        rows = sorted(clip['evidence'], key=lambda e: -e['severity'])
+        rows = sorted(clip['evidence'], key=weight, reverse=True)
         command = (f'python -m walkthrough trim report.zip --clip {number} --pre-roll {data["pre_roll_s"]} '
                    f'--post-roll {data["post_roll_s"]} --out clip-{number}.zip')
         parts.append(f'<article id="clip-{number}"><h3 title="{start:.3f} to {end:.3f} s">#{number} &nbsp; {first_time} to {last_time}</h3>'
-                     f'<p>{escape(evidence(rows[0]))}</p>')
-        parts.extend(f'<p>{escape(evidence(row))}</p>' for row in rows[1:] if row['kind'] == 'loss')
+                     f'<p>{escape(evidence(rows[0], names))}</p>')
+        parts.extend(f'<p>{escape(evidence(row, names))}</p>' for row in rows[1:] if row['kind'] in ('loss', 'disconnect'))
         parts.append('<details><summary>Expert · Trim this clip</summary>'
                      '<p>Run this in the folder with pyproject.toml. Replace report.zip with your original file.</p>'
                      f'<code>{escape(command)}</code></details>')
-        other = [row for row in rows[1:] if row['kind'] != 'loss']
+        other = [row for row in rows[1:] if row['kind'] not in ('loss', 'disconnect')]
         if other:
-            items = ''.join(f'<li>{escape(evidence(e))}</li>' for e in other)
+            items = ''.join(f'<li>{escape(evidence(e, names))}</li>' for e in other)
             parts.append(f'<details><summary>{len(other)} more markers</summary><ul>{items}</ul></details>')
         parts.append('</article>')
     return ''.join(parts) or '<p>None found.</p>'
 
 
-def render(data):
+def render(data, names=None):
     key = ' '.join(f'<span class="key" style="background:{color}"></span> {level}'
                    for level, color in COLORS.items())
     shares = table(['Device', *(x.title() + ' %' for x in CLASSES)],
@@ -148,9 +163,9 @@ overflow-wrap:anywhere;background:var(--bg);padding:10px}}a{{color:var(--blue)}}
 </style><p><strong>{summary(data)}</strong> <a href="#suggestions">Problems</a> &middot;
 <a href="#fast">Fast movement</a> &middot; <a href="#quiet">Skip quiet stretches</a></p>
 <section id="suggestions"><h2>Suggested problem clips</h2>
-{_bands(data, markers=True)}
+{_bands(data, markers=True, names=names)}
 <p>Select an orange marker to see its clip. Only timed problems appear here.{unplaced_note(data)}</p>
-{_clips(data, data['clips'], 1)}
+{_clips(data, data['clips'], 1, names)}
 <details><summary>Details · How to trim and verify a clip</summary>
 <p>Ranked by strongest evidence. Overlapping windows include {data['pre_roll_s']:g} s before
 and {data['post_roll_s']:g} s after events where available. Replace <b>report.zip</b> with the original input.
@@ -165,6 +180,6 @@ on a pair flagged by Laser timing.</p>
 <details><summary>Time in each class</summary>{shares}</details></section>
 <section id="fast"><h2>Fast movement</h2><p>Highlights are ranked separately and can overlap problem clips.</p>
 <details><summary>Fastest one-second windows</summary>{fastest}</details>
-{_clips(data, data['highlights'], len(data['clips']) + 1)}</section>
+{_clips(data, data['highlights'], len(data['clips']) + 1, names)}</section>
 <section id="quiet"><h2>Longest quiet stretches</h2><p>All measured devices were still,
 allowing light headset motion, and no timed problem evidence fell in them.</p>{quiet}</section>"""

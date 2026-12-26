@@ -47,6 +47,21 @@ def layouts(body, odd=None, result=health.DIFFERS):
         for name in pucks})
 
 
+def table_rows(cells, columns):
+    """The header and the rows of a drawn table. What does not fit a small window follows below, after the first column."""
+    starts = [i for i, text in enumerate(cells) if text == columns[0]] + [len(cells)]
+    assert not starts[0]
+    rows, done = [], 1
+    for start, end in zip(starts, starts[1:]):
+        width = 1
+        while done < len(columns) and cells[start + width] == columns[done]:
+            width, done = width + 1, done + 1
+        part = [cells[i:i + width] for i in range(start, end, width)]
+        assert not rows or [row[0] for row in part] == [row[0] for row in rows]
+        rows = [a + b[1:] for a, b in zip(rows, part, strict=True)] if rows else part
+    return rows
+
+
 def loaded(tmp_path, demo, monkeypatch, change):
     """The demo report as if its placement data held what change makes of it."""
     original = panels.validated_reports
@@ -64,7 +79,7 @@ def loaded(tmp_path, demo, monkeypatch, change):
 
 
 def test_health_is_a_view_of_trackers_and_not_a_sidebar_row():
-    assert list(home.TRACKERS.items()) == [('Body', 'Placement'), ('Tracker map', 'By tracker'), ('Tracker health', 'Health')]
+    assert list(home.TRACKERS.items())[:3] == [('Body', 'Placement'), ('Tracker map', 'By tracker'), ('Tracker health', 'Health')]
     assert 'Tracker health' not in home.PRIMARY + home.ADVANCED and 'Tracker health' in panels.TABS
     assert home.current('Tracker health') == 'Body' and home.title('Tracker health') == 'Trackers'
     assert len(home.PRIMARY) == 8 and len(home.ADVANCED) == 7
@@ -119,13 +134,14 @@ def test_a_unit_that_differs_is_shown_with_the_swap_test(tmp_path, demo, texts, 
     assert shown.index('Check') < shown.index(headline) < shown.index(f'What to try - {health.SWAP}')
     assert 'Differs from the others (0.53 mm)' in shown and shown.count('In line (0.20 mm)') == 7
     assert 'Problem' not in shown
-    table = shown[shown.index(health.UNIT) + 1:shown.index(health.CONTEXT) - 1]
+    columns = ['Tracker', 'Worn on', 'Stored sensor layout', 'Time without tracking', 'Position jumps',
+               'Missing motion samples', 'Failed radio exchanges', 'Other side']
+    table = table_rows(shown[shown.index(health.UNIT) + 1:shown.index(health.CONTEXT) - 1], columns)
     assert shown[shown.index(health.CONTEXT) - 1].startswith('Typical for your 8 worn trackers: time without tracking none, ')
-    assert table[:8] == ['Tracker', 'Worn on', 'Stored sensor layout', 'Time without tracking', 'Position jumps',
-                         'Missing motion samples', 'Failed radio exchanges', 'Other side']
-    assert table[8:12] == [FOOT, 'Confirmed right foot', 'Differs from the others (0.53 mm)',
-                           '4 seconds in 1 interruption']  # the unit that differs comes first
-    assert table[15] == 'Left foot: none' and len(table) == 8 * 9
+    assert table[0] == columns
+    assert table[1][:4] == [FOOT, 'Confirmed right foot', 'Differs from the others (0.53 mm)',
+                            '4 seconds in 1 interruption']  # the unit that differs comes first
+    assert table[1][7] == 'Left foot: none' and [len(row) for row in table] == [8] * 9
     assert not [text for text in shown if anonymize.SERIAL.search(text)]
 
 
@@ -142,7 +158,7 @@ def test_the_trackers_card_and_the_details_row_lead_to_health(tmp_path, demo, te
     assert (card.rating, card.headline, found.rating, found.headline) == ('Check', headline) * 2
     assert found.lines == ('It stores a different sensor layout. Tracker health shows the numbers and a test to try.',
                            'No duplicate placements found.') and not found.notes
-    assert [action.label for action in found.actions] == ['See tracker health', 'Review placements']
+    assert [action.label for action in found.actions] == ['See tracker health', 'Review placements', 'See battery']
     with frames(app, details=False) as render:
         app.navigate('Body')
         render()
@@ -257,7 +273,7 @@ def test_placements_that_need_a_check_come_before_the_layout(tmp_path, demo, tex
     assert found.headline == 'Trackers 10 and 11 are assigned to right foot.'
     assert [text for _, text in found.notes] == [
         'Your right foot tracker differs from your other trackers of the same model.']
-    assert [action.label for action in found.actions] == ['Review placements', 'See tracker health']
+    assert [action.label for action in found.actions] == ['Review placements', 'See tracker health', 'See battery']
 
 
 def test_healthy_layouts_add_no_note_to_the_trackers_card(tmp_path, demo, texts, monkeypatch):

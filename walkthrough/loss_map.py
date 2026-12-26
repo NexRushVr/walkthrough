@@ -13,7 +13,8 @@ import numpy as np
 from .body_roles import frame
 from . import radio_link
 from .gaps import LINK_STOCK, LINK_WIRED, motion_measured
-from .report import angle, deg, fmt, groups, load, lower_priority, map_svg, pct, recording_time, table, wrap, write_report
+from .report import (angle, deg, fmt, groups, load, lower_priority, map_svg, pct, recording_time, station_marker, station_names, table,
+                     wrap, write_report)
 from .radio_log import DEVICE, LOG_INTERVAL, RESET_DONGLE, dongle_mapping, parse_driver_log, parse_logs
 from .recording import inflated
 from .replay import interruptible
@@ -317,7 +318,7 @@ def analyze(info, a, reference=None, receivers=None, diagnostics=None, later=Non
             'motion_signal': 'missing_motion_samples', 'doorman_signal': 'failed_radio_exchanges'}
     if info.get('demo_route'):
         data['position_note'] = 'The demo maps wireless data along the simulated route, including the replay gap.'
-    for i, (d, meta) in enumerate(zip(info['devices'], info['metadata'])):
+    for i, (d, meta) in interruptible(enumerate(zip(info['devices'], info['metadata'])), 1):
         if not any(link != 'wired' for link, _, _ in meta['endpoints']):
             continue
         r, m, long = (a[k][:, i] for k in ('received', 'missing', 'unplaced'))
@@ -566,11 +567,11 @@ DEVICE_LINKS = """
 """
 
 
-def render(data, *, short_stations=True):
+def render(data, *, short_stations=True, names=None):
     lead = most_missing(data)
     summary = []
     parts = []
-    markers = [(p[0], p[2], s[-4:] if short_stations else s) for s, p in data['stations'].items()]
+    markers = [(p[0], p[2], station_marker(s, names, short_stations)) for s, p in data['stations'].items()]
     for d, row in data['devices'].items():
         if not row.get('motion_measured', True):
             summary.append((d, row['receiver'] or '-', f'{row["received"]:,}', '-', 'Not measured',
@@ -691,7 +692,7 @@ def run(cache, out, driver_log=None, *, reference=None, receiver_log=None, live_
     radio_link.add_log_motion(data, info, live_log, previous_log)
     data['driver_sidecar'] = Path(driver_log).name if driver_log else None
     data['receiver_log'] = Path(receiver_log).name if receiver_log else None
-    return write_report(Path(out), 'loss_map', TITLE, data, render(data))
+    return write_report(Path(out), 'loss_map', TITLE, data, render(data, names=station_names(info['stations'], info['channels'])))
 
 
 if __name__ == '__main__':

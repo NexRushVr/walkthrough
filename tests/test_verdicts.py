@@ -250,3 +250,19 @@ def test_only_a_normal_switch_off_is_ignored():
     assert v.lasting_disconnects(section, 90) and v.lasting_disconnects(section, None)
     back = section_of((0, 'A', 'tracking'), (57, 'A', 'disconnected'), (58, 'A', 'tracking'))
     assert v.lasting_disconnects(back, 60)
+
+
+def test_the_longest_disconnect_leads_with_its_length():
+    """A replay has pauses of a tenth of a second that the worn driver never had. One of those must not hide a real one."""
+    section = section_of((0, 'A', 'tracking'), (0, 'B', 'tracking'), (10, 'A', 'disconnected'), (10.12, 'A', 'tracking'),
+                         (20, 'B', 'disconnected'), (20.3, 'B', 'disconnected'), (24.7, 'B', 'tracking'))
+    result = v.tracking(section, None, dict(duration_s=60))
+    assert result.device == 'B' and result.headline == 'B disconnected at 0:20 and had no tracking for 4.7 seconds.'
+    assert dict(result.facts)['Time without tracking'] == '4.7 seconds'
+    assert [event['device'] for event in v.stayed_away(section, 60)] == ['B', 'B']
+    short = section_of((0, 'A', 'tracking'), (10, 'A', 'disconnected'), (10.12, 'A', 'tracking'))
+    assert v.tracking(short, None, dict(duration_s=60)).headline == 'A disconnected at 0:10 and had no tracking for 120 milliseconds.'
+    assert v.lasting_disconnects(short, 60) and not v.stayed_away(short, 60)
+    for_good = section_of((0, 'A', 'tracking'), (0, 'B', 'tracking'), (10, 'B', 'disconnected'), (30, 'B', 'tracking'),
+                          (40, 'A', 'disconnected'))
+    assert v.tracking(for_good, None, dict(duration_s=60)).headline == 'A disconnected at 0:40 and did not come back.'

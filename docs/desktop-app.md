@@ -13,12 +13,24 @@ For Python 3.10 or 3.11, replace `-3.12` in both commands with your version. Pyt
 
 1. Choose **Home > Open recording** for your zip. **Try the demo**, at the top of **Home**, needs no headset or replay tool.
 2. After replay, read the main finding at the top of **Home**. The opening buttons get smaller so you can see your results.
-3. Choose a card to see one answer, one picture and one next step. Open **More detail** for every measurement and setting.
+3. Choose a card to see one answer, one picture and one next step. **Overview** also says what to try. Open **More detail** for every measurement and setting.
 4. Choose **Overview > More detail > Open full report** to see all the pages. The app needs OpenGL 3.3 and uses Microsoft Edge to open reports and create optional PNGs.
 
 ![The Overview page for the demo. Your right foot lost tracking for 4 seconds, with the foot marked on a figure](images/app-overview.png)
 
 *Built-in demo.*
+
+**A first look within seconds.** A bug report also holds the log that openhouse wrote while you played. When you open a recording, Walkthrough reads that log first. **Overview** then shows which device lost tracking or was disconnected, and when. This works without `lhtool.exe` and while SteamVR is still open, for example between two songs. The answer is marked **First look**, and the full report replaces it when it is ready. With a long recording or a busy PC, the first answer can come before Walkthrough has read all of it. It then says that it can still change, and the whole answer follows. If the full check cannot run yet, the first look stays. Exit SteamVR or add the tool, then choose **Run the full check**.
+
+![First look on Overview. Tracker 11 lost tracking 3 times while you recorded, the longest for 12 seconds](images/app-first-look.png)
+
+*Made-up example.*
+
+The log knows when tracking was lost, not why. It has nothing about jumps, weak light or wireless problems, and it names a tracker by its ID, because body parts need the full check. A replay is a new calculation, so it can find short interruptions that the log does not have. For a recording without a zip, Walkthrough uses the `recording-....driver.jsonl.gz` file beside it. A clip has no first look.
+
+**Your newest recording** on **Home** names the last recording that openhouse saved in `Documents\openhouse reports`, and when. Walkthrough opens it only when you click it.
+
+![Home has a button that says Your newest recording, saved at 21:43](images/app-newest.png)
 
 To pick a tool, go to **Advanced > Replay settings > Choose replay tool...** and select `apps\lhtool.exe`. Walkthrough remembers it in `%LOCALAPPDATA%\Walkthrough\settings.json`. To go back to automatic selection, choose **Search for lhtool automatically**.
 
@@ -31,13 +43,27 @@ Two more things in **Replay settings**:
 
 If a recording came without its own room map, Walkthrough uses your current one and says so on **Overview**. If you still have the map from that day, choose **Choose the original room map** there to replay with it.
 
+**Which moment was that?** For a recording made on this PC, Walkthrough shows the time of day beside the main interruption on **Home**, **Overview** and **Timeline**: *at 21:43:12, about 3 minutes before you saved*. To go the other way, choose **Find a clock time...** on **Timeline** and type a time, for example from your stream or video. The time comes from the name that openhouse gave the file. Walkthrough shows it only when it can check it: the file still has its name and its original date, this PC has the same time zone, nothing is missing at the start or the end, and the clocks did not change between winter and summer time near it. A downloaded, extracted or renamed recording has no time of day. For the last minutes, open the bug-report zip that openhouse saved with them, not the recording alone. It is not shown while **Hide device IDs and locations** is on, and this time is not written to a report. An ordinary report can hold other clock times, a shared copy holds none.
+
+**Do you want to ask somebody about it?** Choose **Copy answer** on **Overview** and paste it in a chat. It is five plain lines: the rating and what happened, when in the recording, which body part, what to try, and your Walkthrough version. It names no device, file, person or time of day, and it is the same text with device IDs shown or hidden.
+
 **Room map** has a **Room origin** section under **More detail**. openhouse measures every position in your room from one base station, the origin. It is the station the room was first learned from, not a setting. The section names that station by its channel, says whether this recording saw it, whether the replay and your session used a saved room or made a new one, and how many saved rooms your room map holds. When something is worth checking, for example the origin was not seen or openhouse made a new room beside a saved one, it says so there, on the Room map card and on **Overview**, with what to do next. A field reads "Can't tell" when the recording and its logs do not say. The station table marks the origin in its **Role** column. **What is the origin?** in the same section explains why openhouse lists the origin with 0.0 mm and 1 keyframe: these are fixed values, not measurements. Walkthrough names Reset room only where it can help, for example when you no longer use the origin station and your floor or play space is wrong. Save a bug report in openhouse first (**Save last 5 minutes**): it keeps a copy of your room map. Reset room forgets every saved room and picks a new origin, and you may have to set up your play space and any headset calibration again.
+
+**Which station is which?** **Base station 9** is the one on channel 9, on every page. Under **Room map > More detail**, the table **Station counts and obstructions** lists the serial number of each. A station without a known channel keeps its serial number as its name, or has a letter such as **Base station K** when device IDs are hidden. That is a saved station that this recording did not see, a 1.0 station, or any station on **Room map** when the recording is only a few seconds long.
 
 **Did a base station get bumped?** Open your own recording and choose **Room map > Did a station move?**. It checks whether a base station was bumped or remounted since the room map was saved. It replays up to 10 minutes of the recording once more without the map, then lists each station that moved about 1.5 cm or turned about 1.5 degrees or more. It needs at least three stations that your trackers saw while you moved around. With exactly three, it can see that one station does not fit the other two, from about 3 cm or 3 degrees, but not which of them moved: it says so and names no station as moved. Record with more stations on to find out. With four or more, it names a station as moved only when more than half of the stations still agree with each other; otherwise it says that the stations disagree. If most of your stations moved together, it names the ones that stayed. The origin of the saved room is marked, and when this recording did not see that station, the check says that it could not be checked.
 
-You will not see the button in the demo, or while **Hide device IDs and locations** is on. The check needs lhtool 1.0.3 or newer: if Walkthrough asks for it, extract a newer openhouse release. Under **More detail** the same check is the button **Check for moved stations**, and **Check again** once it has run.
+You will not see the button in the demo, or while **Hide device IDs and locations** is on. The check needs lhtool 1.0.3 or newer: if Walkthrough asks for it, extract a newer openhouse release. The answer stays on the **Room map** card, also when the check could not tell. Under **More detail** the same check is the button **Check for moved stations**, and **Check again** once it has run.
+
+**Would another openhouse version have tracked this session better?** Open your own recording and choose **Overview > More detail > Another version**, then **Choose the other lhtool.exe**. Walkthrough replays the recording with your replay tool and with that one. It says whether the other version did better, worse or about the same. **Show on timeline** opens the longest moment that differs, and **More detail** lists the others. When it cannot be sure, it says why: a close result can be settled with **Repeat both replays**, and one made of only a few moments needs another recording. Your choice under **Replay settings** stays as it is. See [Try another openhouse version](recordings-and-replay.md#try-another-openhouse-version) for what this can and cannot show.
+
+![Another version says that openhouse 9.9.0 did better: 43 seconds less without tracking, with two bars per body part](images/app-another-version.png)
+
+*Made-up example with version numbers that do not exist.*
 
 **Trackers > More detail > Health** shows whether one tracker differs from your others, and how to test whether the trouble is the tracker or where you wear it. With four or more VIVE Tracker 3.0 it compares the sensor layout stored in each. Other models are not judged yet. Time without tracking, jumps and radio are listed beside it as context, because they depend on the body part. See [Is one tracker different from the rest?](diagnostics.md#is-one-tracker-different-from-the-rest)
+
+**Trackers > More detail > Battery** shows how full each tracker and controller was and when it was charging. In a recording of about 20 minutes or longer it also shows how fast each one drained and how long it would run on. It tells you when a tracker you wore stopped charging, for example because its power pack switched off. See [Did my batteries last?](diagnostics.md#did-my-batteries-last)
 
 ## Start it from the Start menu
 

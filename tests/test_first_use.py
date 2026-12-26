@@ -116,7 +116,7 @@ def test_placement_follows_finding(app, demo, monkeypatch, source):
     monkeypatch.setattr(app, 'open_report', opened.append)
     with screen(app, (1280, 720), 1.5) as render:
         app.navigate('Timeline')
-        press(render, 'Focus clip #2')
+        press(render, 'Focus clip #3')  # the second one is the jump of the same foot
         other = app.focus_device
         assert other != target
         if source == 'Details':

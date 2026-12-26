@@ -404,7 +404,7 @@ def test_report_keeps_the_facts_and_a_shared_one_hides_rooms_and_stations(run_cl
     shared = tmp_path / 'shared'
     assert run(shared, '--anonymize', source=archive) == 0
     hidden = json.loads((shared / 'driver_log.json').read_bytes())['room_origin']
-    assert hidden['replay']['base'] == hidden['session']['base'] == 'Base 2'
+    assert hidden['replay']['base'] == hidden['session']['base'] == 'Base K'
     assert {**hidden, 'replay': None, 'session': None} == {**private, 'replay': None, 'session': None}
     index = (tmp_path / 'private' / 'index.html').read_text(encoding='utf-8')
     assert 'The origin base station of this room (LHB-ABCDEF01) was not seen in this recording.' in room_rows(index)
@@ -415,7 +415,7 @@ def test_report_keeps_the_facts_and_a_shared_one_hides_rooms_and_stations(run_cl
     assert '<section id="origin">' in page and 'Room origin</h2>' in page and 'Never in this session' in page
     assert page.count('LHB-ABCDEF01) was not seen') == 1 and 'forgets every saved room' in page
     check_links(tmp_path / 'private')
-    assert 'The origin base station of this room (Base 2) was not seen in this recording.' in (
+    assert 'The origin base station of this room (base station K) was not seen in this recording.' in (
         shared / 'index.html').read_text(encoding='utf-8')
     assert 'was not seen in this recording' in (shared / 'driver_log.html').read_text(encoding='utf-8')
     check_files(shared)
@@ -897,8 +897,8 @@ def test_the_origin_has_the_name_that_every_page_uses():
     assert 'lists the origin (base station 9) with one keyframe' in driver_log.render(dict(lists, recording='capture'))
     row, = origin_findings(lists)
     assert row.observation.startswith('Base station 9 is the origin base station of this room.')
-    # A station without a known channel keeps its label: "Base 2" is a place in a list, not channel 2.
-    assert room_origin.spoken('Base 2') == 'Base 2' and room_origin.spoken('LHB-ABCDEF01') == 'LHB-ABCDEF01'
+    # A station without a known channel has a letter: "Base 2" was a place in a list, not channel 2.
+    assert room_origin.spoken('Base L') == room_origin.spoken('Base 2') == 'base station L' and room_origin.spoken('LHB-ABCDEF01') == 'LHB-ABCDEF01'
 
 
 def test_the_origin_row_is_never_fine_when_the_origin_was_not_seen():

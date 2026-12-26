@@ -69,10 +69,14 @@ def figure(marks, callouts=(), notes=()):
     """Marks map a placement to a symbol. Callouts name a placement and its tracker beside the body."""
     def draw_figure(draw, x, y, w, h, k):
         frame(draw, x, y, w, h, k)
-        size = min(h - 40*k, w*1.3)
         sides = {-1 if role.startswith('left') else 1 for role, *_ in callouts}
         # Make room for a label that only needs one side.
-        cx, top = x + w*(.5 - .08*sum(sides)), y + (h-size)/2
+        cx, size = x + w*(.5 - .08*sum(sides)), min(h - 40*k, w*1.3)
+        for role, title, *_ in callouts:  # a taller figure is a wider one: a label still has to fit beside it
+            beside = (cx-x if role.startswith('left') else x+w-cx) - 14*k
+            beside -= home._width(title.rpartition(' your ')[2], imgui.get_font())
+            size = max(.6*size, min(size, beside/.27))
+        top = y + (h-size)/2
 
         def at(a, b):
             return cx + a*size, top + b*size
@@ -98,15 +102,24 @@ def figure(marks, callouts=(), notes=()):
         draw.add_rect_filled(at(-.067, .07), at(.067, .104), DEEP, .012*size)
         for role, kind in marks.items():
             mark(draw, *at(*JOINTS[role]), kind, k, 9 if kind == 'guess' else 11)
+        big = all(home._width(title, theme.emphasis()) <= (x+w-cx if not role.startswith('left') else cx-x) - .27*size - 14*k
+                  for role, title, *_ in callouts)  # one size for all of them
         for role, title, device, color in callouts:
             side = -1 if role.startswith('left') else 1
             a, b = at(*JOINTS[role])
             edge = cx + side*.27*size
             room = (x+w-edge if side > 0 else edge-x) - 14*k
-            line = min(max(b - 30*k, y + 14*k), y + h - 66*k)
-            draw.add_polyline([(a + side*15*k, b), (edge - side*16*k, b), (edge - side*4*k, line + 30*k)], color, 0, 2*k)
+            above = ''
+            if ' your ' in title and home._width(title, imgui.get_font()) > room:  # Possibly your / left elbow
+                above, _, title = title.partition(' your ')
+            line = min(max(b - 30*k, y + (38 if above else 14)*k), y + h - 66*k)
+            points = [(a + side*15*k, b), (edge - side*16*k, b), (edge - side*4*k, line + 30*k)]
+            if side*(points[1][0] - points[0][0]) <= 0:  # a hand is so far out that the line would run back
+                del points[1]
+            draw.add_polyline(points, color, 0, 2*k)
             anchor = 0 if side > 0 else 1
-            big = home._width(title, theme.emphasis()) <= room
+            if above:
+                label(draw, edge, line - 24*k, f'{above} your', anchor=anchor, width=room)
             label(draw, edge, line - (4 if big else 0)*k, title, big=big, anchor=anchor, width=room)
             label(draw, edge, line + 25*k, device, color, anchor=anchor, width=room, end=True)
         for i, (text, color) in enumerate(notes):
@@ -168,7 +181,8 @@ def strip(duration, events, note):
     def draw_strip(draw, x, y, w, h, k):
         frame(draw, x, y, w, h, k)
         left, right, a = x + 26*k, x + w - 26*k, y + h/2 - 24*k
-        label(draw, (left+right)/2, y + h/2 - 78*k, note, big=True, anchor=.5, width=right-left)
+        big = home._width(note, theme.emphasis()) <= right-left
+        label(draw, (left+right)/2, y + h/2 - 78*k, note, big=big, anchor=.5, width=right-left)
         draw.add_rect_filled((left, a), (right, a+48*k), IM_COL32(52, 78, 116, 255), 6*k)
         for start, end, lost in events:
             p = left + (right-left) * min(1, max(0, start/duration))
@@ -221,15 +235,18 @@ def plan(stations, *, lead=None, color=AMBER, cone=None, points=(), notes=()):
         for p in points:
             draw.add_circle_filled(at(p), 3.4*k, AMBER)
         tiles = []
-        for name, p in sorted(stations, key=lambda row: row[0] != lead):
+        for name, p in sorted(stations, key=lambda row: (row[0] != '', row[0] != lead)):
             a, b = at(p)
             ink = color if name == lead else home.MUTED
-            half = max(13*k, home._width(name, imgui.get_font())/2 + 6*k)
-            while any(abs(a-c) < half+other and abs(b-d) < 27*k for c, d, other in tiles):
-                b += 4*k  # Stations can share a corner. Keep both numbers readable.
-            tiles.append((a, b, half))
-            draw.add_rect_filled((a-half, b-13*k), (a+half, b+13*k), NAVY, 6*k)
-            draw.add_rect((a-half, b-13*k), (a+half, b+13*k), ink, 6*k, thickness=(2.4 if name == lead else 1.4)*k)
+            half, high = (max(13*k, home._width(name, imgui.get_font())/2 + 6*k), 13*k) if name else (6*k, 6*k)
+            a, b = min(max(a, left + half), left + pw - half), min(max(b, top + high), top + ph - high)
+            if name:  # Stations can share a corner. Keep both numbers readable, and on the map.
+                rows = sorted((top + high + i*4*k for i in range(int((ph - 2*high) / (4*k)) + 1)), key=lambda row: abs(row - b))
+                b = next((row for row in (b, *rows) if not any(abs(a-c) < half+other and abs(row-d) < 27*k
+                                                               for c, d, other in tiles)), b)
+                tiles.append((a, b, half))
+            draw.add_rect_filled((a-half, b-high), (a+half, b+high), NAVY, high*.46)
+            draw.add_rect((a-half, b-high), (a+half, b+high), ink, high*.46, thickness=(2.4 if name == lead else 1.4)*k)
             label(draw, a, b - imgui.get_font_size()/2, name, ink if name == lead else home.INK, anchor=.5)
         if cone and source:
             mark(draw, *at(cone), 'warn', k, 9)

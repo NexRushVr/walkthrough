@@ -1,5 +1,6 @@
 """Shared cache, geometry and self-contained HTML report helpers."""
 from html import escape
+from itertools import count
 import ctypes
 import hashlib
 import json
@@ -242,17 +243,84 @@ def fmt(x, places=2):
     return '—' if x is None else f'{x:,.{places}f}'
 
 
-def station_name(text):
-    """Name base stations by channel as people read it: "Base station 9". Report data keeps its label "Base ch 9"."""
-    return re.sub(r'\bBase ch (?=\d)', 'Base station ', text)
+def letters(index):
+    """1 is A, 26 is Z and 27 is AA."""
+    chars = []
+    while index:
+        index, remainder = divmod(index - 1, 26)
+        chars.append(chr(ord('A') + remainder))
+    return ''.join(reversed(chars))
 
 
-def table(head, rows, anchor=None):
+def unnumbered(index):
+    """The letter of a base station without a known channel: K, L, M... A number would be taken for a channel, and so
+    would A, b and c, the channels of 1.0 stations."""
+    return letters(index + 10)
+
+
+def base_labels(stations, channels):
+    """The labels a shared report stores: by channel, kept distinct when bases share a channel (a, b, ...)."""
+    unknown = count(1)
+    names = [f'Base ch {ch}' if type(ch) is int and ch > 0 else f'Base {unnumbered(next(unknown))}' for ch in channels]
+    counts = {name: names.count(name) for name in names}
+    seen = {}
+    for i, name in enumerate(names):
+        if counts[name] > 1:
+            seen[name] = seen.get(name, 0) + 1
+            names[i] = f'{name}{letters(seen[name]).lower()}'
+    return dict(zip(stations, names))
+
+
+STATION_SERIAL = re.compile(r'\bLHB-[0-9A-F]{8}\b', re.IGNORECASE)
+# "Base 2" was the second station of the list in older shared reports, whatever its channel.
+STATION_LABEL = re.compile(r'\bBase (?:ch (\d+[a-z]*)|(\d{1,9})|([A-Z]{1,2}))\b')
+
+
+def station_name(text, names=None):
+    """Name base stations as people read it, in a label or a sentence: "Base station 9" is the one on channel 9.
+
+    Report data keeps its labels: "Base ch 9", or "Base K" for a station without a known channel. A private report
+    holds serials. names, from station_names(), turns them into the same names."""
+    if names:
+        text = STATION_SERIAL.sub(lambda found: names.get(found[0].upper(), found[0]), text)
+    return STATION_LABEL.sub(lambda found: 'Base station ' + (found[1] or found[3] or unnumbered(int(found[2]))), text)
+
+
+def station_names(stations, channels):
+    """{stored station: its name on every page}. A station without a known channel keeps its serial."""
+    names = {}
+    for station, label in base_labels(stations, channels).items():
+        shown = station_name(str(station))
+        names[station] = station_name(label) if shown == station and label.startswith('Base ch ') else shown
+    return names
+
+
+def mapped_names(bases, pairs=()):
+    """station_names() from the coverage report, the one that knows the channels.
+
+    pairs of the laser timing report know more: the channel of a station that the room map lacks, or that the replay
+    of a few seconds did not name yet."""
+    bases = bases if isinstance(bases, dict) else {}
+    names = station_names(bases, [row.get('channel') if isinstance(row, dict) else None for row in bases.values()])
+    for pair in pairs:
+        station = pair.get('base') or ''
+        if STATION_SERIAL.fullmatch(station) and names.get(station, station) == station and pair.get('channel'):
+            names[station] = f"Base station {pair['channel']}"
+    return names
+
+
+def station_marker(station, names=None, short=True):
+    """The name beside its place on a map. A serial without a known channel is long there: its last four letters do."""
+    shown = station_name(station, names)
+    return shown[-4:] if short and shown == station else shown
+
+
+def table(head, rows, anchor=None, *, names=None):
     header = ''.join(f'<th scope="col">{escape(str(h))}</th>' for h in head)
     parts = []
     for i, row in enumerate(rows):
         marker = f' id="{escape(anchor)}-{i}"' if anchor else ''
-        parts.append(f'<tr{marker}>' + ''.join(f'<td>{escape(station_name(str(v)))}</td>' for v in row) + '</tr>')
+        parts.append(f'<tr{marker}>' + ''.join(f'<td>{escape(station_name(str(v), names))}</td>' for v in row) + '</tr>')
     body = ''.join(parts)
     return f'<div class="scroll"><table><thead><tr>{header}</tr></thead><tbody>{body}</tbody></table></div>'
 

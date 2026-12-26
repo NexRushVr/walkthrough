@@ -2,7 +2,9 @@
 import random
 
 import numpy as np
+import pytest
 
+from walkthrough import occlusion_map
 from walkthrough.report import _walk_voxels_arrays, walk_voxels
 
 SIZE = .25
@@ -55,3 +57,16 @@ def test_unusual_sizes_match_the_array_walk():
                 assert list(walk_voxels(start, end, size)) == expected, (size, start, end)
             if size == 0:
                 break  # degenerate: one ray is enough to show it does not raise
+
+
+@pytest.mark.parametrize('low, high, columns', [(-4, 5, 3), (0, 200, 2), (7, 8, 3), (-2**40, 2**40, 3), (-2**63, 2**63 - 1, 2)])
+def test_unique_rows_equals_numpy(low, high, columns):
+    """The coverage map groups its rows with a faster sort. Same rows, same order, same numbers."""
+    rng = np.random.default_rng(5)
+    for count in (0, 1, 2, 3000):
+        rows = rng.integers(low, high, (count, columns), endpoint=high == 2**63 - 1)
+        rows = np.concatenate((rows, rows[: count // 3]))
+        keys, which = np.unique(rows, axis=0, return_inverse=True)
+        found, number = occlusion_map.unique_rows(rows, inverse=True)
+        assert np.array_equal(keys, found) and np.array_equal(which.ravel(), np.ravel(number))
+        assert keys.dtype == found.dtype and np.array_equal(occlusion_map.unique_rows(rows), keys)

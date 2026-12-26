@@ -2,6 +2,7 @@
 
 from contextlib import suppress
 from dataclasses import replace
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -239,6 +240,11 @@ class App:
         self.reports = reports
         self.storage = None
         self.scratch = scratch
+        self.first_look = None  # what the live log says until the report is there, and how to run the full check
+        self.looked_at = None   # and which file that was
+        self.looking = None     # who may still replace it, because reading all of the recording takes longer
+        self.newest = None  # the newest recording that openhouse saved, for Home
+        self.newest_due = 0.
         self.recordings = replay._local_appdata() / 'openhouse' / 'recordings'
         self.bug_reports = known_folders.documents() / 'openhouse reports'  # where openhouse saves them
         # Only the desktop launch passes a settings file. Smoke runs and tests remember nothing.
@@ -271,6 +277,9 @@ class App:
         self._sidebar_tab = None
         self.expanded = set()  # pages with More detail open
         self.station_check = None
+        self.version_check = None  # this recording replayed by two openhouse versions
+        self.version_runs = {}  # those replays by tool, for a repeat or a third version
+        self.version_first = False  # replay only the start of a long recording
         self.brief = False  # the page is drawn below its card
         self.guide = None  # a repeat test to show unfolded
         self.capturing = False
@@ -305,6 +314,8 @@ class App:
         self._clear_started = False
         self._frame_done = Event()
         self._frame_done.set()
+        self._drawing = False
+        self._after_frame = None  # an analysis that was started from a page that is still being drawn
         self.worker = None
         self.worker_area = 'replay'
         self.checks = []
@@ -420,6 +431,7 @@ class App:
     def shutdown(self, *, fatal=False):
         # Replay checks for cancellation at least once per second while its child runs.
         self.cancel.set()
+        self.looking = None
         safety.guard(self, 'overlay', self.overlay.stop)
         if (share := sys.modules.get('walkthrough.app.share')) is not None:
             safety.guard(self, 'background', share.close_views)  # closed Edge windows, with the same grace period
@@ -504,8 +516,9 @@ class App:
 
     def show_moment(self, device, moment, *, evidence=None, group='clips'):
         lead = self.data.cards.get('Tracking') if self.data else None
-        if lead is None or (device or None, moment) != (lead.device or None, lead.moment if lead.clip else None):
-            self.expanded.add('Timeline')  # The card only shows the main interruption.
+        shown = lead and ((lead.device or None, lead.moment if lead.clip else None), lead.second)
+        if lead is None or (device or None, moment) not in shown:
+            self.expanded.add('Timeline')  # The card only shows the main interruption, or the jump that came second.
         elif moment is not None and self.data.cards['Timeline'].rating == 'Not enough data':
             self.expanded.add('Timeline')  # No card for this moment, but its clip is still listed.
         self.timeline_focus = self.focus_time = moment
@@ -546,6 +559,7 @@ class App:
 
         self.radio_device = 0
         self.shared_path = self.station_check = None
+        self._forget_versions()
         self.navigate('Home')
         self.result = self.data = None
         if self.anonymize and (result.source is not None or not (result.synthetic or result.anonymized)):
@@ -561,7 +575,8 @@ class App:
         lead = data.cards.get('Tracking')
         # The live log can name a tracker that was off while these minutes were recorded. The maps have no path for it.
         self.focus_device = self.map_device = lead.device if lead and lead.device in data.body['devices'] else None
-        self.focus_time = self.map_moment = lead.moment if lead else None
+        self.focus_time = lead.moment if lead else None
+        self.map_moment = None if lead and lead.kind else self.focus_time  # The map has a pin for each interruption.
         self.focus_evidence, self.focus_group = None, 'clips'
         self.map_mode = 0
         self.full_time = self.all_devices = False
@@ -570,6 +585,7 @@ class App:
         self.clip_range = self.station_check = None
         self.clip_roll = (data.activity or {}).get('pre_roll_s', 15.), (data.activity or {}).get('post_roll_s', 10.)
         self.result, self.data = result, data
+        self.first_look = self.looking = None
         self.status, self.error = 'Reports ready', False
 
     def _run_task(self, task, progress, cancel):
@@ -589,19 +605,28 @@ class App:
             replay.worker_cancel.reset(token)
 
     @safety.action('background')
-    def _start(self, task, *, sharing=False, keep_result=False, area='replay'):
+    def _start(self, task, *, sharing=False, keep_result=False, area='replay', keep_look=False):
         from walkthrough import replay
 
         if self.busy or self.dialog is not None:
             return
+        if self._drawing and not sharing and not keep_result:
+            # A button on a page. The rest of that page still shows the open report, so it closes after this frame.
+            if self._after_frame is None:
+                self._after_frame = partial(self._start, task, area=area, keep_look=keep_look)
+            return
         self.shared_path = None
-        if area in ('replay', 'clip', 'demo', 'stations'):
+        if area in ('replay', 'clip', 'demo', 'stations', 'versions'):
             self.storage = None
         if not sharing and not keep_result:
-            # A new analysis owns the whole view, even if it fails or is cancelled.
+            # A new analysis owns the whole view, even if it fails or is cancelled. Only the first look at the same
+            # recording stays, with its button to run the check, until there is a new one.
+            if not keep_look:
+                self.first_look = self.looking = None
             self.navigate('Overview')
             self.checks.clear()
             self.result = self.data = self.station_check = None
+            self._forget_versions()
             self.radio_device = 0
         self.previous_failure = None
         self._clear_started = False
@@ -652,7 +677,7 @@ class App:
         return 'loaded', (replace(result, out=out, index=out / 'index.html'), data)
 
     @safety.action('replay')
-    def start_recording(self, source, *, room=None, expected_recording=None, expected_room=None):
+    def start_recording(self, source, *, room=None, expected_recording=None, expected_room=None, keep_look=False):
         if self.busy:
             return
         self._keep_tool_current()  # a release extracted since the last look is named before the run
@@ -661,9 +686,12 @@ class App:
         priority = self.replay_priority
         library = self.sessions.folder if not self.anonymize and self.sessions else None
         remembered = lhtool is not None and self.lhtool_remembered
+        again = partial(self.start_recording, source, room=room, expected_recording=expected_recording,
+                        expected_room=expected_room, keep_look=True)
 
         def analyze(progress, cancel):
             from walkthrough import cli, replay
+            from . import first_look
 
             recording = replay.pair_dropped([Path(path) for path in source]) if isinstance(source, list) else source
             if (isinstance(recording, Path) and replay._capture_stem(recording.name) is None
@@ -672,6 +700,8 @@ class App:
             if reflections is not None and not _reflections_usable(reflections):
                 # Otherwise the whole replay runs first and the 3D room fails at the end, for every recording.
                 return 'error', BAD_REFLECTIONS
+            progress('Reading the live log', 0.)
+            first_look.publish(self, recording, again)
 
             if room is not None:
                 # Keep the explicit pair in RunResult.source for later trims and rebuilds.
@@ -685,7 +715,7 @@ class App:
 
             return self._build_report('session-', cancel, build)
 
-        self._start(analyze)
+        self._start(analyze, keep_look=keep_look)
 
     def _cancel_job(self):
         with self._cancel_lock:
@@ -770,17 +800,76 @@ class App:
         inputs = self.data.body['inputs']
         expected, expected_room = inputs['recording']['sha256'], inputs.get('source_room', {}).get('sha256')
 
+        def told(text, fraction):
+            # As in a full check: one line for the first steps, then the seconds of the replay, which show that it runs.
+            return ('Checking the recording and replay tool' if fraction < .08 else
+                    text.replace('Replaying recording', 'Checking the base stations'))
+
         def check(progress, cancel):
             from walkthrough import station_check
 
             return 'stations', station_check.run(
                 source, self.scratch, lhtool=tool, remembered=remembered, cancel=cancel, replay_priority=priority,
                 expected_recording=expected, expected_room=expected_room,
-                progress=lambda _, fraction: progress(
-                    f'Checking the base stations ({priority} speed)', max(fraction, .08)))
+                progress=lambda text, fraction: progress(told(text, fraction), max(fraction, .08)))
 
         self.station_check = None
         self._start(check, keep_result=True, area='stations')
+
+    def _forget_versions(self):
+        """Another recording, or a new report of this one: nothing that two versions did with the last one counts."""
+        self.version_check = None
+        self.version_runs = {}
+        self.version_first = False
+
+    @property
+    def can_try_version(self):
+        return self.can_check_stations
+
+    @safety.action('picker')
+    def pick_version(self):
+        from walkthrough import known_folders
+
+        downloads = known_folders.downloads()
+        self._pick_file('Choose the lhtool.exe of another openhouse version',
+                        downloads if downloads.is_dir() else Path.home(), ['Replay tool', 'lhtool.exe'], self.try_version)
+
+    @safety.action('versions')
+    def try_version(self, path=None, *, repeat=False):
+        """Replay the open recording with the usual replay tool and with this one. Does not change the usual one.
+
+        A repeat replays the two tools of the answer on the page, whatever was chosen or cancelled since."""
+        from walkthrough import wear
+        from walkthrough.body_roles import not_worn
+        from walkthrough.try_version import FIRST_S
+
+        if self.busy or self.dialog is not None or not self.can_try_version:
+            return
+        shown = self.version_check if repeat else None
+        other = stored_lhtool(str(shown.b.tool if shown else path))
+        if other is None:
+            self.show_error('Choose a file named lhtool.exe on a local disk, not a link to one.')
+            return
+        self._keep_tool_current()
+        source, priority, kept = self.result.source, self.replay_priority, self.version_runs
+        tool = shown.a.tool if shown else self.lhtool
+        remembered = tool is not None and tool == self.lhtool and self.lhtool_remembered
+        first = shown.first if shown else FIRST_S if self.version_first else None
+        inputs = self.data.body['inputs']
+        expected, expected_room = inputs['recording']['sha256'], inputs.get('source_room', {}).get('sha256')
+        skip = {device for device, row in self.data.body['devices'].items() if not_worn(row)}
+        unworn = {device: [(a, b) for a, b, _ in wear.spans(self.data.replay, device)]
+                  for device in self.data.body['devices']}
+
+        def compare(progress, cancel):
+            from walkthrough import try_version
+
+            return 'versions', try_version.run(
+                source, other, self.scratch, lhtool=tool, remembered=remembered, first=first, repeat=repeat, skip=skip,
+                unworn=unworn, kept=kept, cancel=cancel, replay_priority=priority, expected_recording=expected,
+                expected_room=expected_room, progress=lambda text, fraction: progress(text, max(fraction, .08)))
+
+        self._start(compare, keep_result=True, area='versions')
 
     @safety.action('share')
     def _start_share(self, parent):
@@ -900,6 +989,7 @@ class App:
         self.lhtool = path
         self.lhtool_remembered = False
         self.tool_note = None
+        self._has_tool()
         if self.settings is not None:
             stored = stored_lhtool(str(path))
             if stored is None:
@@ -910,6 +1000,13 @@ class App:
                 self.show_error(safety.failure('tool', error))
                 self.tool_note = 'Using this tool until Walkthrough closes. Could not save the choice.'
         self.start_tool_check()
+
+    def _has_tool(self):
+        """A replay tool was chosen or found, so the message that there was none is over."""
+        from walkthrough import replay
+
+        if self.status in (replay.APP_MISSING_LHTOOL, replay.PICKED_MISSING):
+            self.status, self.error = 'Ready', False
 
     @safety.action('tool')
     def forget_lhtool(self):
@@ -965,6 +1062,8 @@ class App:
         if ok:
             self.tool_path, self.tool_info, self.driver_info = value
             self.tool_warning = None
+            if self.lhtool is None and self.tool_path is not None:
+                self._has_tool()
         else:
             self.tool_path = self.tool_info = self.driver_info = None
             self.tool_warning = safety.failure('tool', value)
@@ -1121,6 +1220,11 @@ class App:
                 if self.worker is None:
                     self.status, self.error, self.note = self.note, True, None
                 continue
+            if event == 'first_look':
+                reader, found, source = value
+                if reader is self.looking:  # not when another recording or the report is there by now
+                    self.first_look, self.looked_at, self.looking = found, source, None
+                continue
             if event == 'radio_background' or event.startswith('radio_watch'):
                 from . import radio
 
@@ -1175,6 +1279,10 @@ class App:
                 self.status, self.fraction, self.error = value.summary, 1., False
                 self.navigate('Base stations')
                 self.expanded.add('Base stations')
+            elif event == 'versions':
+                self.version_check = value
+                self.status, self.fraction, self.error = value.summary, 1., False
+                self.navigate('Another version')
             elif event.startswith('sessions_'):
                 from . import sessions
 
@@ -1223,6 +1331,7 @@ class App:
             imgui.push_style_var(imgui.StyleVar_.item_spacing, (style.item_spacing.x, 6))
         imgui.begin('##walkthrough', flags=(imgui.WindowFlags_.no_decoration | imgui.WindowFlags_.no_move |
                                             imgui.WindowFlags_.no_saved_settings | imgui.WindowFlags_.no_scrollbar))
+        self._drawing = True
         try:
             self._layout(title_font)
         except (Exception, SystemExit) as error:
@@ -1232,8 +1341,12 @@ class App:
             self._recovered('window layout', 'window layout')
             imgui.end()
         finally:
+            self._drawing = False
             if compact:
                 imgui.pop_style_var(2)
+        start, self._after_frame = self._after_frame, None
+        if start is not None:
+            start()
 
     def _layout(self, title_font):
         from imgui_bundle import imgui
@@ -1247,7 +1360,7 @@ class App:
         if self.result and self.result.room_note and self.tab in (
             'Home', 'Overview', 'Timeline', 'Base stations', 'Base station details', '3D room', 'Reflections',
             'Body', 'Body map', 'Tracker map', 'Wireless loss', 'Laser timing', 'Driver events', 'Export/Share',
-            'Tracker health'
+            'Tracker health', 'Another version'
         ):
             from walkthrough.replay import CLIP_ROOM_NOTE
 
@@ -1295,8 +1408,14 @@ class App:
             beside = True
             self._banner()
         reserved = imgui.get_frame_height_with_spacing() + style.item_spacing.y if status else 0
+        if status and not self.busy and not self._home_footer():
+            width = imgui.get_content_region_avail().x
+            reserved += imgui.calc_text_size(self._status_line(), wrap_width=width).y - imgui.get_font_size()
+        # The smallest window has room for a page or for whole warnings. It gets their first sentence and the rest as a hint.
+        short = imgui.get_content_region_avail().y < 300 * theme.scale()
+        warnings = [(message.partition('. ')[0].removesuffix('.') + '.' if short else message, message) for message in warnings]
         # Measured here, where the width is the one the warnings are drawn in.
-        for message in warnings:
+        for message, _ in warnings:
             lines = imgui.calc_text_size(message, wrap_width=imgui.get_content_region_avail().x)
             reserved += lines.y + 2 * style.item_spacing.y + 1
         height = imgui.get_content_region_avail().y - reserved
@@ -1315,9 +1434,11 @@ class App:
         imgui.begin_child('page-' + self.tab, (0, height), flags, imgui.WindowFlags_.no_background)
         self._region('tab', self._page, title_font)
         imgui.end_child()
-        for message in warnings:
+        for message, whole in warnings:
             imgui.separator()
             tips.colored(theme.WARN, message)
+            if message != whole and imgui.is_item_hovered():
+                tips.tooltip(whole)
         if status:
             self._region('status', self._status)
         if beside:
@@ -1561,6 +1682,20 @@ class App:
             imgui.text_wrapped(ANONYMOUS_COMPARISON.replace(
                 'restart Walkthrough without --anonymize', 'turn off Hide device IDs and locations in Replay settings'))
 
+    def _home_footer(self):
+        """With nothing else to say, the line below Home is about the recording."""
+        return self.tab == 'Home' and not self.error and self.status in (
+            'Ready', 'Reports ready', 'Radio history ready', 'No channel readings found')
+
+    def _status_line(self):
+        """The first line of the status, or its first sentence where the line is too long for the window."""
+        from imgui_bundle import imgui
+
+        line = self.status.split('\n')[0]
+        if imgui.calc_text_size(line).x > imgui.get_content_region_avail().x and '. ' in line:
+            line = line.partition('. ')[0] + '.'
+        return line
+
     def _status(self):
         from imgui_bundle import imgui
         from . import theme
@@ -1577,19 +1712,19 @@ class App:
             if imgui.button('Cancel'):
                 self._cancel_job()
             imgui.end_disabled()
-        elif self.tab == 'Home' and not self.error and self.status in (
-                'Ready', 'Reports ready', 'Radio history ready', 'No channel readings found'):
+        elif self._home_footer():
             from .home import footer
             footer(self)
         else:
-            check = self.station_check
+            check, tried = self.station_check, self.version_check
             warning = (self.result is not None and self.status in (self.result.room_note, self.result.recording_note)
-                       or check is not None and check.warns and self.status == check.summary)
+                       or check is not None and check.warns and self.status == check.summary
+                       or tried is not None and tried.warns and self.status == tried.summary
+                       or self.status == safety.NOT_YET)
             color = theme.WARN if warning else theme.GOOD
-            line = self.status.split('\n')[0]
-            if imgui.calc_text_size(line).x > imgui.get_content_region_avail().x and '. ' in line:
-                line = line.partition('. ')[0] + '.'
-            imgui.text_colored(theme.BAD if self.error else color, line)
+            imgui.push_text_wrap_pos(0.)
+            imgui.text_colored(theme.BAD if self.error else color, self._status_line())
+            imgui.pop_text_wrap_pos()
             if self.error or warning or self.status.startswith(('PNG', 'Clip ')):
                 if imgui.is_item_hovered():
                     imgui.set_tooltip(self.status)

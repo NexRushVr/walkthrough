@@ -80,8 +80,8 @@ def test_room_map_page_says_that_the_origin_was_not_seen(tmp_path, scratch, show
         assert texts.index(NOT_SEEN) < next(i for i, text in enumerate(texts)
                                              if text.startswith('This check needs three base stations'))
         columns, rows = tables['stations']
-        assert columns[:3] == ('Base station', 'Role', 'Station channel')
-        assert [(row[0], row[1]) for row in rows] == [('LHB-12345678', ''), ('LHB-ABCDEF01', 'Origin')]
+        assert columns[:4] == ('Base station', 'Role', 'Station channel', 'Serial number')
+        assert [row[:4] for row in rows] == [('Base station 1', '', 1, 'LHB-12345678'), ('LHB-ABCDEF01', 'Origin', '-', '')]
         app.navigate('Overview')
         texts.clear()
         render()
@@ -114,8 +114,12 @@ def test_room_map_page_names_the_origin_by_its_channel(tmp_path, scratch, shown,
         assert found['Origin station'] == 'Base station 1' and found['Seen in this recording'] == 'Yes'
         assert found['Room in the replay'] == 'A saved room, learned by openhouse'
         assert found['Room in your session'] == "Can't tell"
-        assert [(row[0], row[1]) for row in tables['stations'][1]] == [
-            ('Base station 1' if hidden else 'LHB-12345678', 'Origin'), ('Base 2' if hidden else 'LHB-ABCDEF01', '')]
+        columns, rows = tables['stations']
+        # The same names with IDs shown and hidden. The serial numbers stand once, in a column of their own.
+        assert [row[:3] for row in rows] == [
+            ('Base station 1', 'Origin', 1), ('Base station K' if hidden else 'LHB-ABCDEF01', '', '-')]
+        assert ('Serial number' in columns) == (not hidden)
+        assert hidden or [row[3] for row in rows] == ['LHB-12345678', '']
         assert not any('was not seen' in text for text in texts)
         assert finding._origin_notes(app.data) == ()
         app.navigate('Overview')
@@ -132,7 +136,7 @@ def test_a_report_without_origin_facts_still_opens(tmp_path, demo, shown):
     texts, tables = shown
     app = App(tmp_path, tmp_path)
     app.load(replace(demo))
-    assert app.data.origin is None and app.data.origin_station is None
+    assert app.data.origin is None
     app.navigate('Base stations')
     with frames(app) as render:
         render()

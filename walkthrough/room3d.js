@@ -56,7 +56,8 @@ const pct = value => value == null ? 'unavailable' : `${value.toFixed(2)}%`;
 const coordinates = p => `X ${p[0].toFixed(2)} · Y ${p[1].toFixed(2)} · Z ${p[2].toFixed(2)} m`;
 const height = p => `${(p[1] - floor).toFixed(2)} m above display floor`;
 // "Base station 9" as everywhere else. A report with hidden IDs holds the label "Base ch 9" instead of a serial.
-const shortBase = id => /^Base ch /.test(id) ? id.replace('Base ch ', 'Base station ') :
+// "Base K" has no known channel.
+const shortBase = id => /^Base (ch |[A-Z])/.test(id) ? id.replace(/^Base (ch )?/, 'Base station ') :
   data.bases[id]?.channel ? `Base station ${data.bases[id].channel}` : id;
 const baseName = id => /^Base /.test(id) || shortBase(id) === id ? shortBase(id) : `${shortBase(id)} · ${id}`;
 const pathName = id => {

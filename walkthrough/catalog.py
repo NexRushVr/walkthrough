@@ -14,7 +14,7 @@ import time
 from uuid import uuid4
 import zipfile
 
-from . import anonymize, capture_scan, extract, inventory, replay, report, saved, verdicts
+from . import anonymize, capture_scan, extract, inventory, jumps, replay, report, saved, verdicts, wear
 from .body_roles import ROLES
 from .safe_tree import TemporaryFolder
 
@@ -33,17 +33,22 @@ def build_label(info):
     return None
 
 
-def capture_time(name, duration):
-    stamp = re.search(r'recording-(\d{8}-\d{6})(-last)?\.', name, re.I)
+def capture_start(name, duration):
+    """Local time of the first report, from the name that openhouse gave the file."""
+    # Some builds add a number that keeps two recordings started in the same second apart.
+    stamp = re.search(r'recording-(\d{8}-\d{6})(?:-\d{1,20})?(-last)?\.', name, re.I)
     if stamp:
         try:
             value = datetime.strptime(stamp[1], '%Y%m%d-%H%M%S')
         except ValueError:
             return None
-        if stamp[2]:
-            value -= timedelta(seconds=duration)
-        return value.isoformat(timespec='seconds')
+        return value - timedelta(seconds=duration if stamp[2] else 0)
     return None
+
+
+def capture_time(name, duration):
+    value = capture_start(name, duration)
+    return value and value.isoformat(timespec='seconds')
 
 
 def number(value):
@@ -484,20 +489,27 @@ def report_devices(body):
 
 def intervals(reports, aliases):
     body, radio, _, _, driver = reports
+    jumping = jumps.devices(driver['replay']) or {}
     worst = []
     for name, device in report_devices(body).items():
         label = aliases.setdefault(name, f'Tracker {len(aliases) + 1}')
         role = device.get('confirmed_role') or device.get('guess')
-        losses = [row for row in (driver['replay'] or {}).get('losses', []) if row['device'] == name]
+        losses = [row for row in wear.counted(driver['replay']) if row['device'] == name]
         if losses:
             loss = max(losses, key=lambda row: verdicts.lasted(row, driver['replay'], radio.get('duration_s')))
-            worst.append(dict(device=label, role=role, metric='tracking loss', start_s=loss.get('recording_s'),
-                              duration_s=loss['duration_s']))
-        bins = radio['devices'].get(name, {}).get('time_counts', [])
+            worst.append(dict(device=label, role=role, metric='tracking loss',
+                              start_s=wear.lost_from(driver['replay'], loss), duration_s=wear.lost_seconds(loss)))
+        if name in jumping and jumping[name]['large_jumps']:
+            # Without the size: a library that an older version still has to read takes no new field.
+            worst.append(dict(device=label, role=role, metric='position jump',
+                              start_s=jumping[name]['largest_jumps'][0]['recording_s'], duration_s=None))
+        width, off = radio['time_bin_s'], wear.spans(driver['replay'], name)
+        bins = [row for row in radio['devices'].get(name, {}).get('time_counts', [])
+                if not any(a <= row[0] * width and (row[0] + 1) * width <= b for a, b, _ in off)]
         if bins and (peak := max(bins, key=lambda row: row[2]))[2]:
-            start = peak[0] * radio['time_bin_s']
+            start = peak[0] * width
             worst.append(dict(device=label, role=role, metric='missing samples', start_s=start,
-                              duration_s=min(radio['time_bin_s'], radio['duration_s'] - start), missing=peak[2]))
+                              duration_s=min(width, radio['duration_s'] - start), missing=peak[2]))
     return worst
 
 
@@ -715,8 +727,8 @@ def summary(entries, first=1):
             if item.get('report') in state['unverifiable_reports']:
                 continue
             for interval in item.get('worst_intervals', []):
-                if interval['metric'] in ('tracking loss', 'missing samples'):
-                    letter = letters.setdefault(interval['device'], anonymize._letters(len(letters) + 1))
+                if interval['metric'] in ('tracking loss', 'position jump', 'missing samples'):
+                    letter = letters.setdefault(interval['device'], anonymize.letters(len(letters) + 1))
                     role = interval.get('role')
                     row['worst_intervals'].append(dict(
                         device_ref=f'session {number} device {letter}',

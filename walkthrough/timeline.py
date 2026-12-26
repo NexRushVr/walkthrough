@@ -6,7 +6,8 @@ import math
 
 import numpy as np
 
-from . import gaps, light_planes
+from . import gaps, light_planes, verdicts, wear
+from .jumps import events as jump_events
 from .report import good_poses, pct
 
 PRE, POST = 15., 10.
@@ -67,7 +68,7 @@ def problems(section, duration):
         return
     offset = section['recording_offset_s']
     for row in section['losses']:
-        if row['start_s'] is None:
+        if row['start_s'] is None or row.get('not_received'):
             continue
         start = row['start_s'] + offset
         end = row['end_s'] if row['end_s'] is not None else row.get('disconnected_s')
@@ -75,7 +76,14 @@ def problems(section, duration):
         # build() clips the display interval to the recording, even if recovery came later.
         recovery = round(end - row['start_s'], 6) if row['end_s'] is not None else None
         yield dict(kind='loss', device=row['device'], start_s=start, end_s=stop,
-                   recovered=recovery is not None, duration_s=recovery, severity=100 + max(0, stop - start))
+                   recovered=recovery is not None, duration_s=recovery, severity=100 + max(0, stop - start),
+                   **({} if wear.counts(row) else dict(not_worn=True)))  # the headline leaves it out
+    for row in verdicts.stayed_away(section, duration):
+        # A mark where it disconnected. One as long as the absence would hide everything else in that time.
+        start, away = row['t'] + offset, verdicts.away_s(section, row)
+        if 0 <= start < duration:
+            yield dict(kind='disconnect', device=row['device'], start_s=start, end_s=start, recovered=away < math.inf,
+                       duration_s=round(away, 6) if away < math.inf else None, severity=100 + min(away, duration - start))
     for group in section['rejections']['groups']:
         for run in group['runs']:
             if run['t'] is not None:
@@ -178,6 +186,10 @@ def build(cache, replay_section, pre=PRE, post=POST):
                                    missing=int(missing[sl].sum()), expected=int(total[sl].sum()),
                                    severity=20 + 19 * rate))
     quiet &= observed
+    # The jumps of the driver log's rule. It sees far smaller ones than the breaks of the 3D room above.
+    found = list(jump_events(replay_section))
+    events = [e for e in events if e['kind'] != 'jump' or not any(
+        f['device'] == e['device'] and abs(f['start_s'] - e['start_s']) <= .5 for f in found)] + found
     events = [e for e in events if e['end_s'] >= 0 and e['start_s'] < duration]
     for event in events:
         event['start_s'] = max(0., event['start_s'])
@@ -185,6 +197,7 @@ def build(cache, replay_section, pre=PRE, post=POST):
         # A second with problem evidence is never skippable, even at rest.
         first = int(math.floor(event['start_s']))
         quiet[first:max(first + 1, math.ceil(event['end_s']))] = False
+    wear.flag_events(replay_section, events)
     clips = suggestions(events, duration, pre, post)
     fast = suggestions(highlights, duration, pre, post)
     return dict(recording=info['recording'], duration_s=duration, pre_roll_s=pre, post_roll_s=post,

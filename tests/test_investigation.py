@@ -37,9 +37,10 @@ def test_section_definitions_and_ui_aliases():
 
 def test_offline_help_and_two_direct_links(example):
     index = example.index.read_text(encoding='utf-8')
-    assert 'id="glossary"' in index
-    for term, copy in glossary.DEFINITIONS.items():
-        assert escape(term) in index and escape(copy) in index
+    page, words = index.split('<details id="glossary">')
+    said = {term for term, copy in glossary.DEFINITIONS.items() if f'<dt>{escape(term)}</dt><dd>{escape(copy)}</dd>' in words}
+    assert said == set(glossary.terms(re.sub(r'<style>.*?</style>|<[^>]*>', ' ', page, flags=re.S)))
+    assert 'Tracking interruption' in said and 10 < len(said) < 60 and 'Doorman' not in said
     for page in example.out.glob('*.html'):
         html = page.read_text(encoding='utf-8')
         assert any(escape(copy) in html for copy in glossary.DEFINITIONS.values()), page.name

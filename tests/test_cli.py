@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import zipfile
 
 import pytest
@@ -75,6 +76,32 @@ def run_cli(tmp_path, monkeypatch):
         return cli.main(['run', str(source), *chosen, '--out', str(out), *extra])
 
     return run, recording, scratch
+
+
+def test_a_tool_that_windows_cannot_start_is_said(run_cli, tmp_path, capsys):
+    run, _, scratch = run_cli
+    broken = tmp_path / 'lhtool.exe'
+    broken.write_text('not a program')
+    assert run(tmp_path / 'report', tool=broken) == 1
+    assert 'Windows cannot start this lhtool.exe. The file may be damaged' in capsys.readouterr().err
+    assert not (tmp_path / 'report').exists() and not list(scratch.iterdir())
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows error boxes')
+def test_a_replay_never_waits_for_input_or_an_error_box(run_cli, tmp_path, monkeypatch):
+    import ctypes
+    from walkthrough import replay
+
+    launch, options = replay.subprocess.Popen, []
+    monkeypatch.setattr(replay.subprocess, 'Popen', lambda command, **kwargs: (options.append(kwargs), launch(command, **kwargs))[1])
+    kernel = ctypes.windll.kernel32
+    before = kernel.SetErrorMode(0)  # as for a program that Explorer starts
+    try:
+        replay._run_session([sys.executable, '-c', 'import ctypes; print(ctypes.windll.kernel32.GetErrorMode() & 0x8001)'],
+                            tmp_path, dict(os.environ), tmp_path / 'out', tmp_path / 'err', None)
+    finally:
+        kernel.SetErrorMode(before)
+    assert (tmp_path / 'out').read_text().split() == ['32769'] and options[0]['stdin'] == replay.subprocess.DEVNULL
 
 
 @pytest.mark.parametrize('priority,flag,threads', [

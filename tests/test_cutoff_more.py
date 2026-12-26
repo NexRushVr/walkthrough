@@ -13,7 +13,7 @@ import pytest
 from fixtures.make_synthetic import DEVICES
 from test_cutoff_recording import PAYLOAD, REPORTS, TOOL, capture, crash, run  # noqa: F401 (crash is a fixture)
 from test_driver_sidecar import pose, write
-from walkthrough import capture_scan, cli, driver_sidecar, extract, loss_map, recording, replay
+from walkthrough import capture_scan, cli, driver_sidecar, extract, loss_map, radio_log, recording, replay
 
 # lhtool stops at the first record it cannot read (ReadAll returns false) and replays what came before.
 STOPS = TOOL.replace('        if off + 14 > len(raw):', '        if raw[off] != 2 or off + 14 > len(raw):')
@@ -338,6 +338,32 @@ def test_damaged_driver_log_does_not_stop_the_report(crash, tmp_path, capsys, da
     assert 'cut off' not in console.err  # the recording is whole: its notice is not for the log
     for raw in ('CRC check failed', 'Not a gzipped file', 'Invalid control character', 'Error -3', 'Expecting'):
         assert raw not in console.err
+
+
+def test_radio_numbers_no_driver_prints_are_left_out(tmp_path):
+    # float() makes infinity of 400 digits. From Python 3.11 on, int() refuses 5000 and the report would stop.
+    long, longer, link = '9' * 400, '9' * 5000, 'Doorman Dongle OHDG-TEST-A link (30 s): '
+    whole = '20.0 kB/s, drops 0.1/s, rssi -40/-50 dBm'
+    events = [LINK, f'LHR-11223344: connected on Doorman Dongle OHDG-TEST-A slot {longer}',
+              f'Doorman Dongle OHDG-TEST-A: repeaters in use 0x3, repeater {longer} (TEST-B) joined',
+              f'{link}slot {longer}: loss 1.5%, {whole}; slot 3: loss 2.5%, {whole}, 5 answers from a repeater (1.5%)',
+              f'{link}slot 3: loss {long}%, {whole}', f'{link}slot 3: loss 3.5%, {long} kB/s, drops {long}/s',
+              f'{link}slot 3: loss 4.5%, 20.0 kB/s, drops 0.1/s, rssi -{longer}/-{longer} dBm',
+              f'{link}slot 3: loss 5.5%, {whole}, {longer} answers from a repeater (1.5%)',
+              f'{link}slot 3: loss 6.5%, {whole}, 5 answers from a repeater ({long}%)']
+    sidecar = tmp_path / 'capture.driver.jsonl.gz'
+    sidecar.write_bytes(gzip.compress(''.join(json.dumps(dict(t=500 + 40*i, event=event)) + '\n'
+                                              for i, event in enumerate(events)).encode()))
+    links, slots = loss_map.recorded_receivers(sidecar)
+    assert links == {'LHR-ABCDEF01': ['OHDG-TEST-A slot 3']} and list(slots) == ['OHDG-TEST-A slot 3']
+    assert [(s.loss, s.kbps, s.dongle_hears, s.repeater_pct) for _, s in slots['OHDG-TEST-A slot 3']] == [
+        (2.5, 20., -40, 1.5), (3.5, None, None, None), (4.5, 20., None, None), (5.5, 20., -40, None),
+        (6.5, 20., -40, None)]
+    assert not radio_log.REPEATER.fullmatch(f'repeater {longer} (TEST-B) joined')
+    server = tmp_path / 'vrserver.txt'
+    server.write_text(''.join(f'Thu Jan {day} 2025 00:00:01.000 [Info] - lighthouse: [INFO] LHR-ABCDEF01: connected to '
+                              f'receiver {name}\n' for day, name in ((long, 'TEST-1'), ('2', 'TEST-2'))), encoding='utf-8')
+    assert [c['dongle'] for c in radio_log.parse_driver_log([server], 'synthetic')['connections']] == ['TEST-2']
 
 
 def test_a_long_driver_log_can_be_cancelled_while_the_radio_reports_are_read(tmp_path):

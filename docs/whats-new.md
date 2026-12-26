@@ -1,5 +1,51 @@
 # What's new
 
+## Beta 13 (0.2.0b13)
+
+The first time you open a recording again, it is replayed once more instead of using its saved analysis. After that it is quick again.
+
+Walkthrough's own part of the work needs about half the processor time. The replay itself takes as long as before.
+
+**New answers**
+
+- **Your trackers have names.** When the recording itself shows where a tracker was worn, Walkthrough says "Your left foot lost tracking" without a click from you. **Possibly** still marks a guess, and your own confirmation always wins.
+- **A tracker jumped or froze?** The headline now says so, for example "Your left foot jumped 11 times in the replay, by up to 24 cm. The worst was at 3:12", with a picture of the way it went. Before, such a recording could read "Good" because tracking was never lost. When the driver log shows that you did not have that jump while you played, the headline says that too.
+- **Time on the floor no longer counts.** What a tracker loses before you put it on or after you took it off is left out of the headline. Walkthrough says how much it left out and lists it. This needs trackers on neighboring body parts, such as a knee and a foot. With only two or three trackers, that time usually still counts.
+- **Did my batteries last?** **Trackers > More detail > Battery** shows how full each tracker and controller was and when it was charging. In a recording of about 20 minutes or longer it also shows how fast each one drained and how long it would run on. It tells you when a tracker stopped charging while you wore it, for example because its power pack switched off.
+- **Would another openhouse version have done better?** **Overview > More detail > Another version** replays your recording with a second `lhtool.exe` and says better, worse or about the same.
+- **Did moving a station help?** **Did my change help?** now also compares how much of the time two or more base stations reached each body part. It works when the room map changed too. Record at least 15 minutes each time.
+- **A first look within seconds.** When you open a recording, **Overview** first shows what openhouse wrote in its log while you played: which device lost tracking or was disconnected, how often and when. That works while SteamVR is still open and without `lhtool.exe`. The full check then replaces it. It calculates tracking again, so the two can differ.
+- **Your newest recording** stands on **Home**, one click away.
+
+**Finding and sharing a moment**
+
+- The time of day stands beside the main interruption when the recording was made on this PC. **Find a clock time...** on **Timeline** goes the other way: type the time from your stream or video.
+- **Copy answer** on **Overview** copies five plain lines for a chat. They name no device, file, person or time of day.
+- **Overview > More detail** says which replay tool made the report and, when the log knows it, which openhouse version ran while you recorded. Two reports from different replay tools are no longer compared as if they were the same.
+- Shared copies name the versions, but nothing that points to your own build.
+
+**One story on every page**
+
+- Overview, Timeline, Trackers, Battery, the reports and a copied answer now count the same time.
+- **Did my change help?** counts worn time only when both recordings can tell when the tracker was worn. Otherwise it counts all of it in both.
+- Body parts are no longer guessed from the time a tracker lay on the floor.
+- Cards keep their buttons in view in small windows and at 150% scaling.
+
+**Fixes**
+
+- Replays now correct the size of trackers, controllers and headsets like the live driver does, with SteamVR's own file. Positions move by up to about a centimeter, and distances between trackers usually match the live session better.
+- When a tracker disconnected, the headline now says when, and how long it had no tracking or that it did not come back. Several at once are counted and named, and **Timeline** marks the moment. Switching everything off at the end is normal, also when the log says it twice.
+- The live log in your report ZIP covers the whole time that SteamVR ran. When **Driver events** shows an interruption from it, the text now says if that was before or after your recording.
+- When openhouse uses two trackers as a pair, SteamVR gets only one of them. The other one no longer gives you jumps or interruptions you never had.
+- A tracker that got no position in the whole replay is now named, and Walkthrough says when it did track while you recorded.
+- After **Did a station move?**, the **Room map** card keeps the answer, also when the check could not tell.
+- A damaged driver log no longer stops the report.
+- A base station has the same name on every page, also where its serial number stood before: **Base station 9** is the one on channel 9. With device IDs hidden, a station whose channel is not known has a letter, such as **Base station K**.
+- **Did a station move?** shows the seconds of its replay, so you can see that it still runs.
+- Tables no longer break a serial number in two. In a small window, the columns that do not fit follow in a second table.
+- On **Room map**, the boxes of the base stations stay inside the picture of the room.
+- In the MCP server, a cancelled job is only called cancelled after its folder is gone.
+
 ## Beta 12 (0.2.0b12)
 
 The first time you open a recording again, it is replayed once more instead of using its saved analysis. After that it is quick again.
