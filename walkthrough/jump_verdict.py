@@ -300,7 +300,7 @@ def _verdict(section, body, driver, activity, rows, said):
         live = live_row(driver, device, duration)
         same = _same(live, row)
         note = before(row, 'that' if row['jumps'] == 1 else 'the worst one')
-        meaning = 'Its position moved away from where its own movement led.'
+        meaning = 'The tracker appeared to jump to a spot its movement could not explain.'
         facts = (('Time in recording', recording_time(worst['recording_s'], 2)),
                  ('Largest jump', cm(worst['distance_m'])), ('Jumps of 5 cm or more', f"{row['jumps']:,}"))
         others = [name for name, other, _ in rows[1:] if other['large_jumps']]

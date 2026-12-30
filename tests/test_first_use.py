@@ -89,6 +89,8 @@ def test_wireless_follows_receiver_peak(app, demo, widgets, rate, shown):
 
     data = PanelData.load(demo)
     for name, row in data.radio['devices'].items():
+        row['missing_pct'] = 0  # isolate the receiver reading from the demo's missing samples
+        row['radio_exchange']['windows'] = []
         row['radio_exchange']['mean_loss_pct'] = rate if name == 'Tracker 11' else 0
     card = data.cards['Wireless'] = verdicts.wireless(data.radio)
     app.load(demo, data)
@@ -412,7 +414,7 @@ def test_help_finds_display_labels(app, widgets, demo, monkeypatch):
         hints = []
         monkeypatch.setattr(tips, 'tooltip', hints.append)
         render()
-        assert any('failed radio exchanges' in hint.lower() for hint in hints)
+        assert any(app.data.cards['Wireless'].headline in hint for hint in hints)
         assert not app.draw_failures
 
 

@@ -5,10 +5,13 @@ from pathlib import Path
 import socket
 import socketserver
 import threading
-from time import monotonic
+from time import monotonic, perf_counter
+
+from .check import INTERRUPTED
 
 HOST = "127.0.0.1"
 ROOT = Path(__file__).absolute().parent
+FILES = {"/": "index.html", "/view.js": "view.js", "/dock": "dock.html", "/dock.js": "dock.js"}
 HEARTBEAT = b"event: heartbeat\ndata:1\n\n"
 
 
@@ -58,7 +61,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.local():
             return self.send_error(403)
         path = self.path.partition("?")[0]
-        if path not in ("/", "/view.js", "/frames"):
+        if path not in FILES and path not in ("/check", "/frames"):
             return self.send_error(404)
         self.send_response(200)
         self.send_header("Cache-Control", "no-store")
@@ -68,8 +71,14 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         try:
             if path != "/frames":
-                data = (ROOT/("index.html" if path == "/" else "view.js")).read_bytes()
-                self.send_header("Content-Type", "text/html" if path == "/" else "text/javascript")
+                if path == "/check":
+                    tick, result = self.server.dock
+                    data = json.dumps(result if perf_counter()-tick < 1 else INTERRUPTED).encode("ascii")
+                    mime = "application/json"
+                else:
+                    data = (ROOT/FILES[path]).read_bytes()
+                    mime = "text/javascript" if path.endswith(".js") else "text/html"
+                self.send_header("Content-Type", mime)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -120,6 +129,8 @@ class Page(ThreadingHTTPServer):
     def __init__(self, port):
         super().__init__((HOST, port), Handler)
         self.redo = threading.Event()
+        self.check = threading.Event()
+        self.dock = 0., INTERRUPTED
         self.frame = None
         self.previous = None
         self.last_tick = 0.

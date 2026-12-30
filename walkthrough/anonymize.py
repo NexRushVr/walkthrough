@@ -9,8 +9,8 @@ from . import (body_names, body_roles, driver_log, findings, light_planes, loss_
                timeline_page, tool_identity)
 from .verdicts import restore_recoveries
 from .replay import interruptible
-from .report import (OTHER_RUN_ROOM, OldReport, base_labels, html_page, letters, run_digest, shared_session, unnumbered,
-                     verifies, write_json, write_page)
+from .report import (OTHER_RUN_ROOM, REPORTS, STATION_SERIAL, OldReport, base_labels, html_page, letters, run_digest,
+                     shared_session, unnumbered, verifies, write_json, write_page)
 
 SERIAL = re.compile(r'LH[RB]-[0-9A-Z_-]+|OHDG-[0-9A-Z_-]*', re.IGNORECASE)
 SLOT = re.compile(r'(?: slot |/)\d+$', re.IGNORECASE)
@@ -150,6 +150,15 @@ def apply(out_dir, mapping, *, shared_recording=None, data=None):
         # Reserve the labels of stamped data, so new labels never collide with them.
         for item in [*(item for path, item in documents.items() if stamped[path]), *([room] if room_stamped else [])]:
             used.update(LABEL.findall(json.dumps(item, allow_nan=False)))
+        # Reserve the replay's letters before a live log or the order of events can claim them.
+        # Only actual serials go through this path. Label-shaped input still needs a verified stamp.
+        from .compare import own_labels
+
+        reports = [documents.get(out / f'{stem}.json', {}) for stem in REPORTS]
+        for station, label in own_labels(reports).items():
+            if STATION_SERIAL.fullmatch(station) and label not in used:
+                labels.setdefault(station.upper(), label)
+                used.add(label)
     names = sorted(filter(_serial_like, labels), key=len, reverse=True)
     embedded = re.compile('|'.join([*map(re.escape, names), SERIAL.pattern]), re.IGNORECASE)
     tracked = {name: label for name, label in labels.items() if not label.startswith('Receiver ')}
@@ -425,7 +434,7 @@ def _render_pages(out, documents):
         'body_roles': (body_roles.TITLE, body_roles.render),
         'driver_log': (driver_log.TITLE, driver_log.render),
         'light_planes': (light_planes.TITLE, light_planes.render),
-        'loss_map': (loss_map.TITLE, lambda data: loss_map.render(data, short_stations=False)),
+        'loss_map': (loss_map.TITLE, lambda data: loss_map.session_page(documents, short_stations=False)),
         'occlusion_map': (occlusion_map.TITLE, lambda data: occlusion_map.render(data, short_stations=False)),
         'role_map': (role_map.TITLE, lambda data: role_map.render(data, short_stations=False)),
     }

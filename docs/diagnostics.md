@@ -53,6 +53,17 @@ Radio loss divides failed exchanges by attempted exchanges in each link window.
 Either can occur while tracking stays valid. The floor map requires a fresh
 position and gaps of at most 0.2 seconds.
 
+An average hides a radio that goes away for a moment. So **Wireless** says **Check** when a
+device sent nothing at all for about 1 to 8 seconds, two times or more, and came back each time.
+It then names the longest one. In 51 real recordings the longest lasted 5.6 seconds and most of
+them about one second. A longer silence can be a device that was switched off and on again, so it
+counts only from the third time on. Time when the device was not worn does not count either. When
+every device stopped at the same moment, the card says so and points to the PC or a receiver. The
+same numbers decide there. A single dropout, a single such pause or a longer silence leaves the
+rating alone, but the card names the time it leaves out.
+**Check** also appears when a device missed 20% or more of its motion samples in its worst half
+minute. The highest value in the real recordings we looked at was 14.2%.
+
 ### How Walkthrough knows the body part
 
 You do not need to confirm anything first. Walkthrough looks at several separate stretches of the recording in which
@@ -373,6 +384,20 @@ Recordings you analysed with an older version get their battery the next time yo
 `body_roles.json` holds the numbers under `battery`.
 
 ## Laser timing
+
+Putting a tracker down changes the angle at which it sees the station. It can also
+put a reflection in view. Walkthrough leaves out the time it can tell a tracker
+was off your body. If there is too little light left, it gives no verdict.
+
+On a new check, Walkthrough keeps the laser readings in a private temporary file
+until it knows when you wore each tracker. It counts only the light from that
+time. The temporary file goes away even if you cancel.
+
+Open the original recording to update an older report. If the saved analysis
+has no counts for the time you wore a tracker, or you confirm a placement that
+changes that time, Walkthrough may read the recording again. This can take a
+few minutes. It uses the saved replay and saves the new counts with the analysis.
+Walkthrough can also read the recording again if the temporary file runs out of space.
 
 A Lighthouse 2.0 station sweeps two laser planes past each sensor per turn. Each strip in
 `light_planes.html` runs from the sync word at 0 to the next turn at 1. The dashed line is

@@ -78,9 +78,12 @@ def problems(section, duration):
         yield dict(kind='loss', device=row['device'], start_s=start, end_s=stop,
                    recovered=recovery is not None, duration_s=recovery, severity=100 + max(0, stop - start),
                    **({} if wear.counts(row) else dict(not_worn=True)))  # the headline leaves it out
-    for row in verdicts.stayed_away(section, duration):
+    for row in verdicts.lasting_disconnects(section, duration):
+        away = verdicts.away_s(section, row)
+        if away < verdicts.AWAY_S and row.get('before_loss') not in ('shared_pause', 'data_gap', 'receiver'):
+            continue  # A short replay disconnect alone need not be an interruption.
         # A mark where it disconnected. One as long as the absence would hide everything else in that time.
-        start, away = row['t'] + offset, verdicts.away_s(section, row)
+        start = row['t'] + offset
         if 0 <= start < duration:
             yield dict(kind='disconnect', device=row['device'], start_s=start, end_s=start, recovered=away < math.inf,
                        duration_s=round(away, 6) if away < math.inf else None, severity=100 + min(away, duration - start))
@@ -104,10 +107,13 @@ def unplaced(section):
     return unparsed + sum(row['start_s'] is None for row in section['losses']) + sum(run['t'] is None for run in runs)
 
 
-def split_activity(pairs):
+def split_activity(pairs, section=None):
     for pair in pairs:
+        off = wear.spans(section, pair['device'])
         minutes = defaultdict(list)
         for second, sweeps, doubled in pair['counts']:
+            if any(start <= second < end for start, end, _ in off):
+                continue
             minutes[second // 60].append((second, sweeps, doubled))
         for minute, bins in sorted(minutes.items()):
             total = sum(x[1] for x in bins)
@@ -147,13 +153,14 @@ def build(cache, replay_section, pre=PRE, post=POST):
         a = {k: f[k] for k in ('motion', 'pos', 'quat', 'kind', 'base_pos', 'received', 'missing')}
         step = info['bin_s']
         duration = float(f['elapsed']) if 'elapsed' in f else len(a['kind']) * step
-        splits = json.loads(str(f['split_counts'])) if 'split_counts' in f else []
+        marks = json.loads(str(f['calibration_s'])) if 'calibration_s' in f else []
+    splits = light_planes.split_counts(cache, replay_section)
     n = max(1, math.ceil(duration))
     lengths = np.minimum(1., duration - np.arange(n))
     devices, fastest, highlights = {}, [], []
     quiet = np.ones(n, bool)
     observed = np.zeros(n, bool)
-    events = [*problems(replay_section, duration), *split_activity(splits)]
+    events = [*problems(replay_section, duration), *split_activity(splits, replay_section)]
     for i, (device, meta) in enumerate(zip(info['devices'], info['metadata'])):
         kind = {'hmd': 'head', 'controller': 'hand'}.get(str(meta.get('class', '')).lower(), 'tracker')
         values, sec, jumps, distances = motion_bins(a, i, step, n)
@@ -204,4 +211,5 @@ def build(cache, replay_section, pre=PRE, post=POST):
                 devices=devices, unplaced_problems=unplaced(replay_section), quiet_pct=pct(lengths[quiet].sum(), duration) or 0.,
                 quiet=sorted(spans(quiet, duration), key=lambda s: (s[0]-s[1], s[0])),
                 active=spans(~quiet, duration), clips=clips, highlights=fast,
+                **(dict(calibration_s=marks) if marks else {}),
                 fastest=sorted(fastest, key=lambda x: (-x['score'], x['start_s'], x['device']))[:10])

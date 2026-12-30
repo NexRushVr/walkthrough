@@ -349,10 +349,10 @@ def test_cut_frame_uses_master_seek_and_native_crop(monkeypatch):
     monkeypatch.setattr(video_overlay.subprocess, 'run',
                         lambda args, **kw: seen.extend(args) or SimpleNamespace(returncode=0, stdout=raw))
     video_overlay.upright_frame(SimpleNamespace(video='a.mp4', rotate='cw'), 'ffmpeg', 150, 23)
-    assert seen[seen.index('-ss')+1] == '2.500000000'
+    assert seen[seen.index('-ss')+1] == '1.500000000'
     graph = seen[seen.index('-vf')+1]
-    assert graph.startswith(r'fps=60,select=eq(n\,23),transpose=1')
-    assert graph.replace(r'select=eq(n\,23),', '').startswith(video_overlay.upright('cw', 3))
+    assert graph.startswith(r'fps=60,trim=start_pts=60,select=eq(n\,23),transpose=1')
+    assert graph.replace(r'select=eq(n\,23),', '').startswith(video_overlay.upright('cw', 3, 150))
 
 def test_render_reuses_review_without_fit(session, monkeypatch, tmp_path):
     session.args.fit_only = True
@@ -402,7 +402,13 @@ def test_change_during_export_prevents_delivery(session, monkeypatch, tmp_path, 
     for name in ('layout', 'backings', 'layers', 'strengths'):
         monkeypatch.setattr(overlay_draw, name, lambda *a, **kw: [])
     monkeypatch.setattr(video_overlay, 'encode', lambda *a: (tmp_path/'master.mp4').write_bytes(b'master'))
-    monkeypatch.setattr(video_encode, 'encode', lambda cmd, d: (d/cmd[-1]).write_bytes(b'encoded'))
+
+    def encode(cmd, folder):
+        if video_encode.SHARE in cmd:
+            (folder / video_encode.SHARE).write_bytes(b'encoded')
+        (folder / cmd[-1]).write_bytes(b'encoded')
+
+    monkeypatch.setattr(video_encode, 'encode', encode)
     out = tmp_path/'out'
     targets = video_overlay.fit_targets(out, 'overlay')
     if not fit_only:

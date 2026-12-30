@@ -113,6 +113,7 @@ def test_overlay_command():
     args = parse('--style', 'overlay', '--points', 'marks.json', '--fit-offsets', '--rotate', 'ccw',
                  '--audio', 'replacement.wav')
     cmd = video_overlay.master_command(args, 'ffmpeg', False, 120, 240, True, [(20, 10, 40, 50)])
+    assert cmd[cmd.index('-movie_timescale') + 1] == '48000'
     assert cmd.count('-i') == cmd.count('-protocol_whitelist') == 3
     assert cmd.count('-ss') == 2 and '2:a:0' in cmd and 'pipe:0' in cmd and '-n' in cmd
     graph = cmd[cmd.index('-filter_complex') + 1]
@@ -158,6 +159,40 @@ def test_fit_only_exclusive(tmp_path, monkeypatch):
     assert targets['alignment.jpg'].read_bytes() == b'picture'
     with pytest.raises(ValueError, match='already exists'):
         video_overlay.fit_targets(out, 'overlay')
+
+
+def test_alignment_sheet_flags_lost_positions(tmp_path, monkeypatch):
+    cv2 = pytest.importorskip('cv2')
+    from walkthrough import video_overlay
+
+    # Render the actual fit-only JPEG with one excluded click, one unmarked
+    # interruption, and the same positions tracked again on the next tile.
+    tracks = [dict(name=n) for n in ('head', 'waist', 'left hand')]
+    xy = np.tile([[200., 300.], [240., 680.], [500., 900.]], (6, 1, 1))
+    valid = np.ones((6, 3), bool)
+    valid[2, [0, 2]] = False
+    rows = [[f, name, 420, y] for f in range(6) for name, y in [('head', 300), ('waist', 680)]]
+    model = dict(excluded=[rows[4]], held_out_px=1., per_role_px={}, median_px=1., p90_px=2.,
+                 correction_seconds=0.)
+    monkeypatch.setattr(video_overlay, 'projected', lambda *a: (model, xy, valid))
+    monkeypatch.setattr(video_overlay, 'upright_frame', lambda *a: np.zeros((1280, 720, 3), np.uint8))
+    args = parse('--style', 'overlay', '--points', 'marks.json', '--fit-only')
+    targets = video_overlay.fit_targets(tmp_path / 'fit', 'overlay')
+    video_overlay.run(args, None, tmp_path, 0, 6, False, targets, dict(firstFrame=0, tracks=tracks),
+                      0, {}, rows, None, None)
+    image = cv2.imdecode(np.frombuffer(targets['alignment.jpg'].read_bytes(), np.uint8), cv2.IMREAD_COLOR)
+    tiles = [image[y:y+1280, x:x+720] for y in (64, 1408) for x in (0, 720, 1440)]
+
+    def red(tile, x, y):
+        b, g, r = np.moveaxis(tiles[tile][y-14:y+15, x-14:x+15].astype(int), -1, 0)
+        return ((r > g + 100) & (r > b + 60)).any()
+
+    for x, y in ((200, 300), (500, 900)):
+        assert red(2, x, y) and not red(3, x, y)
+    assert not red(2, 240, 680)
+    # Do not show a calibration error line from a missing position to its click.
+    assert tiles[2][298:303, 275:325].max() < 20
+    assert tiles[3][298:303, 275:325].max() > 100
 
 
 @pytest.mark.parametrize('n,m', [(1, 1), (3, 8), (19, 16)])

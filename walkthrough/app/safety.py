@@ -13,7 +13,7 @@ import threading
 import traceback
 
 
-VERSION = '0.2.0b13'
+VERSION = '0.2.0b14'
 NOT_YET = 'Not comparable yet'
 FATAL = ('Walkthrough hit a problem and has to close. Details were saved to the Walkthrough folder '
          'in your local app data.')

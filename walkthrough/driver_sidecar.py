@@ -60,6 +60,7 @@ MOVED = re.compile(rf'room solve: moved {NUMBER} mm {NUMBER} deg')
 CHANGE = re.compile(r'(\S+): (tracking|coasting|lost|disconnected|uninitialized|acquiring) -> '
                     r'(tracking|coasting|lost|disconnected|uninitialized|acquiring)\s*$')
 OFFLINE = re.compile(r'(\S+?):? disconnected\s*$')
+DETACHED = re.compile(r'(LHR-[0-9A-F]{8}): disconnected from Doorman Dongle \S+ slot \d+\s*$')
 PAIR = re.compile(rb'"pair":\["([^"\\]{1,64})","([^"\\]{1,64})"\]')  # two trackers as one. SteamVR gets the first
 TITLE = 'While you recorded'
 DIFFERENCE = ('This is what the driver reported live while you recorded. The replay is a new calculation from the '
@@ -104,6 +105,7 @@ class Sidecar:
     skipped: int = 0           # pose and event rows that could not be read
     from_events: bool = False  # no poses in the file: coasting and lost come from the state events
     pairs: dict = field(default_factory=dict)  # second tracker of a pair -> the main one
+    detached: list = field(default_factory=list)  # (device, time), no receiver IDs
 
     @property
     def span_s(self):
@@ -329,6 +331,8 @@ def _read(path, pose_hz, cancel):
                     if not log.solves or log.solves[-1]['moved_mm'] is not None or t - log.solves[-1]['t'] > 1:
                         log.solves.append(dict(t=t, keyframes=None, rejected=None, samples=None, rms_urad=None))
                     log.solves[-1].update(moved_mm=float(match[1]), moved_deg=float(match[2]))
+            elif match := DETACHED.match(text):
+                log.detached.append((match[1], t))
             elif match := CHANGE.match(text) or OFFLINE.match(text):
                 if _named(match[1]) and (match[1] in changes or len(changes) < MAX_DEVICES):
                     # Without a new state it was switched off, and is no longer lost.
@@ -482,6 +486,10 @@ def summarize(log, recording_start=None, duration=None, not_worn=None):
                 frame_changes=max(0, len(log.world) - 1))
     if not devices:
         return None
+    # Some builds log the pair but write poses only for its main tracker.
+    if not log.from_events:
+        never.extend(dict(device=second, main=main) for second, main in log.pairs.items()
+                     if second not in log.devices and main in devices)
     live = dict(span_s=_seconds(log.span_s), recording_offset_s=offset, uncovered_s=uncovered,
                 complete=log.complete, pose_rows=log.pose_rows, devices=devices, room=room)
     # Only a log of the whole recording can tell that.
@@ -508,14 +516,14 @@ def _worn_part(device, spans, from_events):
                 largest_jump_m=_seconds(max(jumps)) if jumps else None)
 
 
-def report(path, recording_start=None, duration=None, cancel=None, not_worn=None):
+def report(path, recording_start=None, duration=None, cancel=None, not_worn=None, *, detached=None):
     """Read the driver log of a recording for its report. None: nothing to show, as without the file.
     not_worn: device -> [(start, end)] in recording seconds.
 
     The log is optional. Whatever goes wrong with it costs this section and never the report.
     """
     try:
-        log = _read(path, 0, cancel)
+        log = path if isinstance(path, Sidecar) else _read(path, 0, cancel)
         if log.first_t is None:
             if log.skipped or not log.complete:
                 raise ValueError
@@ -529,6 +537,9 @@ def report(path, recording_start=None, duration=None, cancel=None, not_worn=None
             for row in live['devices'].values():
                 statement(live, row)
             _page(live, None)
+            if detached is not None and live['recording_offset_s'] is not None:
+                detached.extend((name, t - recording_start) for name, t in log.detached
+                                if name in live['devices'] and t >= recording_start)
         return live
     except RunCancelled:
         raise
@@ -595,18 +606,8 @@ def worn(row):
 
 def replay_coasting(section, *, while_worn=False):
     """Seconds and episodes of coasting per device in a report's replay section. None where a time is unknown."""
-    return _replay_time(section, 'coasting', while_worn)
-
-
-def replay_lost(section, *, while_worn=False):
-    """As replay_coasting(), for lost tracking. A device starts out lost: that does not count, and None stands for one
-    that the replay never found."""
-    return _replay_time(section, 'lost', while_worn)
-
-
-def _replay_time(section, state, while_worn):
     states = ('tracking', 'coasting', 'lost', 'disconnected', 'acquiring')
-    totals, current, unknown, found, tracked = {}, {}, set(), set(), set()
+    totals, current, unknown = {}, {}, set()
     timeline = section.get('timeline') if isinstance(section, dict) else None
     offset = section.get('recording_offset_s') if while_worn and isinstance(section, dict) else None
     offset = offset if type(offset) in (int, float) and math.isfinite(offset) else None
@@ -626,18 +627,40 @@ def _replay_time(section, state, while_worn):
                 counts = wear.counted_part(length, wear.worn_seconds(section, device, start + offset, t + offset))
             total[0] += counts
             total[1] -= length > 0 and not counts
-        if kind == 'tracking':
-            found.add(device)
-            tracked.add(device)
-        elif kind == 'disconnected':
-            found.discard(device)
-        if kind == state and (state == 'coasting' or device in found):
+        if kind == 'coasting':
             current[device] = t
             total[1] += 1
     unknown.update(current)  # still in that state when the replay ended: nothing says for how long
-    if state == 'lost':
-        unknown.update(totals.keys() - tracked)
     return {device: None if device in unknown else (_seconds(total[0]), total[1]) for device, total in totals.items()}
+
+
+def replay_lost(section, *, while_worn=False):
+    """Use the same interruptions as Overview. Coasting after a loss is still waiting for tracking to return."""
+    from . import verdicts
+
+    if not isinstance(section, dict) or not isinstance(section.get('timeline'), list):
+        return {}
+    totals = {}
+    for event in section['timeline']:
+        if isinstance(event, dict) and isinstance(device := event.get('device'), str):
+            totals.setdefault(device, None)
+            if event.get('kind') == 'tracking':
+                totals[device] = (0., 0)
+    if not isinstance(section.get('losses'), list):
+        return {}
+    for loss in wear.interruptions(section):
+        if not verdicts.valid_loss(loss):
+            return {}
+        device = loss['device']
+        if not totals.get(device):
+            continue
+        length = wear.lost_seconds(loss) if while_worn else loss['duration_s']
+        if length is None:
+            totals[device] = None
+        elif length:
+            seconds, count = totals[device]
+            totals[device] = (seconds + length, count + 1)
+    return totals
 
 
 def affected(row):
@@ -779,16 +802,33 @@ def _left_out(whole, row):
 
 def replay_note(replay, device):
     """The replay's numbers for the same device, to read next to the live ones. Both count only while it was worn."""
+    from .verdicts import seconds
+
     coasting = replay_coasting(replay, while_worn=True).get(device)
     lost = replay_lost(replay, while_worn=True).get(device)
     if coasting is None or lost is None:
         return ''
-    parts = [f"{verb} for {_length(seconds) if seconds >= .1 else 'less than 0.1 seconds'}"
-             for verb, (seconds, episodes) in (('coasts', coasting), ('loses tracking', lost)) if episodes]
+    parts = []
+    if coasting[1]:
+        parts.append(f"coasts for {_length(coasting[0]) if coasting[0] >= .1 else 'less than 0.1 seconds'}")
+    if lost[1]:
+        parts.append(f"loses tracking for {seconds(lost[0])}" + (' in all' if lost[1] > 1 else ''))
     # A second or so without light on the floor is no reason to speak of being worn.
     left = any((whole := total(replay).get(device)) and whole[0] - counts[0] >= NOTICEABLE_S
                for total, counts in ((replay_coasting, coasting), (replay_lost, lost)))
-    return f" In the replay it {' and '.join(parts) or 'does not coast or lose tracking'}{' while it was worn' * left}."
+    text = f" In the replay it {' and '.join(parts) or 'does not coast or lose tracking'}{' while it was worn' * left}."
+    if coasting[1] and lost[1]:
+        # A return to coasting is still part of the interruption. The live log times the lost state alone.
+        waiting = False
+        for event in replay['timeline']:
+            if not isinstance(event, dict) or event.get('device') != device:
+                continue
+            kind = event.get('kind')
+            if kind in ('lost', 'tracking', 'disconnected'):
+                waiting = kind == 'lost'
+            elif waiting and kind == 'coasting':
+                return text + ' The replay counts the gap until full tracking returns, even if an estimated position comes back first.'
+    return text
 
 
 def render(data):

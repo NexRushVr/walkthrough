@@ -13,8 +13,8 @@ import numpy as np
 from .body_roles import frame
 from . import radio_link
 from .gaps import LINK_STOCK, LINK_WIRED, motion_measured
-from .report import (angle, deg, fmt, groups, load, lower_priority, map_svg, pct, recording_time, station_marker, station_names, table,
-                     wrap, write_report)
+from .report import (angle, deg, fmt, groups, load, lower_priority, map_svg, pct, recording_time, room_stations,
+                     station_marker, station_names, table, wrap, write_report)
 from .radio_log import DEVICE, LOG_INTERVAL, RESET_DONGLE, dongle_mapping, parse_driver_log, parse_logs
 from .recording import inflated
 from .replay import interruptible
@@ -195,11 +195,14 @@ def recorded_receivers(path, incomplete=None):
 def match_slot_curves(info, meta, received, missing, diagnostics):
     """Compare 30-second RF diagnostics with motion-gap rates on the recorded slot."""
     slot_ids = {s for link, _, s in meta['endpoints'] if link == 'doorman'}
-    cumul = [np.r_[0, np.cumsum(v, dtype=np.int64)] for v in (received, missing)]
+    cumul = None
     results = {}
     for name, rows in diagnostics.items():
         if int(name.rsplit(' ', 1)[1]) not in slot_ids:
             continue
+        # Scan the full recording once, only if the device has matching diagnostics.
+        if cumul is None:
+            cumul = [np.r_[0, np.cumsum(v, dtype=np.int64)] for v in (received, missing)]
         when = np.array([end for end, _ in rows])
         rf = np.array([sample.loss for _, sample in rows])
         end = (when - info['capture_start']) / info['bin_s']
@@ -423,7 +426,8 @@ def analyze(info, a, reference=None, receivers=None, diagnostics=None, later=Non
                 result['reason'] = 'The reference tracker has no displacement from itself.'
         for receiver, fit in fits.items():
             radio_fits[receiver][device] = fit
-    data['stations'] = dict(zip(info['stations'], a['base_pos'].tolist()))
+    here = room_stations(info)
+    data['stations'] = {s: p for s, p in zip(info['stations'], a['base_pos'].tolist()) if s in here}
     data['doorman_receivers'] = {receiver: {'trackers': list(fits),
                                           'trackers_with_bearings': [device for device, rows in fits.items() if rows],
                                           'direction': fit_radio(fits, t[-1] / 2)}
@@ -535,8 +539,10 @@ def display_percentage(value, *, exchange=False):
     if 0 < value < .01:
         return '<0.01%'
     shown = f'{value:.2f}'
-    if exchange and value < MAX_LOSS <= float(shown):
-        return f'<{MAX_LOSS}%'
+    if exchange:
+        for limit in (radio_link.CHECK_EXCHANGE_PCT, MAX_LOSS):
+            if value < limit <= float(shown):
+                return f'<{limit}%'
     return shown.rstrip('0').rstrip('.') + '%'
 
 
@@ -567,7 +573,17 @@ DEVICE_LINKS = """
 """
 
 
-def render(data, *, short_stations=True, names=None):
+def session_page(documents, **options):
+    """Render after the driver and placements are known, including when rebuilding a shared copy."""
+    from . import verdicts
+
+    data = documents['loss_map']
+    section = documents.get('driver_log', {}).get('replay')
+    card = verdicts._named_wireless(data, documents.get('body_roles'), section)
+    return render(data, card=card, **options)
+
+
+def render(data, *, short_stations=True, names=None, card=None):
     lead = most_missing(data)
     summary = []
     parts = []
@@ -644,9 +660,11 @@ def render(data, *, short_stations=True, names=None):
     positions = escape(data.get('position_note', 'Position comes from fresh replay poses.'))
     if lead is not None:
         value = data['devices'][lead]['missing_pct']
-        note = (f'<p>{escape(lead)} had the highest share of missing motion samples ({escape(display_percentage(value))}). '
-                'Compare the same movement closer to the receiver.</p>') + note
+        note = f'<p>{escape(lead)} had the highest share of missing motion samples ({escape(display_percentage(value))}).</p>' + note
         parts.insert(0, parts.pop(list(data['devices']).index(lead)))
+    if card:
+        note = (f'<p><strong>Wireless: {escape(card.rating)}</strong> &middot; {escape(card.headline)}</p>'
+                f'<p>{escape(card.meaning)} {escape(card.attempt)}</p>') + note
     return ('<section><h2>Wireless motion samples</h2>' + note +
             '<p>Missing motion samples are counted as a share of expected samples (received plus missing). '
             'Failed radio exchanges are counted as a share of attempts in each reported window. '
@@ -680,18 +698,24 @@ def main(*, priority=lower_priority):
 
 
 def run(cache, out, driver_log=None, *, reference=None, receiver_log=None, live_log=None, summary=None,
-        previous_log=None, incomplete=None):
+        previous_log=None, incomplete=None, recorded=None, defer_page=False):
     """live_log: the session's openhouse.txt. summary: the bug report's info.txt. Both name stock receivers.
     live_log and previous_log, the session before, also count the motion samples of their whole session."""
     info, arrays = load(cache, 'pos', 'quat', 'kind', 'motion', 'base_pos', 'received', 'missing', 'unplaced')
     ref = json.loads(Path(reference).read_bytes()) if reference else None
-    receivers, diagnostics = recorded_receivers(driver_log, incomplete)
+    receivers, diagnostics = recorded if recorded is not None else recorded_receivers(driver_log, incomplete)
     logs = parse_driver_log([receiver_log], info['recording']) if receiver_log else {}
     data = analyze(info, arrays, ref, receivers, diagnostics, dongle_mapping(logs, None),
                    radio_link.stock_receivers(live_log, summary))
     radio_link.add_log_motion(data, info, live_log, previous_log)
     data['driver_sidecar'] = Path(driver_log).name if driver_log else None
     data['receiver_log'] = Path(receiver_log).name if receiver_log else None
+    if defer_page:
+        from .report import SCHEMA_VERSION, write_json
+
+        path = Path(out) / 'loss_map.json'
+        write_json(path, dict(data, schema_version=SCHEMA_VERSION), mode='xb')
+        return path
     return write_report(Path(out), 'loss_map', TITLE, data, render(data, names=station_names(info['stations'], info['channels'])))
 
 

@@ -15,7 +15,7 @@ from time import sleep
 import numpy as np
 
 from . import body_names
-from .report import SCHEMA_TAG, SCHEMA_VERSION, check_report, good_poses, load, lower_priority
+from .report import SCHEMA_TAG, SCHEMA_VERSION, check_report, good_poses, load, lower_priority, room_stations
 
 
 HERE = Path(__file__).resolve().parent
@@ -119,6 +119,8 @@ def pack_coverage(data, bases):
     size = number(data.get('voxel_m'), .2)
     coverage = {}
     for serial, source in obj(data.get('bases')).items():
+        if serial not in bases:
+            continue
         source = obj(source)
         cells = defaultdict(list)
         for row in map(obj, rows(source.get('cells'))):
@@ -346,12 +348,13 @@ def pack_reflections(data, bases):
 
 def room_payload(info, arrays, roles, optical, loss, reflections):
     base_positions = arrays['base_pos'].reshape(-1, 3)
+    here = room_stations(info)
     bases = {serial: {'position': position.round(5).tolist(), 'rotation': rotation.round(7).tolist(),
                       'channel': channel}
              for serial, position, rotation, channel in
-             zip(info['stations'], base_positions, arrays['base_rot'], info['channels'])}
+             zip(info['stations'], base_positions, arrays['base_rot'], info['channels']) if serial in here}
     paths, extents = pack_paths(info, arrays, base_positions, roles)
-    extents.extend(base_positions)
+    extents.extend(base['position'] for base in bases.values())
     corners = np.asarray(extents) if extents else np.array([[-1, 0, -1], [1, 2, 1]])
     lo, hi = corners.min(axis=0), corners.max(axis=0)
     floor_info = obj(obj(roles).get('floor'))

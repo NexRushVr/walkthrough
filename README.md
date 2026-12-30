@@ -35,6 +35,15 @@ Open a recording from openhouse and the main problem is at the top. Each card op
 </tr>
 </table>
 
+## Watch it again
+
+<table>
+<tr>
+<td width="58%"><img src="docs/images/app-watch.png" alt="A 3D figure stands on a floor grid. A dashed red ring marks where the right foot was last seen. Buttons for Play, Loop and Slow are above it and a slider is below"></td>
+<td><b>See the moment in 3D</b><br><br>Press <b>Watch it</b> when a tracker lost tracking or jumped.<br><br>It plays the seconds around the problem, and marks the spot where the tracker was last seen. This is the replay of your recording, not your avatar.</td>
+</tr>
+</table>
+
 ## Is it the tracker or where I wear it?
 
 <table>
@@ -48,7 +57,7 @@ Open a recording from openhouse and the main problem is at the top. Each card op
 
 <table>
 <tr>
-<td width="50%"><p><b>Which tracker has it worst?</b><br>Find the tracker with the most failed radio exchanges.</p><img src="docs/images/app-wireless.png" alt="Wireless shows tracker 4 with 4.31% failed radio exchanges"></td>
+<td width="50%"><p><b>Which tracker has it worst?</b><br>Some failed radio exchanges are normal. See if yours are too many.</p><img src="docs/images/app-wireless.png" alt="Wireless is rated Check because tracker 4 had 4.33% missing motion samples"></td>
 <td width="50%"><p><b>When does the radio get noisy?</b><br>Import scans and see when it was worse than usual.</p><img src="docs/images/app-radio-history.png" alt="Radio history shows some channels getting noisier from 09:16 to 09:31"></td>
 </tr>
 </table>
@@ -113,7 +122,7 @@ Your movement, what each base station reached and where the radio struggled, all
 You need Windows 10 or 11, an internet connection for the install, and 64-bit Python 3.12.
 
 1. **Get Python.** On the [Python 3.12 page](https://www.python.org/downloads/release/python-31210/), scroll to **Files**, download **Windows installer (64-bit)** and run it. Already have a Python? See the note under step 6.
-2. **Get Walkthrough.** Download [walkthrough-0.2.0-beta.13.zip](https://github.com/NexRushVr/walkthrough/releases/download/v0.2.0-beta.13/walkthrough-0.2.0-beta.13.zip). Right-click it, choose **Extract All** and pick a folder you will keep, not one you clean out. The app runs from that folder.
+2. **Get Walkthrough.** Download [walkthrough-0.2.0-beta.14.zip](https://github.com/NexRushVr/walkthrough/releases/download/v0.2.0-beta.14/walkthrough-0.2.0-beta.14.zip). Right-click it, choose **Extract All** and pick a folder you will keep, not one you clean out. The app runs from that folder.
 3. **Open PowerShell there.** Open the extracted folder. If it only holds another folder, open that too, until you see `pyproject.toml`. Click the address bar, type `powershell` and press Enter.
 4. **Install.** Paste this line and press Enter. You do this once for each version.
 

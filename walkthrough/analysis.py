@@ -10,7 +10,7 @@ import zipfile
 
 import numpy as np
 
-from . import battery, extract, jumps, replay, report, saved
+from . import battery, extract, jumps, recalibration, replay, report, saved, wear
 
 
 FILES = saved.ANALYSIS_FILES
@@ -26,6 +26,44 @@ class Analysis:
     identity: str | None = None
     anonymize: bool = False
     tool_hash: str = ''
+    restored: bool = False
+    readings: extract.LaserReadings | None = None
+
+    def prepare_laser(self, section, stage, cancel, root=None):
+        """Complete a new or restored analysis once the report knows when each device was worn."""
+        readings, self.readings = self.readings, None
+        mixed = {d for d in (section.get('worn') or {}).get('devices', {})
+                 if any(when != wear.WHOLE for _, _, when in wear.spans(section, d))}
+        if not mixed:
+            return self.cache
+        with np.load(self.cache, allow_pickle=False) as f:
+            if 'light_planes' not in f:
+                return self.cache
+            mixed.intersection_update(row['device'] for row in json.loads(str(f['light_planes'])))
+            if not mixed:
+                return self.cache
+            recount = 'worn_light' in f
+            if recount:
+                off = json.loads(str(f['worn_light']))['off']
+                if all([tuple(span) for span in off.get(d, [])] == wear.spans(section, d) for d in mixed):
+                    return self.cache
+        extra = extract.worn_light(self.inputs.recording, self.result.roommap, self.cache, section, mixed, stage,
+                                   cancel, readings=readings)
+        replay.check_cancel(cancel)
+        if recount:
+            # Replace a changed count on the private copy. Never leave two members of the same name in the zip.
+            updated = self.cache.with_name('recount.npz')
+            with np.load(self.cache, allow_pickle=False) as f, updated.open('xb') as stream:
+                fields = dict(f)
+                fields['worn_light'] = json.dumps(extra)
+                np.savez_compressed(stream, **fields)
+            replay.check_cancel(cancel)
+            self.cache = updated.replace(self.cache.with_name('cache.npz'))
+        else:
+            self.cache = _append(self.cache, {'worn_light': extra})
+        if self.restored and not self.pending:
+            self.pending = root or saved.location(), self.identity
+        return self.cache
 
     def verify(self, cancel):
         if self.identity:
@@ -76,23 +114,36 @@ def _restore(root, identity, scratch, inputs, recording_hash, cancel):
 
 
 def _completed(cache, recording, result, stage, cancel):
-    """Add what an older version did not save yet: battery reports from the recording, jumps from the saved replay.
+    """Add missing battery reports and calibration marks from the recording, jumps from the saved replay.
     So no new replay is needed. Returns the path that an analysis is saved by, None when nothing was missing."""
     with np.load(cache, allow_pickle=False) as arrays:
         missing = {'battery', 'jumps'} - set(arrays.files)
-        start = json.loads(str(arrays['info']))['capture_start']
+        info = json.loads(str(arrays['info']))
+        start = info['capture_start']
+        if 'calibration_s' not in arrays and recalibration.controllers(info):
+            missing.add('calibration_s')
     if not missing:
         return None
     found = {}
-    if 'battery' in missing:
-        stage('Reading battery reports', .55)
-        found['battery'] = battery.read(recording, start, cancel).devices
+    if 'battery' in missing or 'calibration_s' in missing:
+        pulls = recalibration.Pulls() if 'calibration_s' in missing else None
+        stage('Reading battery reports' if 'battery' in missing else 'Checking for calibration poses', .55)
+        log = battery.read(recording, start, cancel, pulls=pulls)
+        if 'battery' in missing:
+            found['battery'] = log.devices
+        if pulls is not None:
+            with np.load(cache, allow_pickle=False) as arrays:
+                found['calibration_s'] = pulls.marks(info, arrays['pos'], arrays['kind']) if pulls.pairs else []
     if 'jumps' in missing:
         stage('Looking for jumps', .55)
         watch = jumps.Watch()
         # This checks every row as well, so saving need not read the replay a second time.
         extract.read_poses(result.trace, start, [], 0, cancel=cancel, checked=result.checked_trace, watch=watch)
         found['jumps'] = watch.result(start)
+    return _append(cache, found)
+
+
+def _append(cache, found):
     # Added to the verified private copy. Packing all of a long analysis again takes seconds that no Cancel can end.
     with zipfile.ZipFile(cache, 'a', zipfile.ZIP_DEFLATED) as file:
         for name, value in found.items():
@@ -116,7 +167,7 @@ def _noted(inputs, cache):
 
 def analyze(source, scratch, tool, stage, cancel, room, *, anonymize=False, remembered=False,
             keep_scratch=False, no_cache=False, cache_root=None, need_arrays=True, expected_recording=None,
-            expected_room=None, replay_priority='normal', duration_check=None):
+            expected_room=None, replay_priority='normal', duration_check=None, prepare_log=None, readings=None):
     # Reading the recording and the replay takes a while too. One app runs several analyses.
     replay.full_speed(on=replay_priority != 'background')
     archive_hash = None
@@ -167,7 +218,8 @@ def analyze(source, scratch, tool, stage, cancel, room, *, anonymize=False, reme
                 saved.verify_replay(identity, inputs, tool, replay.FULL_OPTIONS, anonymize, cancel)
                 pending = root, identity
             if hit:
-                return Analysis(_noted(inputs, cache), tool, result, cache, pending, identity, anonymize, tool_hash)
+                return Analysis(_noted(inputs, cache), tool, result, cache, pending, identity, anonymize, tool_hash,
+                                restored=True)
 
     room_digest = hashlib.sha256()
     cut = []  # found by the scan, and said later, once, by whoever shows the result
@@ -175,7 +227,9 @@ def analyze(source, scratch, tool, stage, cancel, room, *, anonymize=False, reme
     if duration_check is not None:
         duration_check(seconds, bool(cut))  # may refuse before the replay starts
     # Join on every exit and preserve replay-first error ordering, including trim retries.
-    with extract.decoding(inputs.recording, cancel) if need_arrays else nullcontext() as decoded:
+    after = (lambda: prepare_log(inputs)) if prepare_log and inputs.driver_log else None
+    decoder = extract.decoding(inputs.recording, cancel, after=after, readings=readings)
+    with decoder if need_arrays else nullcontext() as decoded:
         result = replay.run(inputs, scratch, lhtool=tool, cancel=cancel, duration=seconds, progress=stage,
                             keep_scratch=keep_scratch, anonymize=anonymize, room_digest=room_digest,
                             replay_priority=replay_priority)
@@ -191,4 +245,5 @@ def analyze(source, scratch, tool, stage, cancel, room, *, anonymize=False, reme
     saved.verify_replay(identity, inputs, tool, replay.FULL_OPTIONS, anonymize, cancel)
     if reuse:
         pending = root, identity
-    return Analysis(_noted(inputs, cache), tool, result, cache, pending, identity, anonymize, tool_hash)
+    return Analysis(_noted(inputs, cache), tool, result, cache, pending, identity, anonymize, tool_hash,
+                    readings=readings)

@@ -12,6 +12,8 @@ import tempfile
 
 import numpy as np
 
+from . import replay
+
 
 FPS = 60
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)  # no console flash under pythonw
@@ -121,6 +123,8 @@ def ffmpeg_pipe(command, out, name, *, frame_counts=None, render_error=None, **o
             prefix = ''
             try:
                 yield proc
+            except replay.RunCancelled:
+                raise  # The reader closed its pipe. Let Popen wait without reporting a decode error.
             except (OSError, RuntimeError) as error:
                 code = proc.wait()
                 if not code:
@@ -140,13 +144,27 @@ def ffmpeg_pipe(command, out, name, *, frame_counts=None, render_error=None, **o
                     raise RuntimeError(short_video(got, requested, errors, out, name))
 
 
+def video_input(path, first, end=None):
+    """Seek up to a second early so a source frame spanning the cut survives decoding."""
+    seek = max(0, first - FPS)
+    limit = ['-t', f'{(end - seek) / FPS:.9f}'] if end is not None else []
+    return ['-ss', f'{seek / FPS:.9f}', *limit, *media_input(path)]
+
+
+def frame_grid(first):
+    """Convert to the replay clock before trimming, even for cuts between source frames."""
+    # Use the requested timestamp even when the first decoded frame starts later.
+    return f'fps={FPS},trim=start_pts={min(first, FPS)}'
+
+
 def motion(ffmpeg, args, first, count):
     """95th percentile flow after removing camera pan, one sample per frame."""
     import cv2
 
     width, height = 480, 270
-    command = [ffmpeg, '-nostdin', '-v', 'level+error', '-ss', f'{first / FPS:.9f}', *media_input(args.video),
-               '-vf', f'fps={FPS},scale={width}:{height},format=gray', '-frames:v', str(count),
+    cancel = getattr(args, 'cancel', None)
+    command = [ffmpeg, '-nostdin', '-v', 'level+error', *video_input(args.video, first),
+               '-vf', f'{frame_grid(first)},setpts=PTS-STARTPTS,scale={width}:{height},format=gray', '-frames:v', str(count),
                '-an', '-f', 'rawvideo', 'pipe:1']
     signal = []
     previous = None
@@ -154,6 +172,7 @@ def motion(ffmpeg, args, first, count):
                      frame_counts=lambda: (len(signal), count)) as proc:
         with proc.stdout:
             while raw := proc.stdout.read(width * height):
+                replay.check_cancel(cancel)
                 if len(raw) != width * height:
                     break
                 frame = np.frombuffer(raw, np.uint8).reshape(height, width)

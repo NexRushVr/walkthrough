@@ -19,11 +19,12 @@ def live_log(folder, scene, *, second=0, rows=(), end=LENGTH):
     """What the driver gave SteamVR: every tracker stands still, and the second one is never connected."""
     lines = [pose(START + i / 10, name, (.3 * k, 1, 0), connected=second if name == SECOND else 1,
                   valid=second if name == SECOND else 1, result=200)
-             for i in range(round(end * 10)) for k, name in enumerate(scene.names)]
+             for i in range(round(end * 10)) for k, name in enumerate(scene.names)
+             if name != SECOND or second is not None]
     return write(folder / 'recording.driver.jsonl.gz', [*lines, *rows])
 
 
-def built(folder, *, log=None, **options):
+def built(folder, *, log=None, no_trace=False, **options):
     """The pages of a recording in which the second tracker jumps, is lost, disconnects and fits the same place."""
     folder.mkdir()
     scene = Scene(LENGTH)
@@ -40,6 +41,11 @@ def built(folder, *, log=None, **options):
     states = json.loads(str(arrays['states'])) + [[START + 70, SECOND, 'disconnected'], [START + 76, SECOND, 'tracking']]
     arrays['states'] = json.dumps(sorted(states, key=lambda row: row[0]))
     arrays['jumps'] = json.dumps({SECOND: dict(jumps=[[60., .4], [80., .2]], freezes=[[59., 1.]], path=[], path_jump_s=0.)})
+    if no_trace:
+        arrays['states'] = json.dumps([row for row in states if row[1] != SECOND])
+        arrays['jumps'] = '{}'
+        arrays['kind'][:, -1] = 0
+        arrays['seen'][:, -1, 0] = 1
     np.savez_compressed(cache, **arrays)
     (folder / 'stdout.jsonl').write_text('')
     out = folder / 'out'
@@ -94,6 +100,18 @@ def test_details_say_it_once_and_quietly(pair):
     found = [row for row in findings.while_recording(data(pair, 'driver_log')) if row.device == SECOND]
     assert [(row.observation, row.test, row.state) for row in found] == [(line, 'Nothing to do.', findings.CLEAR)]
     assert 'No, SteamVR did not get it' in text(pair, 'driver_log.html')  # the interruption stays in the table
+
+
+@pytest.mark.parametrize('second', [0, None])
+def test_second_tracker_with_no_trace_gets_an_explanation_not_an_alarm(tmp_path, second):
+    out = built(tmp_path / 'missing', rows=[PAIR], no_trace=True, second=second)
+    driver = data(out, 'driver_log')
+    assert [r['device'] for r in driver['replay']['no_position']] == [SECOND]
+    assert SECOND not in v.never_tracked(driver['replay'])
+    assert answer(out).device == FOOT
+    line, = [row for row in findings.while_recording(driver) if row.device == SECOND]
+    assert line.state == findings.CLEAR and 'got no position' in line.observation and WAIST in line.observation
+    assert text(out, 'index.html').count('got no position') == 1
 
 
 def test_a_log_without_the_pair_does_not_speak_of_one(tmp_path):

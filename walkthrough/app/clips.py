@@ -89,8 +89,12 @@ def pick(app, clip, number, active_only):
                 again = again or 'Extending warm-up' in said
                 action = ('Preparing active parts' if active_only else
                           'This clip needs a longer start. Trying again' if again else 'Preparing the clip')
+                if active_only and said.startswith('Part '):
+                    action = 'Active part ' + said.partition(',')[0].removeprefix('Part ')
                 if waited := re.search(r' \(\d+ s elapsed\)', said):
                     action += waited[0]
+                    progress(action, fraction)
+                    return
                 # The replay's first steps report small fractions, which the status line reads as preflight checks.
                 progress(f'{action} ({priority} speed)', max(fraction, .08))
 

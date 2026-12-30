@@ -26,6 +26,7 @@ class Overlay:
         self.bad_rows = 0
         self.status = {"state": "Stopped"}
         self.copied_until = 0
+        self.copied_dock = False
         try:
             self.url = address()
         except ValueError as error:
@@ -109,6 +110,13 @@ class Overlay:
         state = row["state"]
         if state not in ("Starting", "Stopped", "Demo", "LIVE", "Paused", "Waiting for openhouse"):
             raise ValueError("Unknown overlay state")
+        if "check" in row:
+            check = row["check"]
+            if not (isinstance(check, dict) and check.get("kind") in ("running", "ready", "fix", "unknown")
+                    and isinstance(check.get("title"), str) and type(check.get("remaining")) is int
+                    and 0 <= check["remaining"] <= 20 and isinstance(check.get("lines"), list)
+                    and len(check["lines"]) <= 3 and all(isinstance(x, str) for x in check["lines"])):
+                raise ValueError("Incomplete stream check")
         if state == "LIVE" and not (
                 type(row.get("trackers")) is int and type(row.get("stations")) is int
                 and isinstance(row.get("missing"), list) and all(isinstance(x, str) for x in row["missing"])
@@ -226,6 +234,13 @@ class Overlay:
         return True
 
     @safety.action("overlay")
+    def check(self):
+        if not self.child:
+            self.start()
+        if self.child and self.status["state"] != "Demo" and not self.send(b"check"):
+            self.notice = "Could not start the check. Try restarting the overlay."
+
+    @safety.action("overlay")
     def recalibrate(self):
         if self.child and not self.send(b"c"):
             self.notice = "Could not request calibration. Check that the overlay is running."
@@ -263,10 +278,11 @@ class Overlay:
             self.notice = "Could not save the overlay settings. Check your local app data folder."
 
     @safety.action("overlay")
-    def copy_address(self):
+    def copy_address(self, *, dock=False):
         from imgui_bundle import imgui
 
-        imgui.set_clipboard_text(self.url)
+        imgui.set_clipboard_text(self.url + ("dock" if dock else ""))
+        self.copied_dock = dock
         self.copied_until = monotonic()+2
 
     @safety.action("overlay")
@@ -468,7 +484,14 @@ def _status(app):
         imgui.push_text_wrap_pos(0)
         imgui.text_colored(theme.WARN, overlay.notice)
         imgui.pop_text_wrap_pos()
-    if state == "LIVE":
+    check = overlay.status.get("check")
+    if check:
+        imgui.separator_text(check["title"])
+        for line in check["lines"]:
+            imgui.text_wrapped(line)
+        if check["remaining"]:
+            imgui.progress_bar(1-check["remaining"]/20, (-1, 0), f'{check["remaining"]} s')
+    elif state == "LIVE":
         if overlay.status["missing"]:
             imgui.text_wrapped("Missing for floor fit - " + ", ".join(overlay.status["missing"]))
         elif overlay.status.get("guidance"):
@@ -479,6 +502,9 @@ def _status(app):
             imgui.text_wrapped("Floor fitted. Lift a knee to check the preview.")
     if compact:
         imgui.text_wrapped(intro)
+    if state in ("Stopped", "LIVE", "Paused", "Waiting for openhouse") and not (check and check["remaining"]):
+        if _action("Check before stream", "Check now"):
+            overlay.check()
     return True
 
 
@@ -494,6 +520,17 @@ def _setup(app):
         if _action("Forget saved floor", "Forget floor"):
             overlay.forget_floor()
         imgui.end_disabled()
+    imgui.spacing()
+    imgui.separator_text("Private check")
+    imgui.text_wrapped("The check takes 20 seconds. Count your trackers too. Only those the overlay has seen can be checked.")
+    imgui.text_wrapped("In OBS, paste this address in Docks > Custom Browser Docks. Keep the dock out of your capture.")
+    imgui.begin_disabled(not overlay.url)
+    if _action("Copy private dock address", "Copy dock"):
+        overlay.copy_address(dock=True)
+    imgui.end_disabled()
+    if overlay.copied_dock and monotonic() < overlay.copied_until:
+        theme.continue_row("Copied")
+        imgui.text_colored(theme.GOOD, "Copied")
     imgui.spacing()
     imgui.separator_text("Panel settings")
     _controls(overlay)
@@ -512,7 +549,7 @@ def _setup(app):
     if _action("Open preview in browser", "Preview", join=True):
         overlay.preview()
     imgui.end_disabled()
-    if monotonic() < overlay.copied_until:
+    if not overlay.copied_dock and monotonic() < overlay.copied_until:
         theme.continue_row("Copied")
         imgui.text_colored(theme.GOOD, "Copied")
     imgui.spacing()

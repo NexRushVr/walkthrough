@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Callable
 import zipfile
 import zlib
@@ -42,6 +43,7 @@ NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 SESSION_OPTIONS = ('--rate', '20', '--trace', 'trace.jsonl', '--room', 'roommap.json',
                    '--steam-db', '-', '--preinit', '-')
 FULL_OPTIONS = ('--smoothing', '0.06')
+REPLAY_START, REPLAY_END = .08, .55  # before extraction in a full check
 RELEASES = 'https://github.com/YusufOzmen01/openhouse/releases'
 REMEMBERED_ALTERNATIVE = 'Choose Search for lhtool automatically to use it.'
 SELECTED_ALTERNATIVE = 'Omit --lhtool, or choose Search for lhtool automatically in the app, to use it.'
@@ -470,7 +472,7 @@ def pair_dropped(paths: list[Path]) -> Path | Inputs:
     raise ValueError(message)
 
 
-def intake(path, *, scratch: Path | None = None, cancel=None, room_override=None) -> Inputs:
+def intake(path, *, scratch: Path | None = None, cancel=None, room_override=None, metadata_only=False) -> Inputs:
     """Locate a capture and room map, or extract the selected bug-report members."""
     path = local_path(path)
     if not path.is_file():
@@ -480,7 +482,7 @@ def intake(path, *, scratch: Path | None = None, cancel=None, room_override=None
             raise InputError('A zip uses its embedded room. Use --room only with a loose recording.')
         try:
             with zipfile.ZipFile(path) as archive:
-                return _intake_zip(archive, scratch, cancel)
+                return _intake_zip(archive, scratch, cancel, metadata_only=metadata_only)
         except (InsufficientSpace, RunCancelled):
             raise
         except (zipfile.BadZipFile, OSError, EOFError, RuntimeError, zlib.error) as error:
@@ -542,7 +544,7 @@ def reserved_name(name):
             or re.fullmatch(r'(COM|LPT)[1-9\xb9\xb2\xb3]', stem) is not None)
 
 
-def _intake_zip(archive, scratch, cancel):
+def _intake_zip(archive, scratch, cancel, *, metadata_only=False):
     files = [item for item in archive.infolist() if not item.is_dir()]
     names = [item.filename for item in files]
     members = dict(zip(names, files))
@@ -573,6 +575,10 @@ def _intake_zip(archive, scratch, cancel):
                    'openhouse_previous_log': 'logs/openhouse.previous.txt', 'info': 'info.txt'}
     extra = {field: source.split('/')[-1] for field, source in diagnostics.items() if source in members}
     selected.extend((diagnostics[field], name) for field, name in extra.items() if (diagnostics[field], name) != log)
+    if metadata_only:
+        # A candidate page set needs the usual preflight, but the whole archive will be
+        # verified as one file. Never hand the resulting paths to replay or rendering.
+        selected = [(source, name) for source, name in selected if source in (room, 'info.txt')]
     try:
         parent = _scratch_location(scratch)
         _require_space(parent, sum(members[name].file_size for name, _ in selected))
@@ -1181,13 +1187,15 @@ def preflight(source, scratch, tool, stage, cancel=None, room_override=None, *, 
     return inputs, tool, measure(inputs, scratch, stage, cancel, lambda: stage(CUT_OFF_NOTE, .06))
 
 
-def prepare(source, scratch, tool, stage, cancel=None, room_override=None, *, anonymize=False, remembered=False):
+def prepare(source, scratch, tool, stage, cancel=None, room_override=None, *, anonymize=False, remembered=False,
+            metadata_only=False):
     """Validate inputs and choose the tool even if a previous analysis is available."""
     _check_steamvr()
     stage('SteamVR is closed. Checking recording and room map', .01)
     paired = isinstance(source, Inputs)
     zipped = not paired and Path(source).suffix.lower() == '.zip'
-    inputs = source if paired else intake(source, scratch=scratch, cancel=cancel, room_override=room_override)
+    inputs = source if paired else intake(source, scratch=scratch, cancel=cancel, room_override=room_override,
+                                          metadata_only=metadata_only)
     if zipped:
         stage('Zip contains one recording and embedded config/roommap.json', .02)
     elif not inputs.room_note and is_saved_room(inputs.room):
@@ -1299,6 +1307,30 @@ def _no_error_boxes():
         kernel.SetErrorMode(kernel.GetErrorMode() | 0x8001)  # SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX
 
 
+def _trace_seconds(path):
+    """How much recording time the tool has written. Ignore its unfinished last line and never read the whole trace."""
+    if not _physical_entry(path, stat.S_ISREG):
+        return None
+    try:
+        with path.open('rb') as stream:
+            first = stream.readline(16384)
+            size = stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, size - 16384))
+            tail = stream.read(16384).split(b'\n')[:-1]
+        if not tail:
+            return None
+        start, end = (json.loads(line)['t'] for line in (first, tail[-1]))
+        if all(type(t) in (int, float) and math.isfinite(t) for t in (start, end)):
+            return end - start
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        return None  # old tool, busy file or incomplete row: progress is optional
+
+
+def replay_fraction(fraction):
+    """Progress within a normal replay, for a clip or one side of a comparison."""
+    return max(0., min(1., (fraction - REPLAY_START) / (REPLAY_END - REPLAY_START)))
+
+
 def _run_session(command, directory, env, stdout, stderr, cancel, progress=None, replay_priority='normal'):
     with stdout.open('xb') as out, stderr.open('xb') as err:
         _check_steamvr()
@@ -1312,7 +1344,7 @@ def _run_session(command, directory, env, stdout, stderr, cancel, progress=None,
         with process:
             if replay_priority != 'background':
                 full_speed(getattr(process, '_handle', None))
-            elapsed = 0
+            started = time.monotonic()
             try:
                 while True:
                     try:
@@ -1320,9 +1352,9 @@ def _run_session(command, directory, env, stdout, stderr, cancel, progress=None,
                     except subprocess.TimeoutExpired:
                         _check_steamvr()
                         check_cancel(cancel)
-                        elapsed += 1
-                        if progress and elapsed % 10 == 0:
-                            progress(f'Replaying recording ({elapsed} s elapsed)', .08)
+                        if progress:
+                            elapsed = int(time.monotonic() - started)
+                            progress(f'Replaying recording ({elapsed} s elapsed)', REPLAY_START)
             except BaseException:
                 if process.poll() is None:
                     process.terminate()
@@ -1456,11 +1488,13 @@ def restore_result(root, identity, names, scratch, cancel, *, video=False):
 def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, progress=None, keep_scratch=False,
         video_window: tuple[float, float] | None = None, duration=None, room_digest=None,
         anonymize=False, reuse_replay=False, cache_root=None, replay_priority='normal',
-        learn_room: float | None = None, first_seconds: float | None = None, skip_seconds: float = 0.) -> ReplayResult:
+        learn_room: float | None = None, first_seconds: float | None = None, skip_seconds: float = 0.,
+        check_trace=None) -> ReplayResult:
     """Replay a capture and return its scratch outputs only after the guard passes.
 
     With learn_room, replay at most that many seconds without a room map, so lhtool learns the room.
     With first_seconds, replay only that many seconds, with the room map. With skip_seconds, tracking starts that much later.
+    check_trace(path) may reject a running clip at a cancellation point. Partial output is never returned or cached.
     """
     if replay_priority not in REPLAY_PRIORITIES:
         raise ValueError('Choose background, normal or fast replay speed.')
@@ -1547,16 +1581,33 @@ def run(inputs: Inputs, scratch, *, lhtool: Path | None = None, cancel=None, pro
             _check_steamvr()
             check_cancel(cancel)
             return replace(hit, verify_hit=verify)
+    fraction = REPLAY_START
+    span = duration - skip_seconds
+    end = .9 if learn_room is not None else REPLAY_END
+
+    def tick(label, _):
+        nonlocal fraction
+        seconds = _trace_seconds(result.trace)
+        if seconds is not None and 0 < seconds <= span:
+            fraction = max(fraction, REPLAY_START + (end - REPLAY_START) * seconds / span)
+        progress(label, fraction)
+
     if progress:
-        progress(f'Replaying recording ({replay_priority} speed)', .08)
+        progress(f'Replaying recording ({replay_priority} speed)', fraction)
     command = _tool_command(tool) + ['session', capture.name, *SESSION_OPTIONS, *options]
     env = _offline_env(directory, inputs.model_scale)
     real_room = _real_room()
     copied_room = room if video_window is not None else None
     before = _room_snapshot(real_room, copied_room=copied_room)
     guard_message = 'The real room folder changed during the replay: stop and check'
+
+    def poll():
+        check_cancel(cancel)
+        check_trace(result.trace)
+
     try:
-        exit_code = _run_session(command, directory, env, result.stdout, stderr, cancel, progress, replay_priority)
+        exit_code = _run_session(command, directory, env, result.stdout, stderr, poll if check_trace else cancel,
+                                 tick if progress else None, replay_priority)
     finally:
         try:
             after = _room_snapshot(real_room, copied_room=copied_room)

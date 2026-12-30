@@ -256,7 +256,7 @@ def plan(stations, *, lead=None, color=AMBER, cone=None, points=(), notes=()):
     return draw_plan
 
 
-def signal(device, level):
+def signal(device, level, *, missing=None):
     """Level runs from 0 to 1. None means the recording has no receiver readings."""
     def draw_signal(draw, x, y, w, h, k):
         frame(draw, x, y, w, h, k)
@@ -286,6 +286,14 @@ def signal(device, level):
         label(draw, b, cy + r*1.4, 'Receiver', anchor=.5)
         left, right, bar = x + 40*k, x + w - 40*k, y + h*.79
         draw.add_line((left, y + h*.58), (right, y + h*.58), home.LINE)
+        if missing is not None:
+            label(draw, middle, bar - 40*k, 'Motion samples', anchor=.5, width=right-left)
+            mark = right - (right-left) * missing / 100
+            draw.add_rect_filled((left, bar-4*k), (right, bar+4*k), AMBER, 4*k)
+            draw.add_rect_filled((left, bar-4*k), (mark, bar+4*k), home.BLUE, 4*k)
+            label(draw, left, bar + 12*k, 'Arrived', home.BLUE)
+            label(draw, right, bar + 12*k, 'Missing', AMBER, anchor=1)
+            return
         label(draw, (left+right)/2, bar - 40*k, 'Average signal at receiver', anchor=.5, width=right-left)
         draw.add_rect_filled((left, bar-4*k), (right, bar+4*k), home.LINE, 4*k)
         if level is None:

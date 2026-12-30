@@ -583,10 +583,10 @@ def test_the_replay_note_says_lost_tracking_too():
     section = replay_section(*start, (10, HAND, 'coasting'), (10.5, HAND, 'lost'), (18.5, HAND, 'tracking'))
     assert ds.replay_lost(section) == {HEAD: (0., 0), HAND: (8., 1)}
     assert ds.replay_note(section, HAND) == (
-        ' In the replay it coasts for 0.5 seconds and loses tracking for 8.0 seconds.')
+        ' In the replay it coasts for 0.5 seconds and loses tracking for 8 seconds.')
     assert ds.replay_note(section, HEAD) == ' In the replay it does not coast or lose tracking.'
     section = replay_section(*start, (10, HAND, 'lost'), (18, HAND, 'tracking'))
-    assert ds.replay_note(section, HAND) == ' In the replay it loses tracking for 8.0 seconds.'
+    assert ds.replay_note(section, HAND) == ' In the replay it loses tracking for 8 seconds.'
     # Switched off and on again: it starts out lost once more.
     section = replay_section(*start, (10, HAND, 'disconnected'), (12, HAND, 'lost'), (15, HAND, 'tracking'))
     assert ds.replay_note(section, HAND) == ' In the replay it does not coast or lose tracking.'
@@ -595,6 +595,16 @@ def test_the_replay_note_says_lost_tracking_too():
     assert ds.replay_lost(section)[HAND] is None and ds.replay_note(section, HAND) == ''
     section = replay_section((0, HEAD, 'tracking'), (0, HAND, 'lost'))
     assert ds.replay_note(section, HAND) == ''
+
+
+def test_replay_loss_includes_estimated_positions_until_tracking_returns():
+    section = replay_section((0, HAND, 'tracking'), (3, HAND, 'lost'), (5, HAND, 'coasting'),
+                             (5.1, HAND, 'lost'), (5.5, HAND, 'acquiring'), (5.8598, HAND, 'tracking'))
+    assert ds.replay_lost(section)[HAND] == (section['losses'][0]['duration_s'], 1)
+    assert '2.86 seconds' in ds.replay_note(section, HAND)
+    assert 'estimated position' in ds.replay_note(section, HAND)
+    section = replay_section((0, HAND, 'tracking'), (1, HAND, 'lost'), (2, HAND, 'disconnected'))
+    assert ds.replay_lost(section)[HAND] is None
 
 
 def test_replay_coasting_from_the_report():

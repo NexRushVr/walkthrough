@@ -186,6 +186,56 @@ def test_trace_loss_is_an_interpolation_barrier(tmp_path, loss):
             assert not valid[6:11].any()
 
 
+@pytest.mark.parametrize('state, old_pose', [('lost', 0.), ('disconnected', .1)])
+@pytest.mark.parametrize('strict', [False, True])
+def test_invalid_pose_clock_does_not_move_dropout(tmp_path, state, old_pose, strict):
+    from walkthrough.video_tracking import _poses, _sample
+
+    # A 100 Hz replay sampled for 60 fps video. A disconnected device can
+    # retain an old pose time, even while reports arrive on schedule.
+    rows = [dict(serial='device', t=t, pt=t, valid=True, state='tracking',
+                 position=[t, 1, 1], orientation=[1, 0, 0, 0]) for t in np.arange(41) / 100]
+    rows[20].update(valid=False, state=state, pt=old_pose, position=[99, 99, 99])
+    path = tmp_path / 'trace.jsonl'
+    path.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+    raw = _poses(path, 0)['device']
+    grid = np.arange(25) / 60
+    xyz, _, lit = _sample(raw, grid, strict=strict)
+    assert not lit[12]  # 0.2 s, the missing position
+    assert lit[0] and lit[6] and lit[18]  # earlier positions and recovery remain measured
+    assert xyz[12, 0] == pytest.approx(.2)
+    assert not _sample(raw, grid + .5/60, strict=strict)[2][11:13].any()
+    if strict:
+        assert not lit[10:15].any()  # no camera fitting across this smoothing window
+
+
+@pytest.mark.parametrize('origin', [0., 100.])
+def test_split_panel_does_not_light_interpolated_edges_of_a_silence(origin):
+    from walkthrough.video_tracking import _sample
+
+    grid = np.arange(37) / 60
+    rows = np.array([[origin + t - origin, 1, t, 1, 1, 1, 0, 0, 0] for t in grid if t <= .1 or t >= .5])
+    xyz, _, lit = _sample(rows, grid)
+    assert not lit[7:30].any()
+    assert lit[:7].all() and lit[30:].all()
+    assert xyz[18, 0] == pytest.approx(.3)  # keep the orange path for drawing
+
+
+def test_split_panel_marks_extrapolation_outside_pose_times(tmp_path):
+    from walkthrough.video_tracking import _poses, _sample
+
+    grid = np.arange(15) / 60
+    rows = [dict(serial='device', t=t + .01, pt=t, valid=True, state='tracking',
+                 position=[t, 1, 1], orientation=[1, 0, 0, 0]) for t in grid[1:-1]]
+    path = tmp_path / 'trace.jsonl'
+    path.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+    raw = _poses(path, 0)['device']
+    assert np.array_equal(raw[:, 0], grid[1:-1])
+    _, _, lit = _sample(raw, grid)
+    assert not lit[0] and not lit[-1]
+    assert lit[1:-1].all()
+
+
 def test_nonconvergence_is_not_approvable(monkeypatch):
     opt = pytest.importorskip('scipy.optimize')
     real = opt.least_squares

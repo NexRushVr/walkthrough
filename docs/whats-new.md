@@ -1,5 +1,39 @@
 # What's new
 
+## Beta 14 (0.2.0b14)
+
+Analyses that beta 13 saved still work, without another replay. The first time you open such a recording again, Walkthrough adds the new checks to it. That can take a few minutes, longest for a long evening. From then on it opens in a few seconds.
+
+**New answers**
+
+- **Watch it.** When a tracker lost tracking or jumped, **Overview** and **Timeline** have a **Watch it** button. It plays about ten seconds around that moment in 3D, with the tracker in red. Pause it, loop it, slow it down or turn the room with the mouse. Where the replay had no position, you see a dashed ring and no made-up movement.
+- **What happened just before?** Next to an interruption, Walkthrough now says what it could still measure: no light from the base stations, light that did not fit the position, or no motion data at all. It adds one thing to try. When the recording cannot tell, it says so. It does not guess at a cause such as your body being in the way.
+- **Which part of my video is clean?** **Timeline > Take list** finds the OBS videos that belong to your recordings by the date and time in their names. For each video it lists where the replay jumped, froze or lost a tracker and where you moved for 10 seconds or longer without a marked problem. **Copy times** and **Save as subtitles** take the list to your video editor. This needs FFmpeg.
+- **Ready to go live?** **Live overlay > Check before stream** takes 20 seconds. Stand still, turn around once, and it says **Ready** or names up to three things to fix, such as a tracker that stays lost or a base station that gives no light. A private page for an OBS dock shows the same answer. It never appears in the normal Browser source.
+- **Possible calibrations.** If you play with Index controllers, blue marks on **Timeline** show when you seem to have calibrated: arms out, both triggers pulled. Walkthrough cannot see whether VRChat accepted it.
+
+**Fewer false alarms**
+
+- **Wireless** no longer turns yellow because of ordinary retries. It says **Check** when a device fails 12% of its radio exchanges on average, reaches 20% in a single reading, or really misses motion data. With ordinary receivers, which do not report failed exchanges, it now judges the missing motion data. It used to say "Not enough data".
+- **Wireless** also says **Check** when a tracker's radio went away and came back two times or more, or when it missed 20% of its motion data for half a minute. An average hides both. A tracker that you put away, or switched off once or twice, does not count. If every device stopped at the same moment, it points to the PC or a receiver and not to one tracker. When a **Good** leaves such a time out, it says so.
+- **Room coverage** and **Laser timing** now leave out the time when a tracker was not worn, and ignore saved base stations that this recording never saw.
+- **Home** leaves out a check that cannot say anything about your setup. Every page is still in the sidebar.
+
+**Faster**
+
+- Opening an unchanged recording again shows its answer almost at once and the whole report within about three seconds. It used to take about 20 seconds for a short recording and over a minute for a long one. Walkthrough checks first that neither the recording nor the report has changed. It keeps no second copy of the report.
+- **Trim this clip** stops a try that cannot work early. A difficult clip took about 40% less time in our test.
+- While a recording is replayed, the bar now shows how far it is.
+
+**Fixes**
+
+- In exported videos, a lost tracker is drawn as lost for the whole gap. Before, a few frames could look tracked. The alignment sheet marks such a position with a red X.
+- A cut that starts between two camera frames no longer puts the video one frame ahead of the tracking.
+- How long a tracker was lost is now the same number on every page.
+- **Another version** replays again when SteamVR's size corrections have changed.
+- The MCP server names base stations like the app does.
+- Some difficult sentences are plain now.
+
 ## Beta 13 (0.2.0b13)
 
 The first time you open a recording again, it is replayed once more instead of using its saved analysis. After that it is quick again.

@@ -1,6 +1,6 @@
 """Private, non-destructive recording cuts and independent replay checks."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
 import gzip
 from itertools import groupby, zip_longest
@@ -28,6 +28,13 @@ def _rows(path, start, end, cancel):
                 replay.check_cancel(cancel)
             if '"state"' not in line:
                 continue
+            # Parse only the fields parity uses on known rows. Other formats still go through JSON.
+            if match := extract.LHTOOL_ROW.fullmatch(line):
+                t = float(match[1])
+                if start <= t < end:
+                    yield dict(t=t, serial=match[2], valid=match[3] == '1', state=match[4],
+                               position=tuple(map(float, match[5].split(','))))
+                continue
             row = json.loads(line)
             if start <= row['t'] < end:
                 yield row
@@ -52,22 +59,34 @@ class NoTracking(ValueError):
     """The selected range has no tracked position to compare."""
 
 
+class _Mismatch(ValueError):
+    """A complete tick already proves this start cannot pass."""
+
+
 def parity(full, cut, start, end, cancel=None):
     """Compare every trace sample per device, on the original host clock."""
+    pairs = zip_longest(_frames(full, start, end, cancel), _frames(cut, start, end, cancel))
+    samples, changes, poses, worst = _compare(pairs)
+    if not poses:
+        raise NoTracking('no comparable valid positions after warm-up')
+    return f'PASS ({samples} samples, {changes} transitions, {poses} poses, max {worst:.6f} m)'
+
+
+def _compare(pairs):
     last = {}
     samples = poses = changes = 0
     worst = 0.
-    for original, selected in zip_longest(_frames(full, start, end, cancel), _frames(cut, start, end, cancel)):
+    for original, selected in pairs:
         if original is None or selected is None or len(original[1]) != len(selected[1]):
-            raise ValueError('trace sample counts differ')
+            raise _Mismatch('trace sample counts differ')
         if abs(original[0] - selected[0]) > CLOCK_S:
-            raise ValueError('sample clocks diverged')
+            raise _Mismatch('sample clocks diverged')
         for expected, row in zip(original[1], selected[1]):
             d = row['serial']
             if expected['serial'] != d:
-                raise ValueError('device roster differs')
+                raise _Mismatch('device roster differs')
             if expected['state'] != row['state'] or bool(expected['valid']) != bool(row['valid']):
-                raise ValueError('state or validity transitions differ')
+                raise _Mismatch('state or validity transitions differ')
             samples += 1
             if d in last and last[d] != row['state']:
                 changes += 1
@@ -75,15 +94,57 @@ def parity(full, cut, start, end, cancel=None):
             if row['valid']:
                 pos, other = expected.get('position'), row.get('position')
                 if not pos or not other or len(pos) != 3 or len(other) != 3:
-                    raise ValueError('missing valid position')
+                    raise _Mismatch('missing valid position')
                 error = math.dist(pos, other)
                 if not math.isfinite(error) or error > POSITION_M:
-                    raise ValueError(f'position error {error:.4f} m exceeds {POSITION_M:g} m')
+                    raise _Mismatch(f'position error {error:.4f} m exceeds {POSITION_M:g} m')
                 worst = max(worst, error)
                 poses += 1
-    if not poses:
-        raise NoTracking('no comparable valid positions after warm-up')
-    return f'PASS ({samples} samples, {changes} transitions, {poses} poses, max {worst:.6f} m)'
+    return samples, changes, poses, worst
+
+
+@contextmanager
+def _watch(full, start, end, cancel):
+    """Reject only on a complete tick. A short read cannot prove a missing row or the end of a tick."""
+    pending = []
+    offset = 0
+
+    def check(path):
+        nonlocal offset
+        if offset is None:
+            return
+        try:
+            with path.open('rb') as stream:
+                stream.seek(offset)
+                count = 0
+                while line := stream.readline(1 << 20):
+                    if count % 4096 == 0:
+                        replay.check_cancel(cancel)
+                    count += 1
+                    if not line.endswith(b'\n'):
+                        if len(line) == 1 << 20:
+                            offset = None  # unsupported row, leave it to the completed check
+                        break  # read it again once the writer has finished it
+                    offset += len(line)
+                    if b'"state"' not in line:
+                        continue
+                    row = json.loads(line)
+                    if not start <= row['t'] < end:
+                        continue
+                    if pending and pending[0]['t'] != row['t']:
+                        tick = pending[0]['t'], sorted(pending, key=lambda r: r['serial'])
+                        _compare([(next(reference, None), tick)])
+                        pending.clear()
+                    pending.append(row)
+        except _Mismatch:
+            raise
+        except (OSError, ValueError, KeyError, TypeError):
+            # Some tools don't share the file, or write another format. Wait for normal parity.
+            if offset:
+                offset = None
+
+    with closing(_frames(full, start, end, cancel)) as reference:
+        yield check
 
 
 def _outside(start, end, latest, cut):
@@ -225,8 +286,8 @@ def clip_room(room, stdout):
     return json.dumps(slim).encode(), len(saved['rooms']) - len(kept)
 
 
-def package(inputs, path, start, end, digest, cancel=None, *, unvalidated=False, cut_off=None, room=None):
-    """room is clip_room's result. Without it the room map is copied whole."""
+def _capture(inputs, path, start, end, cancel, cut_off, room):
+    """Only these two members are inputs to lhtool."""
     room_bytes, left_out = room or (inputs.room.read_bytes(), None)
     if not 0 <= start < end or not math.isfinite(end):
         raise ValueError('Use finite recording seconds with 0 <= from < to.')
@@ -234,35 +295,47 @@ def package(inputs, path, start, end, digest, cancel=None, *, unvalidated=False,
         with archive.open(_member('recording/clip.lhraw'), 'w', force_zip64=True) as member:
             origin = _window(inputs.recording, member, start, end, cancel, cut_off)
         archive.writestr(_member('config/roommap.json'), room_bytes)
-        with path.with_suffix('.log.gz').open('x+b') as buf:
-            aligned = _sidecar(inputs.driver_log, buf, origin + start, origin + end, cancel)
-            if aligned:
-                buf.seek(0)
-                with archive.open(_member('recording/clip.driver.jsonl.gz'), 'w', force_zip64=True) as log:
-                    replay._copy(buf, log, cancel)
-        # Never import source filenames, info.txt or opaque log text into a note.
-        note = (f"recording: clip.lhraw\nPrivate recording.\ntrimmed from {digest} "
-                f"at {start:.6f} to {end:.6f} s.\n"
-                + ('Matching driver rows kept. ' if aligned else 'No aligned driver rows kept. ')
-                + 'Wall-clock logs and unaligned rows omitted.\n')
-        if left_out is None:
-            note += 'Room map copied whole.\n'
-        else:
-            note += (f"Room map: {left_out} other saved room{'s' if left_out != 1 else ''} left out, "
-                     'with the Bluetooth names. The station list is whole.\n')
-        if unvalidated:
-            note += 'Replay parity unvalidated.\n'
-        if inputs.clip and inputs.clip.get('sha256'):
-            offset = inputs.clip['start_s']
-            note += (f"original recording {inputs.clip['sha256']} at "
-                     f"{offset + start:.6f} to {offset + end:.6f} s.\n")
-            if inputs.clip.get('archive_sha256'):
-                note += f"original archive {inputs.clip['archive_sha256']}\n"
-            if inputs.clip.get('content_sha256'):
-                note += f"recording content {inputs.clip['content_sha256']}\n"
-        if inputs.room_note or replay.is_saved_room(inputs.room):
-            note += replay.CLIP_ROOM_MARKER + '\n'
-        archive.writestr(_member('info.txt'), note)
+    return origin, left_out
+
+
+def _finish(inputs, archive, path, start, end, digest, cancel, origin, left_out, unvalidated):
+    """Read the driver's whole log only for the cut we keep."""
+    with path.with_suffix('.log.gz').open('x+b') as buf:
+        aligned = _sidecar(inputs.driver_log, buf, origin + start, origin + end, cancel)
+        if aligned:
+            buf.seek(0)
+            with archive.open(_member('recording/clip.driver.jsonl.gz'), 'w', force_zip64=True) as log:
+                replay._copy(buf, log, cancel)
+    # Never import source filenames, info.txt or opaque log text into a note.
+    note = (f"recording: clip.lhraw\nPrivate recording.\ntrimmed from {digest} "
+            f"at {start:.6f} to {end:.6f} s.\n"
+            + ('Matching driver rows kept. ' if aligned else 'No aligned driver rows kept. ')
+            + 'Wall-clock logs and unaligned rows omitted.\n')
+    if left_out is None:
+        note += 'Room map copied whole.\n'
+    else:
+        note += (f"Room map: {left_out} other saved room{'s' if left_out != 1 else ''} left out, "
+                 'with the Bluetooth names. The station list is whole.\n')
+    if unvalidated:
+        note += 'Replay parity unvalidated.\n'
+    if inputs.clip and inputs.clip.get('sha256'):
+        offset = inputs.clip['start_s']
+        note += (f"original recording {inputs.clip['sha256']} at "
+                 f"{offset + start:.6f} to {offset + end:.6f} s.\n")
+        if inputs.clip.get('archive_sha256'):
+            note += f"original archive {inputs.clip['archive_sha256']}\n"
+        if inputs.clip.get('content_sha256'):
+            note += f"recording content {inputs.clip['content_sha256']}\n"
+    if inputs.room_note or replay.is_saved_room(inputs.room):
+        note += replay.CLIP_ROOM_MARKER + '\n'
+    archive.writestr(_member('info.txt'), note)
+
+
+def package(inputs, path, start, end, digest, cancel=None, *, unvalidated=False, cut_off=None, room=None):
+    """room is clip_room's result. Without it the room map is copied whole."""
+    origin, left_out = _capture(inputs, path, start, end, cancel, cut_off, room)
+    with zipfile.ZipFile(path, 'a') as archive:
+        _finish(inputs, archive, path, start, end, digest, cancel, origin, left_out, unvalidated)
     return origin
 
 
@@ -304,7 +377,7 @@ class _Clip:
         return f'Clip {self.number} [{self.start:.6f}, {self.end:.6f}) s, {warmup}'
 
 
-def _stage(clip, inputs, digest, full, tool, scratch, cleanup, progress, fraction, cancel,
+def _stage(clip, inputs, digest, full, tool, scratch, cleanup, progress, fraction, limit, cancel,
            *, no_cache, cache_root, anonymize, replay_priority, cut_off=None, room=None):
     clip.target.parent.mkdir(parents=True, exist_ok=True)
     for first in (_starts(clip.start) if full else [clip.start]):
@@ -315,8 +388,7 @@ def _stage(clip, inputs, digest, full, tool, scratch, cleanup, progress, fractio
         with TemporaryFolder(dir=scratch) as attempt:
             folder = Path(attempt)
             packed = folder / 'clip.zip'
-            origin = package(inputs, packed, first, clip.end, digest, cancel, unvalidated=full is None,
-                             cut_off=cut_off, room=room)
+            origin, left_out = _capture(inputs, packed, first, clip.end, cancel, cut_off, room)
             # Validate the exact file that will be renamed. Never open the final
             # path for writing, even when scratch is on a different volume.
             with NamedTemporaryFile(dir=clip.target.parent, prefix='.walkthrough-', suffix='.zip', delete=False) as dest:
@@ -329,17 +401,27 @@ def _stage(clip, inputs, digest, full, tool, scratch, cleanup, progress, fractio
                 raise OSError('Incomplete recording copy. Check available space and retry.')
             status = 'unvalidated'
             if full:
+                # Leave room for the comparison and, if needed, a longer retry.
+                before = fraction
+
+                def checking(said, step):
+                    nonlocal fraction
+                    fraction = before + .9 * (limit - before) * replay.replay_fraction(step)
+                    progress(said, fraction)
+
                 selected = replay.intake(staged, scratch=folder, cancel=cancel)
-                cut = replay.run(selected, folder, lhtool=tool, cancel=cancel, reuse_replay=not no_cache,
-                                 cache_root=cache_root, anonymize=anonymize, replay_priority=replay_priority,
-                                 progress=lambda said, _: progress(said, fraction))
+                start, end = origin + clip.start, origin + clip.end
                 try:
-                    status = parity(full.trace, cut.trace, origin + clip.start, origin + clip.end, cancel)
+                    with _watch(full.trace, start, end, cancel) as check:
+                        cut = replay.run(selected, folder, lhtool=tool, cancel=cancel, reuse_replay=not no_cache,
+                                         cache_root=cache_root, anonymize=anonymize, replay_priority=replay_priority,
+                                         progress=checking, check_trace=check if first else None)
+                    status = parity(full.trace, cut.trace, start, end, cancel)
                 except NoTracking as error:
                     # States already matched, so a longer warm-up cannot add a position.
                     raise NoTracking(f'{detail}. No tracked positions in this range. '
                                      'Choose a longer one.') from error
-                except ValueError as error:
+                except _Mismatch as error:
                     replay.check_cancel(cancel)
                     if first == 0:
                         raise ValueError(f'{detail}. Replay parity FAIL: {error}. Even from recording start '
@@ -350,6 +432,7 @@ def _stage(clip, inputs, digest, full, tool, scratch, cleanup, progress, fractio
             result = f'{detail}. Replay parity {status}'
             with staged.open('r+b') as stream:
                 with zipfile.ZipFile(stream, 'a') as archive:
+                    _finish(inputs, archive, packed, first, clip.end, digest, cancel, origin, left_out, full is None)
                     archive.writestr(_member('validation.txt'), result + '\n')
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -447,10 +530,14 @@ def trim(source, out, *, start=None, end=None, clip=None, active_only=False, pre
                 raise FileExistsError('Output already exists. Choose a new destination.')
             selection = _Clip(clip or clip_number or number, a, b, target)
             fraction = .6 + .35 * (i-1) / len(ranges)
+            limit = .6 + .35 * i / len(ranges)
+
+            def part(said, step):
+                progress(f'Part {i} of {len(ranges)}, {said}' if active_only else said, step)
 
             def stage(selection):
                 return _stage(selection, inputs, digest, None if no_validate else full, lhtool,
-                              scratch, cleanup, progress, fraction, cancel, no_cache=no_cache,
+                              scratch, cleanup, part, fraction, limit, cancel, no_cache=no_cache,
                               cache_root=cache_root, anonymize=anonymize, replay_priority=replay_priority,
                               cut_off=lambda: cut.add(True), room=room_map)
 

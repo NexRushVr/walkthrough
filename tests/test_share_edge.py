@@ -87,7 +87,7 @@ def test_cancel_ends_the_wait_for_edge(tmp_path, monkeypatch):
     assert clock.now < 61
 
 
-def _lives(pid):
+def _lives(pid, wait_ms=0):
     from ctypes import wintypes
 
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
@@ -98,7 +98,7 @@ def _lives(pid):
     if not handle:
         return False
     try:
-        return kernel.WaitForSingleObject(handle, 0) != 0
+        return kernel.WaitForSingleObject(handle, wait_ms) != 0
     finally:
         kernel.CloseHandle(handle)
 
@@ -157,7 +157,8 @@ def test_every_process_of_the_hidden_edge_ends_and_nothing_else(tmp_path, monkey
         with pytest.raises(replay.RunCancelled if kind == 'stay' else RuntimeError):
             share._render_pngs('edge', tmp_path, tmp_path, lambda *args: None, cancel)
         first, helper = map(int, note.read_text().split())
-        assert not _lives(first)
+        # In a venv the first process is started by a launcher, and ends a moment after it.
+        assert not _lives(first, 10_000)
         assert _lives(helper) == refused
         assert _lives(other.pid)
         assert refused or len(left) > 3 and not left[-1]  # waited for until the last one was gone

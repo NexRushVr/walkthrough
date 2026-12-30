@@ -28,28 +28,25 @@ NEXT = {
 NEEDS_TOOL = replay.APP_MISSING_LHTOOL, replay.PICKED_MISSING
 
 
-def publish(app, source, again):
-    """On the worker, before the replay. again() starts the full check of this recording once more.
-
-    Nothing here may stop the full check, except the player's Cancel."""
+def publish(app, source, again, *, background=False):
+    """With a saved headline, read the full log in the background from the start."""
     late = []
     try:
-        look = first_look.read(source, hidden=app.anonymize, late=late)
+        look = None if background else first_look.read(source, hidden=app.anonymize, late=late)
     except replay.RunCancelled:
         raise
     except Exception as error:
         safety.record('first look', error)
         return
-    if late:
-        # The full check of the same recording once more: its whole answer is there, or on its way. Another recording
-        # would have taken both away. looking comes first here, because poll() clears it last.
+    if background or late:
+        # Retrying this recording keeps its finished first look or the reader already working on it.
         if app.looking is not None or app.first_look and first_look.STILL not in app.first_look[0].lines:
             return
-    reader = app.looking = object() if late else None
+    reader = app.looking = object() if background or late else None
     if look is not None:
         app.first_look, app.looked_at = (look, again), source
         app.wake()
-    if late:
+    if reader:
         Thread(target=_read_on, args=(app, reader, look, source, again), name='walkthrough-first-look', daemon=True).start()
 
 
@@ -121,6 +118,13 @@ def draw(app):
     """Overview without a report, but with a first look. False when there is none."""
     from . import panels
 
+    if app.preview is not None:
+        theme.heading('Overview', theme.emphasis())
+        tips.colored(theme.WARN, 'Saved answer. Still checking that this is the same recording.')
+        tips.text(app.preview)
+        return True
+    if app.preview_changed:
+        tips.colored(theme.WARN, 'The recording changed. Checking it again.')
     if app.first_look is None or app.data is not None:
         return False
     found, look = card(app), app.first_look[0]

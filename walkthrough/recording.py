@@ -454,7 +454,7 @@ class DeviceState:
 class Packet:
     """WirelessPacket (only the fields the analyses use are kept, offsets as the C++)."""
     __slots__ = ('pulses', 'lh2', 'has_imu', 'imu_raw', 'imu_ts', 'has_battery', 'battery', 'version_change',
-                 'new_version', 'has_event', 'event_value', 'event_ts', 'has_input')
+                 'new_version', 'has_event', 'event_value', 'event_ts', 'has_input', 'trigger')
 
     def __init__(self):
         self.clear()
@@ -473,6 +473,7 @@ class Packet:
         self.event_value = 0
         self.event_ts = 0
         self.has_input = False
+        self.trigger = None
 
 
 def _reconstruct_ts(msb, ref, ts):
@@ -594,6 +595,7 @@ def legacy_decode(msb, p, off, n, out):
                 if b & 1:
                     r = q + 2
                 if b & 4:
+                    out.trigger = p[r]
                     r += 1
                 if b & 2:
                     r += 4
@@ -711,6 +713,7 @@ class Wv2Decoder:
                         if not legacy_decode(msb, buf, 0, ln + 1, tmp):
                             return False
                         out.has_input = tmp.has_input
+                        out.trigger = tmp.trigger
                     else:
                         out.has_input = True
                 elif cs == 0xff:
@@ -763,6 +766,7 @@ class Sink:
     def on_endpoint(self, e): pass
     def on_attach(self, serial, ep, host): pass
     def on_radio_reset(self, serial, ep, host, why): pass
+    def on_trigger(self, serial, ep, host, value): pass
     def on_report(self, serial, ep, host, report_id, length): pass
     # slot 0/1 of a report; ok = decoded; imu_ticks = None or unwrapped ticks of this packet's IMU
     # version = the decoder's protocol state when the packet arrived (0 legacy/probing, 1 Wv2, 2 waiting)
@@ -885,6 +889,8 @@ class _WirelessParser:
             if new:
                 self.last_imu_ticks = t
             self.sink.on_imu(self.serial, self.ep, host, t, _IMU6.unpack(pkt.imu_raw), new, known)
+        if pkt.trigger is not None and self.version == 1 and self.known == (1, 0):
+            self.sink.on_trigger(self.serial, self.ep, host, pkt.trigger)
         if pkt.has_battery:
             self.sink.on_battery(self.serial, self.ep, host, pkt.battery)
         if pkt.has_event:

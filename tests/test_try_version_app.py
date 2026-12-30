@@ -83,6 +83,7 @@ def test_from_overview_to_the_question(app, texts, monkeypatch, size, scale):
         render()
         assert app.tab == view.TAB and not app.draw_failures
         assert view.QUESTION in texts and set(tv.LIMITS) <= set(texts)
+        assert not any('Both versions replayed' in line for line in texts)
         press(render, view.CHOOSE)
         assert picked == [True]
         press(render, 'This session')

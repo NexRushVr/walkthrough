@@ -2,6 +2,9 @@
 
 ## What the pages show
 
+When you reopen an unchanged recording, the app opens the same report in its original folder.
+Each saved analysis remembers its latest report and headline without keeping another copy of the pages.
+
 | Page | Question it helps with | Evidence |
 | --- | --- | --- |
 | Timeline | Where did tracking fail or movement speed up? | One-second motion bands, recording-clock evidence and ranked clips. |

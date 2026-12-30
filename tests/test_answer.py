@@ -18,14 +18,15 @@ from walkthrough.app import answers, safety
 RIGHT, LEFT = 'Tracker 11', 'Tracker 10'
 START = [(0., RIGHT, 'tracking'), (0., LEFT, 'tracking')]
 REPEAT = 'What to try: Repeat the move facing another way, then face the original direction and try again.'
-VERSION = 'Checked with Walkthrough 1.2.3.'
+VERSION = 'Wireless: Check. Checked with Walkthrough 1.2.3.'
 WARNED = ' Walkthrough also shows a warning.'
 
 
 def lines(app):
     text = answer.text(app.data, '1.2.3')
     rows = text.split('\n')
-    assert len(rows) == 5 and all(rows) and rows[-1] == VERSION
+    assert len(rows) == 5 and all(rows)
+    assert rows[-1] == f"Wireless: {app.data.cards['Wireless'].rating}. Checked with Walkthrough 1.2.3."
     for private in (anonymize.SERIAL, re.compile(r'[\\/]|Tracker \d|Base station \d|receiver \w*\d', re.I)):
         assert not private.search(text.replace('USB 3', '')), text
     return rows
@@ -188,7 +189,7 @@ def test_copy_button_in_a_small_window(opened, widgets, clipboard):
         render()
         assert '##More detail' not in widgets
         press(render, 'Copy answer')
-    assert clipboard[0].endswith(f'\nChecked with Walkthrough {safety.version_text()}.')
+    assert clipboard[0].endswith(f'\nWireless: Check. Checked with Walkthrough {safety.version_text()}.')
 
 
 def test_a_jump_or_a_freeze_leads(opened):

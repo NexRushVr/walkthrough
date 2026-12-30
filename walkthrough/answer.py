@@ -136,7 +136,7 @@ def text(data, version):
     else:
         longer = v.passed_over(data.losses, data.replay, length) if kind == 'lost' else ''
         happened = _happened(kind, losses, silent) + f' {longer}' * bool(longer) + _also_moved(kind, result, rows)
-    lost = len(v._dict(data.replay).get('no_position') or ())
+    lost = len(v._without_position(data.replay) or ())
     if kind == 'good' and result.rating != v.GOOD and lost:
         happened += f" The replay never found a position for {lost} device{'' if lost == 1 else 's'}."
     if kind != 'unknown' and result.also and (live := jump_verdict.while_recording(driver, data.replay, length)):
@@ -148,9 +148,11 @@ def text(data, version):
         happened += ' Time when a tracker was not worn does not count.'
     part = (held if kind == 'good' else
             'not known' if kind == 'unknown' else _part(result, data.body))
+    wireless = data.cards.get('Wireless')
+    link = f'Wireless: {wireless.rating}. ' if wireless and not wireless.detail_only else ''
     return '\n'.join((
         f'Tracking: {result.rating}. {happened}{_warned(kind, result.warning)}',
         f'When: {_when(kind, result, losses, length, data.replay, times)}',
         f'Body part: {part}.',
         f'What to try: {_advice(result, data)}',
-        f'Checked with Walkthrough {version}.'))
+        f'{link}Checked with Walkthrough {version}.'))

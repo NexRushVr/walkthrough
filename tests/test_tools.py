@@ -1,6 +1,9 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
+import numpy as np
 import pytest
 
 from fixtures.make_synthetic import BOX, DEVICES, blocker_room, one_base_short_room, receiver_room
@@ -29,6 +32,24 @@ def test_loss_bearing_recovered(tools, tmp_path):
     direction = result['devices'][DEVICES[1]]['direction']
     assert direction['bearing_deg'] == pytest.approx(113, abs=15), direction
     assert direction['fitted_best_to_worst_pp'] == pytest.approx(4, abs=.1)
+
+
+def test_slot_curves_only_scan_motion_for_matching_slots(tools):
+    _, loss_map, _ = tools
+    info = {'capture_start': 100., 'bin_s': .1}
+    meta = {'endpoints': [['doorman', 0, 1]]}
+    # Twenty 30-second windows with increasing motion loss and matching RF loss.
+    missing = np.repeat(np.arange(20, dtype=np.uint32), 300)
+    received = 100 - missing
+    windows = [(100. + (i + 1) * 30, SimpleNamespace(loss=i)) for i in range(20)]
+    diagnostics = {'other slot 2': windows}
+    with patch.object(loss_map.np, 'cumsum', wraps=np.cumsum) as sums:
+        assert loss_map.match_slot_curves(info, meta, received, missing, diagnostics) == {}
+        sums.assert_not_called()
+
+    diagnostics['receiver slot 1'] = windows
+    assert loss_map.match_slot_curves(info, meta, received, missing, diagnostics) == {
+        'receiver slot 1': {'correlation': 1., 'windows': 20}}
 
 
 def test_one_base_short_room(tools, tmp_path):

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Walkthrough · Private check</title>
+<style>
+* {box-sizing:border-box}
+body {margin:0; background:#141720; color:#ebf2ff; font:16px/1.4 "Segoe UI",sans-serif; overflow-wrap:anywhere}
+main {max-width:32rem; margin:auto; padding:clamp(12px,4vw,24px); --ink:#99caff}
+main[data-kind=ready] {--ink:#77ebbc}
+main[data-kind=fix], main[data-kind=unknown] {--ink:#ffc477}
+header {display:flex; align-items:center; gap:8px; color:#aabbd2; font-weight:600; font-size:.78rem; letter-spacing:.08em}
+header::before {content:""; width:9px; height:9px; background:var(--ink); border-radius:50%}
+h1 {margin:10px 0; font-size:clamp(21px,7vw,30px); line-height:1.15; color:var(--ink)}
+p {margin:.6em 0}
+p+p {border-top:1px solid #364253; padding-top:.6em}
+progress {width:100%; height:7px; accent-color:var(--ink)}
+</style>
+<main>
+<header>WALKTHROUGH · PRIVATE</header>
+<section aria-live="polite">
+<h1>Connecting…</h1>
+<progress hidden max="20"></progress>
+<div></div>
+</section>
+</main>
+<script src="/dock.js"></script>
+</html>

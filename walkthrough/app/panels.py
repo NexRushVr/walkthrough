@@ -1,17 +1,17 @@
 """Render a completed Walkthrough report in the desktop tabs."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 import json
 
 from imgui_bundle import IM_COL32, imgui, implot
 import numpy as np
 
-from walkthrough import body_names, loss_map, model_scale, replay, tool_identity
-from walkthrough.report import check_report, mapped_names, pct, recording_time, station_name, validated_reports
+from walkthrough import body_names, loss_map, model_scale, radio_link, recalibration, replay, tool_identity
+from walkthrough.report import check_report, mapped_names, pct, recording_time, station_name, unused, validated_reports
 
 from . import (answers, battery, finding, home, live, moments, radio as radio_over_time, theme, tips, tracker_map, try_version,
-               view3d)
+               view3d, watch)
 from .textures import Image
 
 
@@ -78,6 +78,7 @@ class PanelData:
     _roll: tuple | None = None
     _clips: tuple = ()
     origin: dict | None = None  # the room origin facts of the driver log report. Older reports have none.
+    take_list: object | None = None
 
     @cached_property
     def activity_image(self):
@@ -192,12 +193,16 @@ class PanelData:
         """(columns, rows). The one place that has the serial numbers beside the names, unless IDs are hidden."""
         names, origin = self.station_names, ((self.origin or {}).get('replay') or {}).get('base')
         serials = any(station_name(station) != name for station, name in names.items())
+        missing = 'Not seen' if self.ranked_stations else 'Not measured'
+        rows = []
+        for station, base in self.coverage['bases'].items():
+            serial = [station if names[station] != station else ''] if serials else []
+            counts = (missing, '-', '-', '-') if unused(base) else (
+                f'{sum(d["seen"] for d in base["devices"]):,}', f'{sum(d["expected"] for d in base["devices"]):,}',
+                base['lit_voxels'], base['shadow_voxels'])
+            rows.append((names[station], 'Origin' if station == origin else '', base['channel'] or '-', *serial, *counts))
         return ('Base station', 'Role', 'Station channel', *(['Serial number'] if serials else []), 'Laser passes detected',
-                'Expected passes', 'Well-lit areas', 'Areas with very little detected light'), [
-            (names[station], 'Origin' if station == origin else '',
-             base['channel'] or '-', *([station if names[station] != station else ''] if serials else []), f'{sum(d["seen"] for d in base["devices"]):,}',
-             f'{sum(d["expected"] for d in base["devices"]):,}', base['lit_voxels'], base['shadow_voxels'])
-            for station, base in self.coverage['bases'].items()]
+                'Expected passes', 'Well-lit areas', 'Areas with very little detected light'), rows
 
     @cached_property
     def placed(self):
@@ -240,8 +245,11 @@ class PanelData:
 
     @cached_property
     def default_wireless(self):
-        lead = self.cards['Wireless'].device
-        if not lead or loss_map.exchange_percentage(self.radio['devices'].get(lead, {})) is None:
+        card = self.cards['Wireless']
+        lead = card.device
+        row = self.radio['devices'].get(lead, {})
+        if not lead or (loss_map.exchange_percentage(row) is None and
+                        (card.kind not in ('motion', 'gap') or loss_map.percentage(row.get('missing_pct')) is None)):
             lead = loss_map.most_missing(self.radio)
         return self.wireless_names.index(lead) if lead else 0
 
@@ -544,6 +552,7 @@ def overview(app):
         rebuild_placements(app)
         return
     if data:
+        watch.button(app)
         _answer(app, data.cards['Tracking'])
     overview_notes(app)
     _overview_rest(app)
@@ -556,6 +565,8 @@ def overview_lines(app, *, brief=False):
     """Warnings and job messages: (color, text). A brief list leaves the report's standing notices to More detail."""
     data, lines = app.data, []
     if data:
+        if not brief and (observation := recalibration.before(data)):
+            lines.append((theme.ACCENT, observation))
         # The full clip warning is already pinned below the page.
         room_note = None if app.result.room_note == replay.CLIP_ROOM_NOTE else app.result.room_note
         lines += [(theme.WARN, note) for note in (data.cards['Tracking'].warning, room_note, app.result.recording_note,
@@ -820,10 +831,18 @@ def radio(app):
         serial = names[app.radio_device]
         row = devices[serial]
         value = loss_map.exchange_percentage(row)
-        tips.text('Failed radio exchanges   ' + loss_map.display_percentage(value, exchange=True) if value is not None
-                  else 'Receiver readings unavailable for this device.')
+        motion = app.data.cards and app.data.cards['Wireless'].kind == 'motion'
+        if motion and value is None:
+            tips.text('This check uses motion samples. It leaves out power changes and long silences.')
+        else:
+            tips.text('Failed radio exchanges   ' + loss_map.display_percentage(value, exchange=True) if value is not None
+                      else 'Receiver readings unavailable for this device.')
         if row.get('motion_measured', True):
-            tips.text('Missing motion samples   ' + loss_map.display_percentage(row.get('missing_pct')))
+            if motion:
+                active = radio_link.rows(app.data.replay).get(serial, {}).get('active_missing_pct')
+                tips.text('Missing while sending   ' + radio_link.active_share(active))
+            label = 'Missing in the whole recording' if motion else 'Missing motion samples'
+            tips.text(label + '   ' + loss_map.display_percentage(row.get('missing_pct')))
             tips.separator('Missing motion samples over time')
             tips.text(f"{app.data.radio['time_bin_s']:g} seconds per point. Higher means more missing samples.")
         seconds, loss = app.data.timelines[serial]
@@ -862,7 +881,12 @@ def radio(app):
                 if tips.header('Expert   /   Direction estimate'):
                     imgui.text_unformatted(f'{bearing:.0f}°')
         else:
-            tips.text(row['direction'].get('reason') or 'Not enough data to estimate receiver bearing.')
+            reason = row['direction'].get('reason')
+            tips.text({
+                'Fewer than 300 usable pose bins.': 'There are too few positions to tell where the receiver might be.',
+                'Loss did not change with bearing.': 'The tracker missed about the same share of movement readings '
+                                                     'in each direction from your head.',
+            }.get(reason, reason or 'Not enough data to estimate receiver bearing.'))
         tips.text('Missing motion samples are gaps in recorded movement. Receivers report failed radio '
                            'exchanges separately. Neither percentage measures tracking interruptions.')
         if _header('Details   /   Motion samples and radio exchanges by device', 'Details   /   By device'):
@@ -935,6 +959,8 @@ def _moved_stations(app):
 
 
 def base_stations(app):
+    from walkthrough.occlusion_map import coverage_note
+
     if app.tab == 'Base stations':
         _room_origin(app)
         _moved_stations(app)
@@ -946,11 +972,13 @@ def base_stations(app):
     if not bases:
         tips.text('No placed base stations in the saved room.')
     else:
-        if len(bases) == 1:
-            tips.colored(theme.WARN, 'Coverage is from one base station.')
-        tips.text('These checks cover the whole recording. They cannot identify the cause of an interruption.')
-        detailed = app.tab == 'Base station details'
         ranked = app.data.ranked_stations
+        if len(ranked) == 1:
+            tips.colored(theme.WARN, 'Coverage is from one base station.')
+        if note := coverage_note(app.data.coverage):
+            tips.text(note)
+        tips.text('These checks cannot identify the cause of an interruption.')
+        detailed = app.tab == 'Base station details'
         for rank, i, name, note in ranked if detailed else ranked[:3]:
             imgui.push_id(i)
             if tips.button('Show area'):
@@ -1026,6 +1054,11 @@ def _ruler(app, clips, start, end):
                 draw.add_text((left+4*k, y+29*k), IM_COL32(28, 39, 57, 255), '!')
             if imgui.is_item_hovered() and left-4*k <= mouse <= max(left+8*k, right):
                 closest = row
+    for t in recalibration.times(app.data.activity):
+        if start <= t <= end:
+            at = x + width * (t-start)/(end-start)
+            draw.add_line((at, y+26*k), (at, y+55*k), home.BLUE, 3*k)
+            draw.add_triangle_filled((at-6*k, y+24*k), (at+6*k, y+24*k), (at, y+32*k), home.BLUE)
     if closest:
         imgui.set_tooltip('\n'.join(filter(None, (evidence(closest, app.data.station_names), moments.when(app, closest['start_s'])))))
         if imgui.is_item_clicked():
@@ -1105,13 +1138,28 @@ def activity(app):
         end = start + 30
     start, end = moments.window(app, start, end, duration)
     moments.box(app)
+    marks = recalibration.times(data)
+    if marks:
+        tips.colored(theme.ACCENT, 'Blue marks show possible calibrations. You pulled both triggers with your arms out.')
+        for i, t in enumerate(marks):
+            label = recording_time(t)
+            if i:
+                theme.continue_row(label, button=True)
+            if tips.button(label):
+                app.show_moment(None, t)
     if data.get('unplaced_problems'):
         tips.colored(theme.WARN, timeline_page.unplaced_warning(data['unplaced_problems']))
     fast = app.focus_group == 'highlights'
     tips.separator(highlights[1] if fast else f'Problem clips ({len(clips)})')
-    if focus is not None and not moments.describe(app, clips):
+    if focus in marks and app.focus_device is None:
+        tips.text(f'Possible calibration at {recording_time(focus)}.')
+    elif focus is not None and not moments.describe(app, clips):
         label = _focused_label(app, highlights[2] if fast else clips)
         tips.text(label or 'No clip matches the selected moment.')
+        if label and not fast and (clue := finding.focus_clue(app)):
+            tips.text(clue[0])
+            tips.text('What to try: ' + clue[1])
+        watch.button(app)
         if clock := moments.sentence(app, focus):
             tips.text(clock)
     tips.text('Time in recording (min:sec)    /    Red marks tracking interruptions. Amber marks other problems.'
@@ -1141,8 +1189,8 @@ def activity(app):
             values = list(app.clip_roll)
             values[i] = imgui.slider_float(label, values[i], 0., 120., '%.1f')[1]
             app.clip_roll = tuple(values)
-        tips.text('Private ZIPs include extra replay warm-up, starting at 15 s and extending back to '
-                  'the recording start if needed. The entire displayed range must pass the parity check.')
+        tips.text('To get tracking started, the private ZIP includes up to 15 seconds before the clip, or more if needed. '
+                  'Walkthrough saves the clip only if tracking throughout it matches the full replay.')
     anonymous = app.anonymize or app.result.anonymized
     allowed = app.result.source is not None and not (anonymous or app.result.synthetic)
     if app.result.synthetic:
@@ -1296,8 +1344,17 @@ def _overview_details(app):
 def draw(app):
     from . import first_look
 
+    if app.player is not None:
+        watch.draw(app)
+        return
     if app.tab == 'Overview' and first_look.draw(app):
         return
+    if (app.tab == 'Timeline' and app.data and app.result and not app.anonymize
+            and not app.result.synthetic and not app.result.anonymized):
+        from . import takes
+
+        if takes.draw(app):
+            return
     found = finding.find(app)
     if found is None:
         page(app)
@@ -1310,6 +1367,10 @@ def draw(app):
             name = 'Recording'
         theme.beside_heading(name, theme.emphasis())
         imgui.spacing()
+    if app.tab == 'Overview' or (app.tab == 'Timeline' and app.tab not in app.expanded):
+        if event := watch.selection(app):
+            action = finding.Action('Watch it', lambda: watch.open_clip(app, event), keep=True)
+            found = replace(found, actions=(action, *found.actions))
     finding.draw(app, found, lambda: page(app, brief=True))
 
 

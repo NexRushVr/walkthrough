@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import stat
+from secrets import token_hex
 
 from . import extract, inventory, model_scale, replay, report, safe_tree
 from .app.safety import _private_directory
@@ -25,6 +26,8 @@ ANALYSIS_FILES = (*REPLAY_FILES, 'cache.npz')
 DEMO_FILES = ('demo.npz', 'demo.driver.jsonl.gz', 'demo-reflections.json', 'demo-events.jsonl',
               'demo-log.txt', 'demo-route.npz')
 _FORMATS = (REPLAY_FILES, ANALYSIS_FILES, DEMO_FILES)
+ANSWER = 'answer.json'
+_WRITING = re.compile(r'answer-[0-9a-f]{16}\.tmp')
 
 
 def location():
@@ -173,10 +176,13 @@ def _marker(name, manifest):
 def _inspect(path):
     """A directory name alone never proves ownership. Require our exact published format."""
     children = {p.name for p in path.iterdir()}
+    # Only an otherwise complete analysis may have a report reference or an interrupted update.
+    extras = {n for n in children if n == ANSWER or _WRITING.fullmatch(n)}
+    children -= extras
     names = next((group for group in _FORMATS if children == {_MANIFEST, _OWNER, *group}), None)
-    if names is None:
+    if names is None or extras and names != ANALYSIS_FILES:
         raise OSError('Unexpected analysis contents.')
-    files = {name: _file(path / name) for name in (*names, _MANIFEST, _OWNER)}
+    files = {name: _file(path / name) for name in (*names, _MANIFEST, _OWNER, *extras)}
     with _reader(path / _MANIFEST) as stream:
         manifest = stream.read(4096)
     with _reader(path / _OWNER) as stream:
@@ -193,6 +199,39 @@ def _inspect(path):
     except (ValueError, TypeError, RecursionError) as error:
         raise OSError('Invalid analysis manifest.') from error
     return identity, digests, files
+
+
+def stamp(entry, answer):
+    """Bind the report to this replay, including changes with restored write times."""
+    from . import video
+
+    identity, digests, _ = _inspect(entry)
+    signatures = {}
+    for name in digests:
+        with _reader(entry / name):
+            signatures[name] = video._signature(entry / name)
+    return key(identity, entry.name, digests, signatures, answer)
+
+
+def remember(entry, identity, answer):
+    """Only update the existing analysis. Clear or eviction may have won since rendering."""
+    with _directory(entry.parent):
+        with safe_tree.held(entry):
+            actual, digests, _ = _inspect(entry)
+            if actual != identity or digests.keys() != set(ANALYSIS_FILES):
+                return
+            writing = entry / f'answer-{token_hex(8)}.tmp'
+            stream = writing.open('xb')
+            try:
+                with stream:
+                    stream.write(answer)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                writing.replace(entry / ANSWER)
+            except OSError:
+                writing.unlink(missing_ok=True)
+                raise
+        _prune(entry.parent, MAX_BYTES)
 
 
 def restore(root, identity, names, scratch, cancel=None):

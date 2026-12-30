@@ -16,6 +16,7 @@ import numpy as np
 from . import (anonymize, catalog, extract, inventory, jump_verdict, jumps, loss_map, model_scale, reach, replay, report,
                saved, tool_identity, verdicts, wear)
 from .body_roles import ROLES, not_worn, placement
+from .report import unused
 from .safe_tree import TemporaryFolder, make_dir
 
 
@@ -90,7 +91,7 @@ def mapped_bases(data):
 
 
 def stations(data):
-    names = set(mapped_bases(data))
+    names = {s for s, base in mapped_bases(data).items() if not unused(base)}
     events = (data[0].get('inputs') or {}).get('replay_events') or {}
     names.update(events.get('stations', []))
     section = data[4].get('replay') or {}
@@ -101,7 +102,7 @@ def stations(data):
     names.update(group['base'] for group in rejections.get('groups', []) if group.get('base'))
     names.update(run['correction_base'] for group in rejections.get('groups', [])
                  for run in group.get('runs', []) if run.get('correction_base'))
-    names.update(p['base'] for p in data[3]['pairs'] if p.get('base'))
+    names.update(p['base'] for p in data[3].get('pairs', []) if p.get('base'))
     return names
 
 
@@ -180,11 +181,6 @@ def same_pose(a, b):
                for x, y in zip(v, w))
 
 
-def unused(row):
-    channel, active = row.get('channel'), row.get('active_s')
-    return type(channel) is int and channel == 0 and catalog.number(active) and active == 0
-
-
 def room_signature(a, b):
     """Compare parsed stations only. Return evidence categories, never station identifiers."""
     first, second = mapped_bases(a), mapped_bases(b)
@@ -194,7 +190,8 @@ def room_signature(a, b):
     differences = []
     if private:
         # Maps keep retired stations. One that neither recording saw cannot change the result.
-        idle = {k for k in filter(physical_id, first.keys() & second.keys()) if unused(first[k]) and unused(second[k])}
+        idle = {k for k in filter(physical_id, first.keys() | second.keys())
+                if all(k not in bases or unused(bases[k]) for bases in (first, second))}
         if first.keys() - idle and second.keys() - idle:
             first, second = ({k: row for k, row in bases.items() if k not in idle} for bases in (first, second))
 
@@ -350,24 +347,28 @@ def measured_passes(data, row):
 
 
 def coverage_rating(data):
-    """A whole-room rating needs one usable row per tracker at every station."""
+    """A whole-room comparison needs one usable row per worn tracker at each station heard."""
     devices = data[0]['devices'].keys()
     if not data[3]['pairs']:
         return verdicts.UNKNOWN
     for base in mapped_bases(data).values():
+        if unused(base):
+            continue
         rows = base.get('devices')
         if (not isinstance(rows, list) or len(rows) != len(devices)
-                or not all(measured_passes(data, row) for row in rows)
+                or not all(measured_passes(data, row) or verdicts._dict(row).get('not_worn') is True for row in rows)
                 or {row.get('device') for row in rows} != devices):
             return verdicts.UNKNOWN
     return verdicts.coverage(data[2], supported=True, paired=True).rating
 
 
 def base_metrics(data, name, station):
-    rejections = (data[4].get('replay') or {}).get('rejections')
+    section = data[4].get('replay') or {}
+    rejections = section.get('rejections')
     runs = None
     if station and rejections and rejections['counts_match']:
-        runs = sum(g['count'] for g in rejections['groups'] if g['base'] == station and g['device'] == name)
+        runs = sum(len(wear.worn_runs(section, g)) if 'runs' in g else g['count']
+                   for g in rejections['groups'] if g['base'] == station and g['device'] == name)
     rows = mapped_bases(data).get(station, {}).get('devices') or []
     row = next((r for r in rows if isinstance(r, dict) and r.get('device') == name), {})
     expected, seen = row.get('adjusted_expected'), row.get('adjusted_seen')
@@ -447,6 +448,8 @@ def analyze(a, b, mappings=(), roles=()):
             changes = deltas(base_metrics(a, x, s), base_metrics(b, y, t))
             bases.append(dict(base=label, side='both' if s and t else 'A' if s else 'B', metrics=changes))
         row = dict(device=f'pair-{index}', role=name, metrics=values, bases=bases, worn_time=worn)
+        if a[2].get('worn_only') or b[2].get('worn_only'):
+            row['worn_light'] = True
         if worn:
             row['left_out'] = {key: sum(loss['device'] == device and not wear.counts(loss)
                                         for loss in wear.interruptions(side[4]['replay']))
@@ -464,7 +467,7 @@ def analyze(a, b, mappings=(), roles=()):
                 total[key] = round(total[key] + row['metrics']['pose_minutes'][key], 6)
     result = dict(warnings=warnings, room=room, room_notes=room_notes, role_minutes=totals, pairs=rows)
     result['summary'] = dict(_summary(a, b, matched, result, duplicate),
-                             worn=covers(rows) if any(row['worn_time'] for row in rows) else '')
+                             worn=covers(rows) if any(row['worn_time'] or row.get('worn_light') for row in rows) else '')
     # Shown beside the caveats too: a moved station changes the room map, and this is the part that still holds then.
     if not duplicate and _overlap(a[0], b[0]) is False and (light := reach.compare(a, b)):
         result['summary']['two_stations'] = light
@@ -476,8 +479,10 @@ def analyze(a, b, mappings=(), roles=()):
 def covers(pairs):
     """Which part of the recordings the rows of these pairs cover."""
     worn = [pair for pair in pairs if pair.get('worn_time')]
+    light = ('Station checks leave out time when a device was not worn.'
+             if any(pair.get('worn_light') for pair in pairs) else '')
     if not worn:
-        return 'Each row covers the full session.'
+        return light or 'Each row covers the full session.'
     names = dict.fromkeys(pair['role'] if pair['role'] != 'unknown' else pair['device'] for pair in worn)
     jumped = any(verdicts._dict(verdicts._dict(pair.get('metrics')).get('large_jumps')).get(side) is not None
                  for pair in worn for side in 'ab')
@@ -487,7 +492,7 @@ def covers(pairs):
         a, b = (sum(verdicts._dict(pair.get(key)).get(side) or 0 for pair in worn) for side in 'ab')
         if a or b:
             text += f' This leaves out {a} {one}{"" if a == 1 else "s"} in A and {b} in B.'
-    return text + ' Everything else covers the full session.'
+    return text + ' ' + (light or 'Everything else covers the full session.')
 
 
 def _overlap(a, b):
@@ -626,6 +631,7 @@ def _summary(a, b, matched, result, duplicate):
             add(f'{subject} {label}', item['a'], item['b'], unit)
         add(f'{subject} failed radio exchanges', *receiver_rates(a, x, b, y), '%')
         checks += jump_verdict.change(subject, values['large_jumps'], values['pose_minutes'])
+    add('Wireless', *(verdicts._named_wireless(s[1], s[0], s[4].get('replay')).rating for s in (a, b)), ratings=True)
     add('Room coverage', coverage_rating(a), coverage_rating(b), ratings=True)
     add('Tracker placements', *(verdicts.trackers(s[0]).rating for s in (a, b)), ratings=True)
     return dict(caveats=[], checks=checks)

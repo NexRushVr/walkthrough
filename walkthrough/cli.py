@@ -1,7 +1,7 @@
 """Build a set of offline Walkthrough pages from an openhouse capture."""
 
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import os
@@ -16,12 +16,12 @@ os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
 import numpy as np
 
 from . import analysis, anonymize as privacy, saved
-from . import (ab, body_roles, catalog, compare, driver_log, extract, inventory, light_planes, loss_map,
-               occlusion_map, radio_cli, replay, role_map, room3d, safe_tree, station_check, timeline,
+from . import (ab, body_roles, catalog, compare, driver_log, driver_sidecar, extract, inventory, light_planes, loss_map,
+               occlusion_map, radio_cli, replay, role_map, room3d, room_origin, safe_tree, station_check, timeline,
                timeline_page, tool_identity, trim, video)
 from .arguments import argument_parser
 from .findings import PAGES, write_index as _write_index
-from .report import DATA_STEMS, load, lower_priority, run_digest, station_names, write_json, write_page, write_report
+from .report import DATA_STEMS, html_page, load, lower_priority, run_digest, station_names, write_json, write_page, write_report
 
 
 OUTPUT_FILES = (*(f'{stem}.json' for stem in DATA_STEMS),
@@ -39,6 +39,7 @@ class RunResult:
     recording_note: str | None = None
     anonymized: bool = False
     source: Path | replay.Inputs | None = None
+    motion: object | None = field(default=None, repr=False, compare=False)
 
 
 
@@ -112,28 +113,70 @@ def _check_output(out):
             number += 1
 
 
+@dataclass
+class _EarlyLog:
+    """One fresh analysis only. Never put the live log in a saved replay."""
+    signature: tuple
+    receivers: tuple
+    incomplete: bool
+    story: room_origin.Story | None
+    poses: driver_sidecar.Sidecar
+
+    @classmethod
+    def read(cls, inputs):
+        path = inputs.driver_log
+        if path.suffix.lower() != '.gz':
+            return None
+        try:
+            signature = replay.file_signature(path.stat())
+            incomplete = []
+            receivers = loss_map.recorded_receivers(path, lambda: incomplete.append(True))
+            story = None if inputs.openhouse_log else driver_log._sidecar_story(path)
+            poses = driver_sidecar._read(path, 0, None)
+            return cls(signature, receivers, bool(incomplete), story, poses)
+        except replay.RunCancelled:
+            raise
+        except Exception:
+            return None  # Leave damaged or unavailable logs to the normal report readers.
+
+    def current(self, path):
+        try:
+            return self.signature == replay.file_signature(path.stat())
+        except OSError:
+            return False
+
+
 def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, stdout=None, current_log=None,
                     anonymize=False, demo_route=None, pre_roll=timeline.PRE, post_roll=timeline.POST, entries=None, tool=None,
-                    granted=None):
+                    granted=None, prepare_laser=None, early=None):
     stage('Analyzing body roles', 0.70)
     body_roles.run(cache, staged, entries=entries)
     stage('Analyzing wireless loss', 0.76)
     named = dict(live_log=inputs.openhouse_log, summary=inputs.info, previous_log=inputs.previous_log) if inputs else {}
     if log is not None and log.suffix.lower() == '.gz':
         said = inputs is None or inputs.recording_note  # a cut-off recording has said why its log stops early
-        loss_path = loss_map.run(demo_route or cache, staged, log,
+        if early and not early.current(log):
+            early = None
+        if early and early.incomplete and not said:
+            stage(replay.DRIVER_LOG_NOTE, .76)
+        loss_path = loss_map.run(demo_route or cache, staged, log, recorded=early and early.receivers, defer_page=True,
                                  incomplete=None if said else lambda: stage(replay.DRIVER_LOG_NOTE, .76), **named)
     else:
-        loss_path = loss_map.run(cache, staged, receiver_log=log, **named)
+        loss_path = loss_map.run(cache, staged, receiver_log=log, defer_page=True, **named)
     info, _ = load(cache)
     stage('Checking laser planes and driver events', .80)
-    light_planes.run(cache, staged, info['recording'], inputs.info if inputs else None)
     # A placement that the user confirmed was worn, also when that tracker never moved.
     placed = json.loads((staged / 'body_roles.json').read_bytes())['devices']
+    if early and not early.current(log):
+        early = None
+    sidecar = log if log is not None and log.suffix.lower() == '.gz' else None
     driver_log.run(cache, staged, info['recording'], inputs=inputs, stdout=stdout, current_log=current_log,
-                   sidecar=log if log is not None and log.suffix.lower() == '.gz' else None,
+                   sidecar=early.poses if early else sidecar, story=early and early.story,
                    confirmed={name for name, row in placed.items() if row.get('confirmed_role')})
     section = json.loads((staged / 'driver_log.json').read_bytes())['replay']
+    if prepare_laser:
+        cache = prepare_laser(section)
+    light_planes.run(cache, staged, info['recording'], inputs.info if inputs else None, section=section)
     body_roles.settle(cache, staged, section)
     stage('Analyzing base station coverage', .84)  # after the driver events: they know when each tracker was worn
     occlusion_map.run(cache, staged, section=section)
@@ -185,7 +228,11 @@ def _render_reports(cache, staged, log, reflections, stage, *, inputs=None, stdo
     room_page.write_bytes(room3d.render(room))
     for name, _ in replay.interruptible(PAGES, 1):
         page = staged / name
-        write_page(page, page.read_bytes(), session)
+        if name == 'loss_map.html':
+            radio = loss_map.session_page(documents, names=station_names(info['stations'], info['channels']))
+            write_page(page, html_page(loss_map.TITLE, info['recording'], radio), session, mode='xb')
+        else:
+            write_page(page, page.read_bytes(), session)
     stage('Summarizing symptoms', .94)
     _write_index(staged / 'index.html', info['recording'], note=inputs.room_note if inputs else None,
                  recording_note=inputs.recording_note if inputs else None)
@@ -203,7 +250,7 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
             lhtool=None, keep_scratch=False, reflections=None, scratch_dir=None, room=None,
             pre_roll=timeline.PRE, post_roll=timeline.POST, remembered_lhtool=False,
             no_cache=False, cache_root=None, replay_priority='normal', placement_catalog=None,
-            expected_recording=None, expected_room=None, granted=None) -> RunResult:
+            expected_recording=None, expected_room=None, granted=None, read_motion=None, page_cache=None) -> RunResult:
     """Build reports offline. Call on_progress(stage, fraction) from the caller's thread.
 
     A true result from cancel() stops replay or prevents publication at the next stage. granted(path) says whether this
@@ -236,19 +283,32 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
         if keep_scratch:
             print('Scratch retained. Keep these files private.' if anonymize else f'Scratch kept at {scratch}')
         inventory.start_scratch(scratch)
+        early = None
+
+        def prepare_log(inputs):
+            nonlocal early
+            early = _EarlyLog.read(inputs)
+
+        readings = cleanup.enter_context(extract.LaserReadings(scratch))
         run = analysis.analyze(inputs, scratch, lhtool, stage, cancel, room, anonymize=anonymize,
                                remembered=remembered_lhtool, keep_scratch=keep_scratch,
                                no_cache=no_cache, cache_root=cache_root, replay_priority=replay_priority,
-                               expected_recording=expected_recording, expected_room=expected_room)
+                               expected_recording=expected_recording, expected_room=expected_room,
+                               prepare_log=prepare_log, readings=readings)
         inputs, result, cache = run.inputs, run.result, run.cache
         if inputs.recording_note:
             stage(inputs.recording_note, .56)  # said once here, after a fresh replay and a saved analysis alike
         if not anonymize:
             print(f'Wrote {cache}', flush=True)
         staged = safe_tree.make_dir(scratch / 'pages')
+        if page_cache is not None:
+            page_cache.capture(run, entries, cancel)
         mapping = _render_reports(cache, staged, inputs.driver_log, reflections, stage, inputs=inputs,
                                   stdout=result.stdout, anonymize=anonymize, pre_roll=pre_roll, post_roll=post_roll,
-                                  entries=entries, tool=tool_identity.tool(run.tool, run.tool_hash), granted=granted)
+                                  entries=entries, tool=tool_identity.tool(run.tool, run.tool_hash), granted=granted,
+                                  prepare_laser=lambda section: run.prepare_laser(section, stage, cancel, cache_root),
+                                  early=early)
+        readings.close()  # before the retained scratch inventory
         if anonymize:
             stage('Replacing identifiers', 0.95)
             shared_recording = 'Shared session'
@@ -259,6 +319,10 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
         if no_cache or keep_scratch:
             replay.validate_result(result, cancel)
         run.save(cancel)
+        motion = None
+        if read_motion:
+            motion = read_motion(cache, result.trace, mapping if anonymize else {},
+                                 json.loads((staged / 'timeline.json').read_bytes()), cancel)
         stage('Writing reports', 0.98)
         run.verify(cancel)
         if anonymize:
@@ -271,7 +335,7 @@ def run_all(inputs, out, anonymize=False, on_progress=None, cancel=None, *,
     return RunResult(out, out / 'index.html', scratch if keep_scratch else None,
                      mapping if not anonymize else None, room_note=inputs.room_note,
                      recording_note=inputs.recording_note, anonymized=anonymize,
-                     source=None if anonymize else source)
+                     source=None if anonymize else source, motion=motion)
 
 
 def _safe_console():

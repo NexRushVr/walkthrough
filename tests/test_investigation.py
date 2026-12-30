@@ -91,6 +91,40 @@ def test_measured_channels_only_and_missing_period():
     assert '5.00%' in result[1] and '20.00%' in result[2] and '3 switched-off' in result[3]
 
 
+@pytest.mark.parametrize('size', [(820, 500), (1280, 860)])
+def test_map_cells_start_below_the_axis_label(example, tmp_path, monkeypatch, size):
+    pytest.importorskip('imgui_bundle')
+    from test_app_safety import frames
+    from walkthrough.app import tracker_map
+    from walkthrough.app.main import App
+
+    app = App(tmp_path, tmp_path)
+    app.load(example)
+    app.navigate('Body map')
+    app.map_device, app.map_moment = 'Tracker 1', None
+    draw = Mock()
+    ui = tracker_map.imgui
+    original = tracker_map._draw_grid
+    bounds, heights = [], []
+
+    def grid(*args):
+        with monkeypatch.context() as patch:
+            patch.setattr(ui, 'get_window_draw_list', lambda: draw)
+            available = ui.get_content_region_avail().y
+            original([[0, i, 1, 1, 0, 0] for i in range(3)], .1, .5, 1, None)
+            corner, far = draw.add_rect_filled.call_args_list[0].args[:2]
+            heights.append((far[1] - corner[1], available))
+            label_bottom = draw.add_text.call_args.args[0][1] + ui.get_text_line_height()
+            bounds.append((label_bottom, draw.add_rect_filled.call_args_list[-3].args[0][1]))
+
+    monkeypatch.setattr(tracker_map, '_draw_grid', grid)
+    with frames(app, size) as render:
+        render()
+    assert not app.draw_failures and bounds
+    assert all(bottom < first for bottom, first in bounds), bounds
+    assert all(height <= remaining for height, remaining in heights if remaining >= 180), heights
+
+
 def test_demo_overview_to_moment_and_pin_in_two_clicks(example, tmp_path, monkeypatch):
     pytest.importorskip('imgui_bundle')
     from test_app_safety import frames, press

@@ -13,6 +13,14 @@ from .gaps import LINK_DOORMAN, LINK_STOCK, LINK_WIRED, motion_measured
 from .replay import open_text
 
 WINDOW_S = .5            # looked at before each time a device leaves tracking
+MIN_ACTIVE_S = 30        # one receiver reporting interval of usable motion data
+CHECK_MISSING_PCT = 2.   # next whole percent above the largest calm recording peak (1.47%, 14 clips)
+DROPOUT_S = .9           # no motion sample at all for this long: the radio was gone, or the device was off
+SWITCHED_OFF_S = 8.      # in 51 real recordings one tracker alone was silent for up to 5.6 s, or for 9.4 s and more
+MIN_DROPOUTS = 2         # one can be anything
+MIN_LONG_DROPOUTS = 3    # nobody switches a tracker off and on that often
+CHECK_STRETCH_PCT = 20.  # in the worst half minute; the highest real recording had 14.2%
+CHECK_EXCHANGE_PCT = 12  # next whole percent above the highest device mean in seven calm 90 s samples (11.57%)
 MIN_EVENTS = 5           # times a device left tracking; fewer cannot show a pattern
 MIN_MISSING_PCT = 5.     # overall missing motion samples; below this the link is not a lead
 EVENT_GAP_PCT = 20.      # missing in one event's window for the event to count as following a gap
@@ -114,6 +122,82 @@ def _worn(count, step, off):
     return keep
 
 
+def _silences(received, i, live, worn, step):
+    """[[start, seconds]] of each time this device sent nothing at all while worn, and later did again. A device that
+    never does was perhaps switched off for the night: listed only when that leaves out half a minute or more.
+
+    A device can come back for a moment and go again, so parts less than a second apart are one. When all other
+    devices stopped too, it was the PC or the receivers and not the radio of this one: those are the second list."""
+    second = round(1 / step)
+    edges = np.flatnonzero(np.diff(np.r_[False, received[:, i] == 0, False])).reshape(-1, 2)
+    found = []
+    for first, last in edges[(edges[:, 1] - edges[:, 0]) * 2 >= second].tolist():
+        if first < live or last >= len(received) and (last - first) * step < MIN_ACTIVE_S:
+            continue
+        begun = found[-1][0] if found else 0
+        if found and first - found[-1][1] < second and (
+                (last - begun) * step < SWITCHED_OFF_S or (found[-1][1] - begun) * step >= SWITCHED_OFF_S):
+            found[-1][1] = last
+        else:
+            found.append([first, last])
+    others = np.delete(received, i, axis=1).any(axis=1)
+    alone, together = [], []
+    for first, last in found:
+        if (last - first) * step >= DROPOUT_S - step / 2 and worn[max(0, first - second):last + second].all():
+            everything = others[max(0, first - 10 * second):first].any() and 2 * others[first:last].sum() < last - first
+            (together if everything else alone).append([round(first * step, 1), round((last - first) * step, 1)])
+    return alone, together
+
+
+def _active(got, gone, rate, step, worn, live, states, device, start):
+    """Count real gaps only, away from power changes. A silence can be a device switched off.
+    The share missing in all of that time, and [start, share] of its worst half minute."""
+    width = round(1 / step)
+    if not rate or width < 1 or len(got) < width * MIN_ACTIVE_S:
+        return {}
+    keep = worn.copy()
+    keep[:live] = False
+    away = None
+    for t, name, kind in states:
+        if name != device or not _number(t):
+            continue
+        i = max(0, int((t - start) / step))
+        if kind == 'disconnected' and away is None:
+            away = i
+        if kind == 'tracking' and away is not None:
+            keep[away:i+1] = False
+            away = None
+    if away is not None:
+        keep[away:] = False
+
+    def seconds(a):
+        return a[:len(a) // width * width].reshape(-1, width)
+
+    received = seconds(got).sum(axis=1)
+    missing = seconds(gone).sum(axis=1)
+    # Gaps are booked on arrival. Omit the second on either side of a silence or a restart too.
+    ok = seconds(keep).all(axis=1) & (received > 0) & (seconds(gone).max(axis=1) < rate)
+    stable = np.convolve(ok.astype(int), [1, 1, 1], 'same') == 3
+    lost = int(missing[stable].sum())
+    total = lost + int(received[stable].sum())
+    if stable.sum() < MIN_ACTIVE_S or total < MIN_ACTIVE_S * rate / 2:
+        return {}
+    window = np.ones(MIN_ACTIVE_S)
+    gaps, sent = (np.convolve(a[stable], window, 'valid') for a in (missing, missing + received))
+    worst = int((gaps / sent).argmax())
+    return dict(active_missing_pct=100 * lost / total,
+                worst_stretch=[int(np.flatnonzero(stable)[worst]), round(float(100 * gaps[worst] / sent[worst]), 2)])
+
+
+def active_share(value):
+    """Keep a Good just below the limit from rounding up to it on either page."""
+    from .loss_map import display_percentage, percentage
+
+    if percentage(value) is not None and value < CHECK_MISSING_PCT <= round(value, 2):
+        return f'<{CHECK_MISSING_PCT:g}%'
+    return display_percentage(value)
+
+
 def measure(info, received, missing, states, off=None):
     """One row per wireless device that tracked: missing motion samples before it left tracking and otherwise.
     off: device -> [(start, end)] in recording seconds, when it was not worn. Nothing from then counts, and the row
@@ -130,12 +214,14 @@ def measure(info, received, missing, states, off=None):
         if first is None:
             continue
         got, gone = (np.asarray(a)[:, i].astype(np.int64) for a in (received, missing))
-        gone, silent = silence(got, gone, meta, step)
         live = max(0, int((first - start) / step) + 1)
         before = np.zeros(len(got), bool)
         after_gap = 0
         spans = (off or {}).get(device) or ()
         worn = _worn(len(got), step, spans)
+        active = _active(got, gone, nominal_hz(meta), step, worn, live, states, device, start)
+        silences, pauses = _silences(received, i, live, worn, step)
+        gone, silent = silence(got, gone, meta, step)
         times = [t for t in times if int((t - start) / step) < len(got)  # nothing was recorded around later ones
                  and not any(a <= t - start <= b for a, b in spans)]
         for t in times:
@@ -152,8 +238,30 @@ def measure(info, received, missing, states, off=None):
         rows.append(dict(device=device, events=len(times), events_after_gap=int(after_gap),
                          before_pct=_pct(lost, expected), rest_pct=_pct(rest_lost, rest_expected),
                          missing_pct=_pct(lost + rest_lost, expected + rest_expected),
+                         **active,
+                         silences=silences, **(dict(pauses=pauses) if pauses else {}),
                          **(dict(worn_only=True) if spans else {})))
     return rows
+
+
+def silences(row, kind='silences'):
+    """(short, long): [(start, seconds)] without any motion sample. A long one can be a device that was switched off.
+    kind: 'pauses' for the times when every device stopped."""
+    found = row.get(kind) if isinstance(row, dict) else None
+    found = [tuple(x) for x in found if isinstance(x, (list, tuple)) and len(x) == 2 and all(map(_number, x)) and x[1] > 0] \
+        if isinstance(found, list) else []
+    return [x for x in found if x[1] < SWITCHED_OFF_S], [x for x in found if x[1] >= SWITCHED_OFF_S]
+
+
+def dropouts(row, kind='silences'):
+    """The silences that are the radio and not somebody switching the device off."""
+    short, long = silences(row, kind)
+    return short + long if len(long) >= MIN_LONG_DROPOUTS else short
+
+
+def older(section):
+    """Whether these rows were saved before Walkthrough looked for silences."""
+    return any('silences' not in row for row in rows(section).values())
 
 
 def follows(row):

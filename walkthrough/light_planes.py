@@ -12,6 +12,10 @@ from .replay import open_text
 from .report import fmt, quat_to_matrix, recording_time, station_name, table, write_report
 
 TITLE = 'Laser timing'
+MIXED_WEAR = ('Some saved counts include time when a device was not worn. '
+              'We can’t separate those readings, so we left those devices out.')
+WORN_ONLY = 'Time when a device was not worn is left out.'
+NO_WORN = 'No light was recorded while these devices were worn.'
 LH2_REQUIRED = ('Laser plane and coverage checks require Lighthouse 2.0 base stations. '
                 'With 1.0 stations, use the driver log to check tracking interruptions.')
 BINS = 100
@@ -567,7 +571,8 @@ def part_time_text(row):
     if not seen or row.get('verdict') not in ('no_finding', None) or row['doubled_sweeps_pct'] >= DOUBLED_FLAG:
         return None
     start = recording_time(60 * seen['worst_minute'])
-    text = (f"Few sweeps were doubled over the whole recording, but {seen['minutes']} of {seen['judged_minutes']} minutes "
+    span = 'while worn' if row.get('worn_only') else 'over the whole recording'
+    text = (f"Few sweeps were doubled {span}, but {seen['minutes']} of {seen['judged_minutes']} minutes "
             f"had {DOUBLED_FLAG:g}% or more: {seen['worst_pct']:.0f}% in the minute from {start}. ")
     return text + {
         'plane_split': "The repeats there arrive where the room map puts this station's two laser planes, so this looks "
@@ -598,9 +603,16 @@ def strip(phase):
 
 
 def render(data):
-    rows = data['pairs']
-    if not rows:
+    if not data['pairs']:
         return f'<p>We can’t tell from this recording. No raw Lighthouse 2.0 sweeps available for this session. {LH2_REQUIRED}</p>'
+    judged = [(i, p) for i, p in enumerate(data['pairs']) if not p.get('includes_unworn')]
+    rows = [p for _, p in judged]
+    mixed = any(p.get('includes_unworn') and not p.get('no_worn_light') for p in data['pairs'])
+    note = f'<p>{MIXED_WEAR}</p>' if mixed else ''
+    if not rows:
+        return note or f'<p>{NO_WORN}</p>'
+    if data.get('worn_only'):
+        note += f'<p>{WORN_ONLY}</p>'
     split = sum(row['verdict'] == 'plane_split' for row in rows)
     clear = sum(row['verdict'] == 'no_finding' and not part_time_text(row) for row in rows)
     other = sum(row['verdict'] == 'not_other_plane' for row in rows)
@@ -609,7 +621,7 @@ def render(data):
     parts = [f'<h2>Laser timing</h2><p>Of {len(rows)} device and station pairs, {split} showed a pattern '
              f'consistent with two laser planes arriving in one half turn. {others}{clear} had few or no repeated readings. '
              + (f'{some} had frequent repeats in only some minutes. ' if some else '') +
-             f'For {len(rows) - split - clear - other - some}, the result was inconclusive.</p>',
+             f'For {len(rows) - split - clear - other - some}, the result was inconclusive.</p>', note,
              '<details><summary>Expert &middot; Reading the timing plots</summary>',
              f'<p>A sweep is a half turn with light. A doubled sweep has at least one sensor hit twice. '
              f'The timing check needs {MIN_SWEEPS} sweeps and {MIN_PAIRS} timed pairs. '
@@ -638,7 +650,7 @@ def render(data):
     def positions(points):
         return ' / '.join(fmt(x, 3) for x in points) or '-'
 
-    for i, r in sorted(enumerate(rows), key=lambda item: -item[1]['doubled_sweeps_pct']):
+    for i, r in sorted(judged, key=lambda item: -item[1]['doubled_sweeps_pct']):
         label = (r['verdict'] or 'Not enough data').replace('_', ' ')
         if not r['verdict']:
             label += f' (need {MIN_SWEEPS} sweeps and {MIN_PAIRS} timed pairs)'
@@ -695,12 +707,51 @@ def render(data):
     return ''.join(parts)
 
 
-def run(cache, out, recording, info=None):
+def _selected(f, section, field):
+    """Use the recount only for the exact rest intervals it covered. Confirming a placement can change them."""
+    from . import wear
+
+    rows = json.loads(str(f[field])) if field in f else []
+    if not section:
+        return rows, False
+    saved = json.loads(str(f['worn_light'])) if 'worn_light' in f else {}
+    counted = {d for d, off in saved.get('off', {}).items() if off and
+               [tuple(span) for span in off] == wear.spans(section, d)}
+    if field == 'split_counts':
+        return ([r for r in rows if not wear.spans(section, r['device'])] +
+                [r for r in saved.get(field, []) if r['device'] in counted]), False
+    by_pair = {(r['device'], r['channel']): r for r in saved.get(field, []) if r['device'] in counted}
+    filtered = False
+    for i, row in enumerate(rows):
+        device = row['device']
+        off = wear.spans(section, device)
+        if not off:
+            continue
+        if device in counted or any(when == wear.WHOLE for _, _, when in off):
+            filtered = True
+            if worn := by_pair.get((device, row['channel'])):
+                rows[i] = dict(worn, worn_only=True)
+                continue
+            row['no_worn_light'] = True
+        # Keep the original channel for other pages that need to know the station was heard.
+        row.update(includes_unworn=True, verdict=None, pair_verdict=None, predicted=None, part_time=None)
+    return rows, filtered
+
+
+def split_counts(cache, section):
+    """The Timeline must use the same confirmed splits as Laser timing."""
     with np.load(cache, allow_pickle=False) as f:
-        pairs = json.loads(str(f['light_planes'])) if 'light_planes' in f else []
+        return _selected(f, section, 'split_counts')[0]
+
+
+def run(cache, out, recording, info=None, *, section=None):
+    with np.load(cache, allow_pickle=False) as f:
+        pairs, worn = _selected(f, section, 'light_planes')
     # A cache from an older version can hold verdicts below today's evidence limits. Withhold them, and
     # tell clean light from too little light, as summarize() does now.
     for p in pairs:
+        if p.get('includes_unworn'):
+            continue
         if (p.get('pairs') or 0) < MIN_PAIRS:
             p['gap_ms'] = None
         if (p.get('sweeps') or 0) < MIN_SWEEPS or not p.get('gap_ms'):
@@ -718,4 +769,6 @@ def run(cache, out, recording, info=None):
         for p in pairs:
             p['base'] = p['base'] or names.get(p['channel'])
     data = dict(recording=recording, pairs=pairs)
+    if worn:
+        data['worn_only'] = True
     return write_report(out, 'light_planes', TITLE, data, render(data))

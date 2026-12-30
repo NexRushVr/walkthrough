@@ -237,6 +237,9 @@ class App:
         self.anonymize = anonymize
         self.restart_anonymous = None
         self.use_saved = True
+        self.preview = None  # Only a headline. The report and its actions wait for the full content check.
+        self.preview_changed = False
+        self.motion_worker = None
         self.reports = reports
         self.storage = None
         self.scratch = scratch
@@ -291,6 +294,7 @@ class App:
         self.placement_device = None
         self.focus_device = None
         self.focus_time = None
+        self.player = None
         self.focus_evidence = None
         self.focus_group = 'clips'
         self.full_time = False
@@ -508,6 +512,7 @@ class App:
 
     def navigate(self, tab):
         """A route selected during drawing needs another frame for the new page."""
+        self.player = None
         if tab == 'Wireless loss' and self.tab == 'Home' and self.data:
             self.radio_device = self.data.default_wireless
         self.tab = tab
@@ -553,7 +558,7 @@ class App:
         self.events.put(('cleanup', message))
 
     @safety.action('report')
-    def load(self, result, data=None):
+    def load(self, result, data=None, read_motion=None):
         from walkthrough.report import check_report
         from .panels import PanelData
 
@@ -587,6 +592,16 @@ class App:
         self.result, self.data = result, data
         self.first_look = self.looking = None
         self.status, self.error = 'Reports ready', False
+        data.motion = getattr(result, 'motion', None)
+        if read_motion and data.activity and data.activity['clips']:
+            def read():
+                from walkthrough import replay
+                with suppress(OSError, replay.RunCancelled):
+                    data.motion = read_motion(data, lambda: self.data is not data or self.cancel.is_set())
+                    self.wake()
+
+            self.motion_worker = Thread(target=read, name='walkthrough-motion', daemon=True)
+            self.motion_worker.start()
 
     def _run_task(self, task, progress, cancel):
         from walkthrough import replay
@@ -636,6 +651,8 @@ class App:
         self.status = 'Starting'
 
         def progress(stage, fraction):
+            if self._staged_names:
+                stage = stage.replace(*self._staged_names)
             self.events.put(('progress', (stage, fraction)))
 
         def work():
@@ -660,19 +677,25 @@ class App:
 
         return destination(self.reports, prefix)
 
-    def _build_report(self, prefix, cancel, build):
+    def _build_report(self, prefix, cancel, build, pages=None):
         from .output import staged_output
         from .panels import PanelData
 
         target = self._report_output(prefix)
+        remember = None
         with staged_output(target, cancel) as staged:
             # Progress text names the final folder, not the private staging folder that disappears on publish.
             self._staged_names = (str(staged), str(target))
             try:
                 result = build(staged / 'report')
+                data = PanelData.load(result)
+                with suppress(OSError, ValueError):
+                    remember = pages and pages.prepare(result, data, target, cancel)
             finally:
                 self._staged_names = None
-            data = PanelData.load(result)
+        if remember and not cancel():
+            with suppress(OSError):
+                remember()
         out = target / 'report'
         return 'loaded', (replace(result, out=out, index=out / 'index.html'), data)
 
@@ -691,7 +714,7 @@ class App:
 
         def analyze(progress, cancel):
             from walkthrough import cli, replay
-            from . import first_look
+            from . import first_look, motion, reopen
 
             recording = replay.pair_dropped([Path(path) for path in source]) if isinstance(source, list) else source
             if (isinstance(recording, Path) and replay._capture_stem(recording.name) is None
@@ -700,20 +723,25 @@ class App:
             if reflections is not None and not _reflections_usable(reflections):
                 # Otherwise the whole replay runs first and the 3D room fails at the end, for every recording.
                 return 'error', BAD_REFLECTIONS
-            progress('Reading the live log', 0.)
-            first_look.publish(self, recording, again)
-
             if room is not None:
                 # Keep the explicit pair in RunResult.source for later trims and rebuilds.
                 recording = replay.intake(recording, cancel=cancel, room_override=room)
 
+            pages = reopen.Pages(self, recording, library, remembered) if not no_cache and reopen.build() else None
+            if pages and not expected_recording and not expected_room and (hit := pages.restore(progress, cancel, again)):
+                return 'loaded', hit
+
             def build(out):
+                progress('Reading the live log', 0.)
+                first_look.publish(self, recording, again)
+                replay.check_cancel(cancel)
                 return cli.run_all(recording, out, self.anonymize, progress, cancel, lhtool=lhtool,
                                    reflections=reflections, scratch_dir=self.scratch, remembered_lhtool=remembered,
                                    no_cache=no_cache, replay_priority=priority, placement_catalog=library,
-                                   expected_recording=expected_recording, expected_room=expected_room)
+                                   expected_recording=expected_recording, expected_room=expected_room,
+                                   read_motion=motion.read, page_cache=pages)
 
-            return self._build_report('session-', cancel, build)
+            return self._build_report('session-', cancel, build, pages)
 
         self._start(analyze, keep_look=keep_look)
 
@@ -721,6 +749,7 @@ class App:
         with self._cancel_lock:
             if not self._clear_started:
                 self.cancel.set()
+                self.preview, self.preview_changed = None, False
                 self.status = 'Cancelling...'
 
     def _begin_clear(self, cancel):
@@ -740,6 +769,8 @@ class App:
             from walkthrough import saved
 
             progress('Clearing saved analyses', .5)
+            if self.motion_worker:
+                self.motion_worker.join()
             self._begin_clear(cancel)
             if not saved.clear():
                 return 'error', 'Some saved analyses could not be cleared. Check access and close other analyses.'
@@ -755,10 +786,11 @@ class App:
 
         def analyze(progress, cancel):
             from walkthrough.demo import run
+            from . import motion
 
             return self._build_report('demo-', cancel,
                                       lambda out: run(out, progress, cancel, scratch_dir=self.scratch,
-                                                      no_cache=no_cache))
+                                                      no_cache=no_cache, read_motion=motion.read))
 
         self._start(analyze, area='demo')
 
@@ -780,11 +812,17 @@ class App:
         The check lines the stations up against each other and needs three for that. The open report already
         lists the stations of its room map, so the extra replay is not started just to find that out.
         """
+        from walkthrough.report import unused
         from walkthrough.station_check import FEW_STATIONS
 
-        count = len(self.data.coverage['bases']) if self.data else FEW_STATIONS
+        if not self.data:
+            return None
+        bases = self.data.coverage['bases']
+        count = sum(not unused(base) for base in bases.values()) or len(bases)
         if count >= FEW_STATIONS:
             return None
+        if count < len(bases):
+            return f'This check needs three base stations. This recording saw {count} from the room map.'
         return f'This check needs three base stations. The room map of this recording has {count}.'
 
     @safety.action('stations')
@@ -1220,6 +1258,11 @@ class App:
                 if self.worker is None:
                     self.status, self.error, self.note = self.note, True, None
                 continue
+            if event == 'preview':
+                if not self.cancel.is_set():
+                    self.preview = value
+                    self.preview_changed = value is None  # The file didn't match. Drop the headline while we recalculate.
+                continue
             if event == 'first_look':
                 reader, found, source = value
                 if reader is self.looking:  # not when another recording or the report is there by now
@@ -1237,13 +1280,11 @@ class App:
                         self.status, self.error = 'Close the open file dialog to import the dropped files.', False
                 continue
             if event == 'progress':
+                self.preview = None  # A saved headline belongs only to the check that sent it.
                 if not self.cancel.is_set():
                     from walkthrough.cli import progress_label
                     stage, self.fraction = value
                     stage = progress_label(stage)
-                    names = self._staged_names
-                    if names:
-                        stage = stage.replace(*names)
                     if 0 < self.fraction < .08 and not stage.startswith('Generating'):
                         if stage.startswith('Your SteamVR driver is'):
                             from walkthrough import replay
@@ -1254,6 +1295,7 @@ class App:
                     self.status = stage
                 continue
             worker, self.worker = self.worker, None
+            self.preview, self.preview_changed = None, False
             if self.worker_area == 'radio' and event in ('cancelled', 'error'):
                 self.radio.restore_options()
             if event == 'cancelled':
@@ -1372,6 +1414,9 @@ class App:
                                 'before judging coverage.')
         status = not warnings or self.busy or self.error or self.status not in (
             'Ready', 'Reports ready', self.result.room_note)
+        # On Live, the generic green footer could be mistaken for a stream check.
+        if self.tab == 'Live overlay' and self.status == 'Ready' and not self.busy and not self.error:
+            status = False
         if (self.tab == 'Overview' and self.data and self.status == self.result.recording_note and not self.busy
                 and not self.error and self.tab not in self.draw_failures):
             # Imported only here: a page module that cannot load stops its own page, not the whole window.

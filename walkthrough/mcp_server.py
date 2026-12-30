@@ -408,13 +408,13 @@ _WIRELESS = _fields(
 _COVERAGE = ('pose_bins expected seen adjusted_expected adjusted_seen body_discount body_unseen_discount '
              'radio_discount expected_without_head_pose ')
 _BASE = _fields('channel base_xyz_m active_s carved lit_voxels shadow_voxels rotation',
-                devices=_fields(_COVERAGE + 'device excess_seen_in_eligible_bins'),
+                devices=_fields(_COVERAGE + 'device excess_seen_in_eligible_bins not_worn'),
                 cells=_fields(_COVERAGE + 'ijk centre_xyz_m seen_pct excess_seen classification time_blocks devices'),
                 blockers=_fields('xyz_m height_m blocked_xyz_range_m shadow_rays lit_rays median_target_seen_pct '
                                  'devices confidence compatible_depth_range_m'))
 _PAIR = _fields('device base channel sweeps doubled_sweeps doubled_sweeps_pct sensors doubled_sensors '
                 'doubled_sensors_pct hits doubled_hits_pct lobes margins pair_lobes pairs gap_ms pair_verdict '
-                'verdict near_half', phase=_fields('all first second'),
+                'verdict near_half includes_unworn worn_only no_worn_light', phase=_fields('all first second'),
                 predicted=_fields('result reason kept posed judged planes_pct other_pct map_check elevation_deg '
                                   'azimuth_deg predicted_gap_turns predicted_gap_ms station_tilt_deg station_roll_deg '
                                   'station_upright'),
@@ -431,7 +431,8 @@ _LOG = _fields(
                    'frames used recording_s recorded_sweeps motion_before_pct motion_received motion_expected worn_s '
                    'not_received',
                    trigger=_EVENT, overlapping_windows=_fields('end_s note')),
-    radio_link=_fields('device events events_after_gap before_pct rest_pct missing_pct worn_only'),
+    radio_link=_fields('device events events_after_gap before_pct rest_pct missing_pct active_missing_pct worn_only '
+                       'worst_stretch silences pauses'),
     worn=_fields('duration_s', devices={'*': _fields('tracker pose_s joint judged', off=_fields('start_s end_s when'))}),
     jumps=_fields('jump_m', devices={'*': _fields('jumps large_jumps freezes path path_jump_s',
                                                   largest_jumps=_fields('recording_s distance_m'),
@@ -462,10 +463,10 @@ _SECTIONS = {
                         head_yaw=_YAW, devices={'*': _WIRELESS}, stations={'*': None},
                         doorman_receivers={'*': _fields('trackers trackers_with_bearings', direction=_FIT)}),
     'occlusion_map': _fields('voxel_m min_facing_sensors base_hfov_deg base_vfov_deg body_radius_m head_reason '
-                             'head_device minimum_expected shadow_max_pct lit_min_pct', floor=_FLOOR, bases={'*': _BASE},
+                             'head_device minimum_expected shadow_max_pct lit_min_pct worn_only', floor=_FLOOR, bases={'*': _BASE},
                              two_stations=_fields('min_stations stations', devices={
                                  '*': _fields('counted_s two_s unworn_s unworn_two_s')})),
-    'light_planes': _fields(pairs=_PAIR),
+    'light_planes': _fields('worn_only', pairs=_PAIR),
     'driver_log': _fields('origin_one_keyframe origin_not_seen', current=_LOG, previous=_LOG, replay=_LOG,
                           while_recording=_LIVE, room_origin=_fields(
                               'rooms sharing same_room own_map', replay=_fields('room kind base heard stale_deg rooms_used'),
@@ -498,6 +499,21 @@ def _project(value, fields):
     return value if fields is None else None
 
 
+def _station_text(value, names, field=None):
+    """Use app labels on the way out, after anonymizing. Keep the stored keys for matching reports."""
+    if isinstance(value, list):
+        return [_station_text(item, names, field) for item in value]
+    if isinstance(value, dict):
+        keyed = field in ('bases', 'stations')
+        return {(report.station_name(key, names) if keyed else key): _station_text(item, names, key)
+                for key, item in value.items()}
+    if isinstance(value, str) and field in ('base', 'primary', 'contradicting', 'previous', 'correction_base',
+                                            'reacquired_base', 'origin_one_keyframe', 'origin_not_seen', 'stations',
+                                            'observation', 'test'):
+        return report.station_name(value, names)
+    return value
+
+
 @dataclass
 class Snapshot:
     private: list
@@ -507,6 +523,10 @@ class Snapshot:
     @property
     def timeline(self):
         return self.optional['timeline']
+
+    def shown(self, value):
+        names = report.mapped_names(self.reports[2].get('bases'), self.reports[3].get('pairs', ()))
+        return _station_text(value, names)
 
 
 def _snapshot(directory, anonymous, *, verdict=False):
@@ -1039,30 +1059,31 @@ def _server(paths, anonymous, jobs, wire=None, scans=None):
     @tool
     def get_findings(report: str, cursor: str | None = None):
         """Read the symptom-first index findings with roles and evidence links from report JSON."""
-        return [[asdict(row), role, link] for row, role, link in findings.summarize(*load(report).reports)]
+        data = load(report)
+        return data.shown([[asdict(row), role, link] for row, role, link in findings.summarize(*data.reports)])
 
     @tool
     def get_section(report: str, section: Section, cursor: str | None = None):
         """Page one JSON report section. Pass the stem without .json. No HTML is read."""
-        if section == 'timeline':
-            return load(report, True).timeline
+        data = load(report, section == 'timeline')
         if section in REPORTS:
-            return load(report).reports[REPORTS.index(section)]
-        if (data := load(report).optional[section]) is None:
+            return data.shown(data.reports[REPORTS.index(section)])
+        if data.optional[section] is None:
             raise replay.InputError(f'This report has no {section} section. Build a fresh report.')
-        return data
+        return data.shown(data.optional[section])
 
     @tool
     def timeline(report: str, cursor: str | None = None):
         """Page the recording-clock timeline, including quiet intervals and per-device activity bins."""
-        return load(report, True).timeline
+        data = load(report, True)
+        return data.shown(data.timeline)
 
     @tool
     def suggest_clips(report: str, cursor: str | None = None):
         """Read ranked Timeline clips, then highlights. Clip numbers start at one across both lists. unplaced_problems counts problems without a recording time."""
-        data = load(report, True).timeline
+        data = load(report, True)
         keys = ('duration_s', 'pre_roll_s', 'post_roll_s', 'unplaced_problems', 'clips', 'highlights')
-        return {k: data[k] for k in keys if k in data}
+        return data.shown({k: data.timeline[k] for k in keys if k in data.timeline})
 
     @tool
     def trim(source: str, out: str, start: Seconds | None = None, end: Seconds | None = None,
@@ -1130,6 +1151,9 @@ def _server(paths, anonymous, jobs, wire=None, scans=None):
             confirmed = compare.pairs(*[dict.fromkeys(side, {}) for side in names], pairs, ())
             pairs = [f'A:{names[0][x]}=B:{names[1][y]}' for x, y, _ in confirmed]
         data = compare.analyze(sides[0].private, sides[1].private, pairs, roles or ())
+        for pair in data['pairs']:
+            for station in pair['bases']:
+                station['base'] = report.station_name(station['base'])
         if target is not None:
             # Check the parent again after the analysis, and hold the new folder while both files are written.
             with paths.folder(target.parent):

@@ -258,6 +258,20 @@ def unnumbered(index):
     return letters(index + 10)
 
 
+def room_stations(info):
+    """The replay assigns channels only to stations it heard. Keep the layout for older and 1.0 recordings."""
+    heard = {s for s, ch in zip(info['stations'], info.get('channels', ())) if ch}
+    return heard or set(info['stations'])
+
+
+def unused(base):
+    """A saved station with neither a measured channel nor any activity. Missing fields prove neither."""
+    if not isinstance(base, dict):
+        return False
+    channel, active = base.get('channel'), base.get('active_s')
+    return type(channel) is int and channel == 0 and type(active) in (int, float) and active == 0
+
+
 def base_labels(stations, channels):
     """The labels a shared report stores: by channel, kept distinct when bases share a channel (a, b, ...)."""
     unknown = count(1)

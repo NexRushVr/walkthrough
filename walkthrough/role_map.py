@@ -11,7 +11,7 @@ from .body_roles import known_poses, placement
 from .light_planes import LH2_REQUIRED
 from .loss_map import CELL
 from .occlusion_map import radio_impaired
-from .report import fmt, groups, load, map_svg, recording_time, station_marker, station_names, table, write_report
+from .report import fmt, groups, load, map_svg, recording_time, room_stations, station_marker, station_names, table, write_report
 
 TITLE = 'Where each body part spent time'
 ROLES = ('head', 'hands', 'hips', 'feet', 'other')
@@ -66,7 +66,7 @@ def analyze(info, a, body, driver):
     step = info['bin_s']
     devices = info['devices']
     contributing = (seen > 0).sum(axis=2) if seen.ndim == 3 else np.zeros(valid.shape, int)
-    light = seen.any(axis=(0, 2)) if seen.ndim == 3 and seen.size else np.zeros(len(devices), bool)
+    light = ((contributing > 0) & worn).any(axis=0)
     cells = {role: {} for role in ROLES}
     roles = {role: {'devices': {}, 'known_bins': 0, 'body_roles_pose_s': 0.} for role in ROLES}
     device_role = {}
@@ -110,11 +110,13 @@ def analyze(info, a, body, driver):
     for role in ROLES:
         roles[role]['cells'] = [[*key, *values] for key, values in sorted(cells[role].items())]
     gone, seconds = len(wear.interruptions(section)) - len(losses), float((valid & ~worn).sum() * step)
+    here = room_stations(info)
+    positions = np.asarray(a['base_pos'], float).reshape(-1, 3).tolist()
     return {**({'not_worn': {'losses': gone, 'seconds': round(seconds, 1)}} if gone or seconds else {}),
             'recording': info['recording'], 'cell_m': CELL, 'bin_s': step, 'min_bases': MIN_BASES,
-            'min_rate_s': MIN_RATE_S, 'base_count': len(info['stations']),
+            'min_rate_s': MIN_RATE_S, 'base_count': len(here),
             'coverage_measured': bool(light.any()),
-            'stations': dict(zip(info['stations'], np.asarray(a['base_pos'], float).reshape(-1, 3).tolist())),
+            'stations': {s: p for s, p in zip(info['stations'], positions) if s in here},
             'roles': roles,
             'devices': {d: [[*k, *v] for k, v in sorted(grid.items())] for d, grid in by_device.items()},
             'losses': {'total': len(losses), 'placed': placed, 'unplaced': unplaced}}

@@ -484,6 +484,9 @@ def test_other_findings_of_the_live_log_say_it_too(tmp_path):
     log = tmp_path / 'openhouse.txt'
     log.write_text(session(marks=line(1000, rejected) + line(1000, unused)), encoding='utf-8')
     live = driver_log.breakdown(driver_log.log_rows(log, False))
+    skipped = list(findings.light_use('current', live, plain=True))[-1]
+    assert 'skipped 80 of 100' in skipped.observation
+    assert 'when tracking was steady' in skipped.test and 'less likely' in skipped.test
     for window, said in ((None, findings.UNPLACED), (dict(start_s=2000., end_s=3000.), findings.BEFORE),
                          (dict(start_s=500., end_s=3000.), ''), (dict(start_s=100., end_s=900.), findings.AFTER)):
         rows = list(findings.light_use('current', dict(live, recording_window=window)))

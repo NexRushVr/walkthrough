@@ -327,6 +327,24 @@ def test_active_only_validates_short_stretches_separately(raw, tmp_path):
             assert warmup in detail and b'parity PASS' in detail
 
 
+def test_active_replay_advances_inside_each_part(raw, tmp_path, monkeypatch):
+    path, tool = raw
+    stages, run = [], replay.run
+
+    def measured(*args, progress, **options):
+        for fraction in (.2, .4):
+            progress('Replaying recording (5 s elapsed)', fraction)
+        return run(*args, **options, progress=None)
+
+    monkeypatch.setattr(replay, 'run', measured)
+    trim.trim(path, tmp_path / 'cuts', active_only=True, lhtool=tool,
+              progress=lambda *step: stages.append(step))
+    parts = [(label, f) for label, f in stages if f >= .6 and 'elapsed' in label]
+    assert len(parts) == 4
+    assert .6 < parts[0][1] < parts[1][1] < .775 < parts[2][1] < parts[3][1] < .95
+    assert '1 of 2' in parts[0][0] and '2 of 2' in parts[2][0]
+
+
 def test_active_only_independent_cuts(raw, tmp_path):
     path, tool = raw
     outputs = trim.trim(path, tmp_path / 'cuts', active_only=True, no_validate=True, lhtool=tool)
@@ -531,6 +549,29 @@ def test_desktop_trim_checks_open_room(tmp_path, raw, monkeypatch):
     wait_for_worker(app)
     assert app.error and 'Open the recording again' in app.status
     assert not (tmp_path / 'clip-1.zip').exists()
+
+
+def test_active_progress_keeps_part_number_and_seconds_in_the_app(tmp_path, monkeypatch):
+    pytest.importorskip('imgui_bundle')
+    from types import SimpleNamespace
+    from walkthrough.app import clips
+    from walkthrough.app.main import App
+
+    app = App(tmp_path, tmp_path)
+    app.result = cli.RunResult(tmp_path, tmp_path / 'index.html', None, source=tmp_path / 'dance.lhraw')
+    app.data = SimpleNamespace(body={'inputs': {'recording': {'sha256': '1' * 64}}})
+    steps = []
+
+    def fake(source, target, *, progress, **options):
+        progress('Part 2 of 3, Replaying recording (12 s elapsed)', .8)
+        return []
+
+    monkeypatch.setattr(trim, 'trim', fake)
+    monkeypatch.setattr(clips.portable_file_dialogs, 'select_folder', lambda *_: object())
+    monkeypatch.setattr(app, '_start', lambda task, **kw: task(lambda *step: steps.append(step), lambda: False))
+    app.pick_trim(active_only=True)
+    app.dialog_action(tmp_path)
+    assert '2 of 3' in steps[0][0] and '12 s elapsed' in steps[0][0] and steps[0][1] == .8
 
 
 def test_desktop_trim_keeps_loaded_report(tmp_path, raw, monkeypatch):

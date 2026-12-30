@@ -71,6 +71,7 @@ def test_the_headline_names_the_tracker_the_count_the_size_and_the_time():
     assert result.facts == (('Time in recording', '3:12.40'), ('Largest jump', '24 cm'), ('Jumps of 5 cm or more', '11'))
     assert result.placement == 'Confirmed left foot' and result.clip == 1 and not result.also
     assert 'The replay cannot tell what caused it' in result.meaning
+    assert 'The tracker appeared to jump to a spot its movement could not explain.' in result.meaning
 
 
 def test_a_single_jump():
@@ -215,9 +216,9 @@ def test_a_longer_interruption_while_trackers_were_put_on_is_not_dropped():
     for losses in (((HAND, 20., 22.2),), ((HAND, 20., 3.4), (WAIST, 100., 3.3)), ((HAND, 20., 2.), (WAIST, 100., 3.3))):
         driver, activity = session(None, *losses)  # it leads itself, as long as the other one, or shorter
         assert v.overview(BODY, worn_from(driver, foot=60.), activity, None).also == ''
-    driver, activity = session(None, (HAND, 20., 22.2), (WAIST, 100., 3.3))
+    driver, activity = session(None, (HAND, 20., 22.237), (WAIST, 100., 3.3))
     lost = wear.counted(worn_from(driver, foot=60.)['replay'])
-    assert v.passed_over(lost, driver['replay'], 300.) == 'A longer interruption, 22.2 seconds, came while trackers were being put on.'
+    assert v.passed_over(lost, driver['replay'], 300.) == 'A longer interruption, 22.24 seconds, came while trackers were being put on.'
 
 
 def test_a_freeze_before_the_jump_and_the_note_share_the_line():
@@ -380,7 +381,7 @@ def test_the_worst_tracker_is_the_one_that_was_furthest_off_in_all():
     (3, 'LHR-ABCDEFA0, LHR-ABCDEFA1 and 1 more tracker jumped'), (6, 'LHR-ABCDEFA0, LHR-ABCDEFA1 and 4 more trackers jumped')])
 def test_at_most_two_other_trackers_are_named(n, text):
     found = {f'LHR-ABCDEFA{i}': row([(20., .3 - i / 100)]) for i in range(n)}
-    assert f'led. {text} by 15 cm or more too.' in overview({FOOT: row([(192.4, .4)]), **found}).meaning
+    assert f'explain. {text} by 15 cm or more too.' in overview({FOOT: row([(192.4, .4)]), **found}).meaning
 
 
 # Live and replay.

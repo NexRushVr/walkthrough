@@ -2,11 +2,25 @@
 
 Put a small view of your tracking over your game or camera. The area outside the panel is transparent. You need one OBS Browser source. You can leave your game and camera sources as they are.
 
-![The Live overlay page with Start (live), Start demo and a preview of where the overlay sits in OBS](images/app-live-overlay.png)
+![The Live overlay page with Check before stream, Start (live), Start demo and a preview of where the overlay sits in OBS](images/app-live-overlay.png)
 
 Open the [Walkthrough desktop app](desktop-app.md) and choose **Live overlay**. You can start here without opening a recording.
 
 **Try it first.** Press **Start demo (no trackers needed)** and wait for **Demo**. Press **Open preview in browser**. You should see a walking figure marked DEMO. The walk is synthetic. It uses no VR hardware and leaves your floor calibration alone. Press **Stop** before you start live tracking.
+
+## Ready to go live?
+
+Turn on your trackers and press **Check before stream**. This starts the live overlay if it is off. Stand still facing forward with your feet flat for five seconds. Then turn slowly all the way around once. Keep the overlay running for the whole check.
+
+After 20 seconds, look for **Ready** or up to three things to check. Fix those first and press **Check again**. If tracking data stops, check that SteamVR is running with openhouse and telemetry is on.
+
+**Ready** covers the trackers the overlay knew about during this check. Count them too. Walkthrough can't spot a tracker that never reported, or a station saved in an old room that never came on. It looks for a tracker that stays lost, conflicting body parts, a station that gave no light during the check and a tracker that went dark facing one way. Directions are relative to the way you faced at the start.
+
+The check uses the overlay's floor fit. It tells you if it couldn't check the floor or see a full turn. With three trackers you can still check tracking without a floor fit. A power warning needs a low battery and a report that it isn't charging. Walkthrough can't tell whether you attached a pack.
+
+Only active trackers with the same reported body part count as duplicates. Saved SteamVR roles alone count for duplicates only when you switch off **Find body parts from how trackers are worn**. With that option on, the check can also flag two roles that look swapped. The answer is a snapshot. Run it again after changing anything.
+
+**For a private OBS dock**, click **Copy private dock** during or after the check. You can also open **More detail** and click **Copy private dock address**. In OBS, open **Docks**, choose **Custom Browser Docks**, name the dock, paste the address and apply. Use the dock for yourself and keep it out of any display capture. Anyone on this computer who opens the dock address can see the answer. The normal Browser source never shows the check.
 
 ## Step by step: add it to OBS
 

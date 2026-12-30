@@ -435,7 +435,7 @@ def test_protocol_demo_and_paging(tmp_path, monkeypatch):
             assert (root / done['index']).is_file()
             expected = [[asdict(row), role, link] for row, role, link in findings.load_summary(reference)]
             got = await call('get_findings', report=folder)
-            assert json.dumps(got).encode() == json.dumps(expected).encode()
+            assert json.dumps(got) == report.station_name(json.dumps(expected))
             assert '4.000 s' in got[0][0]['observation']
 
             async def collect(tool, **options):
@@ -712,6 +712,33 @@ def test_job_says_what_is_damaged(tmp_path, private):
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize('private', [False, True])
+def test_station_names_match_the_app_in_sections_and_findings(tmp_path, private, demo_copy):
+    folder = demo_copy(tmp_path / 'demo').out
+    args = ['--show-identifiers'] if private else []
+
+    async def exercise():
+        async with client(tmp_path, *args) as (_, call):
+            rows = await call('get_findings', report='demo')
+            assert 'Base station ' in json.dumps(rows) and 'Base ch ' not in json.dumps(rows)
+            section = await call('get_section', report='demo', section='driver_log')
+            assert 'Base station ' in json.dumps(section) and 'Base ch ' not in json.dumps(section)
+
+    asyncio.run(exercise())
+
+
+def test_station_names_for_shared_channels_and_unknown_stations():
+    from walkthrough import mcp_server
+
+    stations = ['LHB-AAAA0001', 'LHB-AAAA0002', 'LHB-AAAA0003']
+    for keys in (stations, ['Base ch 9a', 'Base ch 9b', 'Base K']):
+        names = report.station_names(keys, [9, 9, None])
+        data = dict(stations=dict.fromkeys(keys), base=keys[0], origin_not_seen=[keys[2]])
+        shown = mcp_server._station_text(data, names)
+        assert list(shown['stations']) == ['Base station 9a', 'Base station 9b', names[keys[2]]]
+        assert shown['base'] == 'Base station 9a' and shown['origin_not_seen'] == [names[keys[2]]]
+
+
 def test_anonymous_reads_match_the_cli_anonymizer(tmp_path, monkeypatch):
     root = tmp_path / 'out'
     source, tool = replay_inputs(tmp_path / 'source')
@@ -733,7 +760,8 @@ def test_anonymous_reads_match_the_cli_anonymizer(tmp_path, monkeypatch):
         for stem in report.DATA_STEMS:
             shutil.copyfile(folder / f'{stem}.json', copy / f'{stem}.json')
         anonymize.apply(copy, {}, shared_recording='Shared session')
-        expected[folder.name] = {stem: json.loads((copy / f'{stem}.json').read_bytes()) for stem in report.DATA_STEMS}
+        expected[folder.name] = {stem: json.loads(report.station_name((copy / f'{stem}.json').read_text(encoding='utf-8')))
+                                 for stem in report.DATA_STEMS}
 
     async def exercise():
         async with client(root) as (_, call):
@@ -762,8 +790,11 @@ def test_anonymous_reads_match_the_cli_anonymizer(tmp_path, monkeypatch):
             path.write_bytes(original)
         async with client(root, '--show-identifiers') as (_, call):
             body = await call('get_section', report='private', section='body_roles')
-            assert body == json.loads((private / 'body_roles.json').read_bytes())
+            original = (private / 'body_roles.json').read_text(encoding='utf-8')
+            assert body == json.loads(original.replace(STATION, 'Base station 1'))
             assert DEVICES[0] in body['devices']
+            coverage = await call('get_section', report='private', section='occlusion_map')
+            assert list(coverage['bases']) == ['Base station 1']
         assert snapshot(root) == files
         # A report from before the Timeline still reads, as for compare and the catalog.
         older = root / 'older'
@@ -1167,6 +1198,15 @@ def test_room_origin_facts_are_listed_field_by_field():
     shown = mcp_server._project(data, mcp_server._SECTIONS['driver_log'])
     assert shown == dict(room_origin=facts, origin_not_seen=[])
     assert mcp_server._project(dict(room_origin=None), mcp_server._SECTIONS['driver_log']) == dict(room_origin=None)
+
+
+def test_the_times_without_radio_data_reach_the_client():
+    from walkthrough import mcp_server
+
+    row = dict(device='Tracker 1', silences=[[100., 1.3], [200.5, 1.2]], pauses=[[50., 1.1]],
+               worst_stretch=[300, 24.])
+    shown = mcp_server._project(dict(replay=dict(radio_link=[dict(row, other=1)])), mcp_server._SECTIONS['driver_log'])
+    assert shown == dict(replay=dict(radio_link=[row]))
 
 
 @pytest.mark.parametrize('anonymous', [False, True])

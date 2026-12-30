@@ -9,6 +9,7 @@ import threading
 import time
 
 from . import legs, settings
+from .check import Check, INTERRUPTED, WAITING, answer
 from .feed import HOST, Scrub, listen, roles
 from .motion import DELAYS, Motion
 from .page import Page
@@ -69,7 +70,7 @@ class Status:
             self.send("Paused" if self.received else "Waiting for openhouse", **details)
 
 
-def watch_parent(stop, redo, forget, updates):
+def watch_parent(stop, redo, forget, updates, check=None):
     # The GUI owns the only writer. EOF also covers a crash or forced close.
     # Use raw reads so a daemon waiting on stdin never holds a buffered lock
     # during interpreter shutdown. Pipe writes can be split or combined.
@@ -83,6 +84,8 @@ def watch_parent(stop, redo, forget, updates):
                     redo.set()
                 elif line == b"forget":
                     forget.set()
+                elif line == b"check" and check is not None:
+                    check.set()
                 else:
                     try:
                         options = Settings.decode(line)
@@ -123,6 +126,11 @@ def launch_options(args):
 
 def stream(args, page, telemetry_port, stop, status, forget, updates):
     options = launch_options(args)
+    check = None
+    requested = getattr(page, "check", None)
+    idle = (answer("unknown", "Demo", "Stop the demo before starting live.") if args.demo else
+            answer("idle", "Ready to go live?", "Start the check in Walkthrough."))
+    received = False
     resets = 0
     scrub = Scrub({} if args.demo else roles(), show_all_stations=not options.hide_unseen,
                   detect=options.detect and not args.demo)
@@ -179,6 +187,17 @@ def stream(args, page, telemetry_port, stop, status, forget, updates):
         while pending:
             motion.push(scrub.for_display(pending.popleft()))
         pose = motion.draw(now)
+        if requested and requested.is_set() and not args.demo:
+            requested.clear()
+            check = Check()
+        if check:
+            result = details["check"] = check.update(pose, motion)
+        elif args.demo or pose:
+            result = idle
+        else:
+            result = INTERRUPTED if received else WAITING
+        received = received or bool(pose)
+        page.dock = now, result
         status.update(pose, args.demo, **details)
         if page.clients:
             page.send((geometry, scene.draw(pose)))
@@ -213,7 +232,7 @@ def run(args):
     updates = deque(maxlen=1)
     with page:
         if args.app_child:
-            worker(watch_parent, stop, page.redo, forget, updates)
+            worker(watch_parent, stop, page.redo, forget, updates, page.check)
         else:
             print(f"OBS Browser source {settings.address()}  |  Ctrl+C to stop", file=sys.stderr)
         server = worker(page.serve_forever, .05)

@@ -399,6 +399,14 @@ def off_at(section, device, t):
     return any(start <= t <= end for start, end, _ in spans(section, device))
 
 
+def worn_runs(section, group):
+    """Rejected light while worn. Keep runs without a recording time, as for interruptions."""
+    offset = section.get('recording_offset_s')
+    off = spans(section, group['device'])
+    return [run for run in group['runs'] if not _number(run.get('t')) or not _number(offset)
+            or not any(start <= run['t'] + offset < end for start, end, _ in off)]
+
+
 def lay_before(section, device, t):
     """True when it was off the body until shortly before this moment. A driver notices a silence after some seconds."""
     return any(end <= t <= end + SILENT_S for _, end, _ in spans(section, device))
@@ -481,8 +489,8 @@ def not_received(section):
 def leave_out(section, live):
     """Note them in a report's replay part, from its while_recording part."""
     tracked = {event['device'] for event in section['timeline'] if event['kind'] == 'tracking'} if section else set()
-    names = tracked.intersection(row['device'] for row in live.get('not_received', ()))
-    if names:
+    names = {row['device'] for row in live.get('not_received', ()) if row.get('main') or row['device'] in tracked}
+    if names and section:
         section['not_received'] = sorted(names)
         for loss in section['losses']:
             if loss['device'] in names:

@@ -152,13 +152,13 @@ def _reflection_input(path, bases, stations, pos):
     path.write_text(json.dumps(data), encoding='utf-8')
 
 
-def _jump(info, t, foot):
+def _jump_path(t, foot, *, until=0.):
     """Plant a freeze and the jump after it in replay rows around that time. The real rule has to find them.
 
     The foot stands still where it lands and then walks on, so the picture of the jump ends at the size in its headline."""
     start, stop = FROZEN_S
-    watch = jumps.Watch()
-    ticks = np.arange(round(100 * (start - 4)), round(100 * (stop + 3))) / 100
+    # Keep walking from the landing through the end of the player's longer view.
+    ticks = np.arange(round(100 * (start - 4)), round(100 * max(stop + 3, until))) / 100
     place = np.column_stack([np.interp(ticks, t, axis) for axis in foot.T])
     speed = np.gradient(place, .01, axis=0)
     frozen = (ticks >= start) & (ticks < stop)
@@ -172,6 +172,12 @@ def _jump(info, t, foot):
     place[after] = held + way*np.clip(since / .06, 0, 1) + walk*np.clip(since - .6, 0, 1)
     place[frozen], speed[frozen] = held, 0
     speed[after] = np.gradient(walk*np.clip(since - .6, 0, 1), .01, axis=0)
+    return ticks, place, speed, frozen
+
+
+def _jump(info, t, foot):
+    ticks, place, speed, frozen = _jump_path(t, foot)
+    watch = jumps.Watch()
     for at, dark, p, v in zip(ticks, frozen, place.tolist(), speed.tolist()):
         at += info['capture_start']
         watch.row(info['devices'][-1], at, 'coasting' if dark else 'tracking', True, at, p, v)
@@ -304,7 +310,7 @@ def fit_body_table(folder):
 _INPUTS = saved.DEMO_FILES
 
 
-def run(out, on_progress=None, cancel=None, *, scratch_dir=None, no_cache=False, cache_root=None):
+def run(out, on_progress=None, cancel=None, *, scratch_dir=None, no_cache=False, cache_root=None, read_motion=None):
     """Generate the synthetic session without a recording or replay executable."""
     def stage(label, fraction):
         replay.check_cancel(cancel)
@@ -337,9 +343,12 @@ def run(out, on_progress=None, cancel=None, *, scratch_dir=None, no_cache=False,
         fit_body_table(pages)
         if not no_cache and not hit:
             saved.save(root, identity, scratch, _INPUTS, cancel)
+        motion = None
+        if read_motion:
+            motion = read_motion(cache, None, mapping, json.loads((pages / 'timeline.json').read_bytes()), cancel)
         stage('Writing reports', .98)
         catalog.check_report_folder(out, require_empty=True)
         cli._publish(pages, out)
     if on_progress is not None:
         on_progress('Reports ready', 1.)
-    return cli.RunResult(out, out / 'index.html', None, synthetic=True)
+    return cli.RunResult(out, out / 'index.html', None, synthetic=True, motion=motion)

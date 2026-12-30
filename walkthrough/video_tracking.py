@@ -65,12 +65,14 @@ def _poses(trace, origin):
             row = json.loads(line)
             if 'serial' not in row or 't' not in row:
                 continue
-            time = (row['t'] if row.get('pt') is None else row['pt']) - origin
-            if not math.isfinite(time):
-                continue
             state = row.get('state')
             usable = (row['valid'] and state in ('tracking', 'coasting')
                       and row.get('position') and row.get('orientation'))
+            # A disconnected tracker can keep its last pose time. Date the
+            # interruption by the report, while drawing poses on their own clock.
+            time = (row['pt'] if usable and row.get('pt') is not None else row['t']) - origin
+            if not math.isfinite(time):
+                continue
             # Lost poses may have missing coordinates or a placeholder at
             # the origin. Keep the timestamp without using that geometry.
             pose = (*row['position'], *row['orientation']) if usable else (np.nan,) * 7
@@ -90,18 +92,19 @@ def _sample(rows, grid, *, strict=False):
     right = np.searchsorted(t, grid).clip(1, len(t) - 1)
     left = right - 1
     nearest = np.where(grid - t[left] < t[right] - grid, left, right)
-    lit = (np.abs(t[nearest] - grid) < .026) & (rows[nearest, 1] == 1)
-    # Never bridge a lost pose, even if a valid row shares its timestamp.
-    # An exact sample depends only on itself, not the adjacent interval.
-    begin = np.where(grid >= t[right], t[right], np.minimum(grid, t[left]))
-    end = np.where(grid <= t[left], t[left], np.maximum(grid, t[right]))
+    distance = np.abs(t[nearest] - grid)
+    # Subtracting the recording origin can move an exact sample by roundoff.
+    exact = distance <= 1e-9
+    between = (grid > t[left]) & (grid < t[right]) & (t[right] - t[left] <= .052)
+    # Holding an edge pose or drawing across a silence is an estimate.
+    lit = (distance < .026) & (exact | between)
+    # Require tracking at both endpoints and throughout the interval, even
+    # when a lost row shares a timestamp. Exact samples stand on their own.
+    begin = np.where(exact, t[nearest], t[left])
+    end = np.where(exact, t[nearest], t[right])
     lit &= np.searchsorted(barriers, begin) == np.searchsorted(barriers, end, side='right')
     if strict:
-        # A fitted point depends on both raw interpolation endpoints and
-        # every grid sample in the five-tap smoother, even near a dropout.
-        good = rows[:, 1] == 1
-        lit &= ((grid == t[left]) & good[left]) | ((grid == t[right]) & good[right]) | (
-            (grid > t[left]) & (grid < t[right]) & good[left] & good[right] & (t[right] - t[left] <= .052))
+        # A camera fit also needs all five samples touched by the smoother.
         lit = np.convolve(np.pad(lit.astype(int), 2, mode='edge'), np.ones(5), 'valid') == 5
     if not lit.any():
         return None

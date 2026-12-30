@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 import math
 
-from . import body_names, driver_sidecar, log_stretch, radio_link, wear
+from . import body_names, driver_sidecar, log_stretch, loss_clues, radio_link, wear
 from .body_roles import no_position, not_worn, places, placement
 from .report import recording_time
 
@@ -40,10 +40,10 @@ TESTS = {
         'Compare tracking interruptions. Fewer interruptions alone cannot prove a reflection.',
     ),
     'Wireless': (
-        'Record two minutes of the problem move. Include receiver logs for both recordings if available.',
+        'Record two minutes of the problem move with the trackers switched on.',
         'Move just the receiver into clearer view of the tracker.',
         'Record the same move in the same spot for two minutes.',
-        'Compare failed radio exchanges and missing motion samples separately. Check interruptions too.',
+        'Compare missing motion samples and tracking interruptions. If both show failed exchanges, compare those too.',
     ),
     'Trackers': (
         'Record two minutes of steps and turns. Check which tracker is on each foot.',
@@ -72,7 +72,7 @@ class Verdict:
     standing: bool = False  # the same in every recording of this tracker, so it never leads Home
     left_out: str = ''  # what the headline does not count, because the trackers were not worn
     source: str = ''  # where the body part in the headline comes from, when nobody confirmed it
-    kind: str = ''  # 'jump', 'freeze' or 'disconnect' when that leads instead of lost tracking: see jump_verdict
+    kind: str = ''  # Tracking: jump, freeze or disconnect. Wireless: motion (active rate) or gap (other delivery evidence).
     line: str = ''  # what Home says about it below the headline
     devices: tuple = ()  # all devices of a headline about several that disconnected together
     same_live: bool = False  # the live driver log shows the same jump, so nothing needs to say "in the replay"
@@ -80,6 +80,8 @@ class Verdict:
     also: str = ''  # what came second, in one sentence
     second: tuple = ()  # the device and moment of a jump or freeze that came second
     behind: 'Verdict | None' = None  # and what its own card says
+    clue: str = ''  # The observation that belongs on both cards for this moment.
+    detail_only: bool = False  # the page is still available from the sidebar
 
 
 def first(cards):
@@ -344,7 +346,9 @@ def _without_position(section):
     """The report's rows about devices that the replay never found although it should have. None when it cannot tell: an
     older report, a live log or a recording without light."""
     rows = _dict(section).get('no_position')
+    unseen = wear.not_received(section)
     return [row for row in rows if isinstance(row, dict) and isinstance(row.get('device'), str) and row['device']
+            and row['device'] not in unseen
             ] if isinstance(rows, list) else None
 
 
@@ -442,7 +446,7 @@ def passed_over(losses, section, length, body=None):
     """The longest interruption in one sentence when the headline names a shorter one, or nothing. The live log names that
     longer one too, so without a word the two would contradict each other. Without body parts: no device, no time."""
     lead, longest = main_loss(losses, section, length), max(losses, key=lambda loss: lasted(loss, section, length))
-    lost, start = seconds(round(lasted(longest, section, length), 1)), _time(longest, _dict(section))
+    lost, start = seconds(lasted(longest, section, length)), _time(longest, _dict(section))
     if lasted(longest, section, length) < lasted(lead, section, length) + .5 or not _putting_on(longest, section, length):
         return ''
     where = ''
@@ -499,13 +503,15 @@ def disconnect(section, body, activity, group):
     away = max(away_s(section, row) for row in group)
     ever = away < math.inf
     meaning = 'A disconnect is separate from a tracking interruption.' if ever else 'The recording does not show why.'
+    attempt = ('Keep the device connected until you finish recording.' if ever else
+               'If you did not switch them off yourself, check their batteries and their wireless link.' if many else
+               'If you did not switch it off yourself, check its battery and its wireless link.')
+    if clue := loss_clues.group_text(group):
+        meaning, attempt = clue
     if _lay_there(section, event):
         meaning += f' {PUT_AWAY}'
     if many and (len(group) > NAMED or body_names.owners(body).keys() & {row['device'] for row in group}):
         meaning = f"These are {radio_link.names([row['device'] for row in group])}. {meaning}"
-    attempt = ('Keep the device connected until you finish recording.' if ever else
-               'If you did not switch them off yourself, check their batteries and their wireless link.' if many else
-               'If you did not switch it off yourself, check its battery and its wireless link.')
     clip = next((i for i, c in enumerate(_clips(activity), 1) if any(
         e.get('kind') == 'disconnect' and e.get('device') == device and _valid(e.get('start_s')) and _valid(when)
         and abs(e['start_s'] - when) < .001 for e in _events(c))), None)
@@ -518,7 +524,7 @@ def disconnect(section, body, activity, group):
                     ('Tracking interruptions', f'{len(losses):,}')),
                    device, _placed(body, device), clip, moment=when if clip else None, kind='disconnect',
                    source=body_names.source(body, device), also=other_losses(section, length),
-                   devices=tuple(row['device'] for row in group) if many else ())
+                   devices=tuple(row['device'] for row in group) if many else (), clue=clue[0] if clue else '')
 
 
 def other_losses(section, length):
@@ -623,6 +629,7 @@ def _tracking(section, body, activity, roles):
              ('Last known position', age))
     link = radio_link.rows(section)
     radio = radio_link.follows(link.get(device))
+    clue = None
     if radio:
         # The device's slips out of tracking follow gaps in its radio data. Facing another way cannot test that.
         affected = list(dict.fromkeys(x['device'] for x in losses))
@@ -641,13 +648,19 @@ def _tracking(section, body, activity, roles):
         meaning += ' ' + radio_link.POINTS_TO
         meaning = ' '.join(filter(None, (meaning, *(radio_link.measured(link.get(name), who.get(name)) for name in rest))))
         attempt = radio_link.ADVICE
+    elif clue := loss_clues.text(lead):
+        meaning, attempt = clue
+        radio = lead['before_loss'] == 'radio' or radio_link.starved(lead)
+        if radio_link.starved(lead):
+            meaning += radio_link.loss_note(lead)
     elif radio_link.starved(lead):
         # Too few slips for the pattern, but the radio was silent during this one. Details says the same.
         meaning += radio_link.loss_note(lead, recording_time(moment, 2) if len(losses) > 1 else '')
         attempt, radio = radio_link.ADVICE, True
     early = just_put_on(section, device, moment, moment + (lead['duration_s'] or lasted(lead, section, length)))
     return Verdict(rating, headline, ' '.join(filter(None, (meaning, early))), attempt, facts, device, placement, clip, spot,
-                   warning, moment, radio, source=source, line=early, also=passed_over(losses, section, length, _dict(body)))
+                   warning, moment, radio, source=source, line=early, also=passed_over(losses, section, length, _dict(body)),
+                   clue=clue[0] if clue else '')
 
 
 def _rejections_match(section, events):
@@ -682,7 +695,7 @@ def _timeline(activity, section, result):
     clips = _clips(data)
     missing = Verdict(UNKNOWN, 'No reliable timeline for this replay.',
                       'Some events may have no time in the recording.',
-                      'Use a recording with timed movement and replay events.')
+                      'Open the original recording. Start tracking before repeating the move.')
     if (not isinstance(data.get('clips'), list) or data.get('unplaced_problems')
             or not _valid(data.get('duration_s')) or not data['duration_s']):
         return missing
@@ -733,10 +746,10 @@ def worn_clip(clip):
 
 
 def coverage(optical, supported, paired):
-    from .occlusion_map import BLOCKED, DARK, INCOMPLETE, MIN_EXPECTED, ranked_stations
+    from .occlusion_map import BLOCKED, DARK, INCOMPLETE, MIN_EXPECTED, SHADOWED, ranked_stations
 
     if not paired:
-        return Verdict(UNKNOWN, 'Room map may not match.', 'The station positions may have changed.',
+        return Verdict(UNKNOWN, 'Room map may not match.', 'Open the recording and its original roommap.json together.',
                        'Open the recording with its original room map.')
     stations = ranked_stations(optical, supported=supported)
     rank, _, station, _ = stations[0] if stations else (INCOMPLETE, None, '', '')
@@ -749,15 +762,17 @@ def coverage(optical, supported, paired):
                        meaning, 'Check that the station is on, facing the play area and in view.')
     if rank < INCOMPLETE:
         line = f'{station} may be blocked.' if rank == BLOCKED else f'Limited light from {station}.'
+        if rank == SHADOWED:
+            line = f'Some areas got little light from {station.replace("Base station", "base station")}.'
         return Verdict(CHECK, line, 'Limited light can come from your own body or an object in the room.',
                        'Repeat the route facing the station and compare coverage.')
     if not supported:
         return Verdict(UNKNOWN, 'No usable Lighthouse 2.0 light data.', 'This check needs Lighthouse 2.0 laser passes.',
-                       'Check replay tracking instead.')
+                       'Check replay tracking instead.', detail_only=True)
     if rank == INCOMPLETE:
-        return Verdict(UNKNOWN, 'Some station measurements are missing or too short.',
+        return Verdict(UNKNOWN, 'Record more movement in view of the stations.',
                        f'Each check needs counts for at least {MIN_EXPECTED} expected passes.',
-                       'Record more movement in view of the stations.')
+                       'Walk through the area again with the trackers facing each station in turn.')
     return Verdict(GOOD, 'No low coverage in measured areas.', 'Unvisited parts of the room are still unknown.',
                    'Include the spot where you noticed trouble in your next recording.')
 
@@ -766,7 +781,7 @@ def measured_passes(row):
     from .occlusion_map import MIN_EXPECTED
 
     expected, seen = _dict(row).get('adjusted_expected'), _dict(row).get('adjusted_seen')
-    return (type(expected) is int and MIN_EXPECTED <= expected < 1e15
+    return (_dict(row).get('not_worn') is not True and type(expected) is int and MIN_EXPECTED <= expected < 1e15
             and type(seen) is int and 0 <= seen <= expected)
 
 
@@ -821,7 +836,7 @@ def _trackers(body):
     if any(places(role) == 2 and len(group) == 2 for role, group in by_role.items()):
         return Verdict(UNKNOWN, 'Left and right could not be told apart.',
                        'This is normal without a lighthouse headset or controllers in the recording.',
-                       'Check which side you wore each tracker on.')
+                       'Check which side you wore each tracker on.', detail_only=True)
     return Verdict(GOOD, 'No duplicate placements found.', 'Each known body position has a different device.',
                    'Check guessed placements against what you wore.')
 
@@ -840,7 +855,165 @@ def tracker_card(body):
     return replace(layout, standing=True)
 
 
-def wireless(radio):
+_TRY_LINK = 'Repeat the move closer to the receiver and compare missing samples.'
+
+
+_LOOKS_OFF = 'A device that was switched off looks the same.'
+
+
+def _long(value):
+    return seconds(value) if value < 120 else f'{value / 60:.0f} minutes'
+
+
+def _dropouts(worn, rows):
+    """The radio of one device went away and came back, again and again. No average shows that."""
+    found = {name: times for name, row in rows.items() if name in worn
+             and len(times := radio_link.dropouts(row)) >= radio_link.MIN_DROPOUTS}
+    if found:
+        device = max(found, key=lambda name: (len(found[name]), sum(s for _, s in found[name])))
+        start, longest = max(found[device], key=lambda x: x[1])
+        return Verdict(CHECK, f'{device} lost its radio link {len(found[device])} times.',
+                       f'The longest time was about {_long(longest)}, at {recording_time(start)}. '
+                       + (_LOOKS_OFF if longest >= radio_link.SWITCHED_OFF_S else
+                          'Without data the device stands still, and it can jump when it is back.'),
+                       'Repeat the move closer to the receiver and see if it happens again.', device=device, kind='gap')
+
+
+def _pauses(devices, rows):
+    """The times when every device stopped, from the worn device that has most of them."""
+    return max((radio_link.dropouts(row, 'pauses') for name, row in rows.items() if name in devices), key=len, default=[])
+
+
+def _all_stopped(worn, rows):
+    """Nothing came from any device, again and again. That is not the radio of one of them."""
+    if len(times := _pauses(worn, rows)) >= radio_link.MIN_DROPOUTS:
+        start, longest = max(times, key=lambda x: x[1])
+        return Verdict(CHECK, f'All devices stopped sending at the same time, {len(times)} times.',
+                       f'The longest time was about {_long(longest)}, at {recording_time(start)}. '
+                       'That points to the PC or a receiver, not to one tracker.'
+                       + (f' {_LOOKS_OFF}' if longest >= radio_link.SWITCHED_OFF_S else ''),
+                       'Close programs you do not need, try other USB ports for the receivers and record again.', kind='gap')
+
+
+def _bad_stretch(worn, rows):
+    """Half a minute with many gaps disappears in the average of an evening."""
+    from . import loss_map
+
+    found = {name: tuple(x) for name, row in rows.items() if name in worn
+             and isinstance(x := row.get('worst_stretch'), (list, tuple)) and len(x) == 2
+             and _number(x[0]) and (loss_map.percentage(x[1]) or 0) >= radio_link.CHECK_STRETCH_PCT}
+    if found:
+        device = max(found, key=lambda name: found[name][1])
+        start, share = found[device]
+        return Verdict(CHECK, f'{device} missed {loss_map.display_percentage(share)} of its motion samples for half a minute.',
+                       f'That was at {recording_time(start)}. A short bad time can be easy to miss in the average.',
+                       _TRY_LINK, device=device, kind='gap')
+
+
+def _left_out(result, devices, section, body):
+    """A Good card says which time it does not cover."""
+    who = body_names.inside(body)
+    rows = radio_link.rows(section)
+    found = {name: sum(radio_link.silences(rows.get(name)), []) for name in devices}
+    found = {name: silent for name, silent in found.items() if silent}
+    alone = sum(found.values(), [])
+    together = max((sum(radio_link.silences(rows.get(name), 'pauses'), []) for name in devices), key=len, default=[])
+    meaning, attempt = result.meaning, result.attempt
+    for times, what, test in [
+            (alone, f'no data came from {radio_link.names(_some(list(map(who, found))))}.',
+             'If you did not switch it off, repeat the move closer to the receiver.'),
+            (together, 'all devices stopped at the same time. That points to the PC or a receiver.',
+             'If you did not switch them off, check the PC and the receivers.')]:
+        if times:
+            total = _long(sum(s for _, s in times))
+            when = f'at {recording_time(times[0][0])}' if len(times) == 1 else f'in all, {len(times)} times,'
+            meaning += f' This leaves out about {total} {when} when {what}'
+            if max(s for _, s in times) >= radio_link.SWITCHED_OFF_S:
+                meaning, attempt = f'{meaning} {_LOOKS_OFF}', test
+    return replace(result, meaning=meaning, attempt=attempt)
+
+
+def _motion_gap(worn, section, rows):
+    """A brief outage matters even when the average is low. One gap does not establish a cause."""
+    if dropouts := _dropouts(worn, rows):
+        return dropouts
+    if stopped := _all_stopped(worn, rows):
+        return stopped
+    for loss in wear.counted(section):
+        device = _dict(loss).get('device')
+        if isinstance(device, str) and device in worn and (radio_link.gap_before(loss) or radio_link.starved(loss)):
+            return Verdict(CHECK, f'{device} had missing motion samples around a tracking interruption.',
+                           'The gap is worth checking even when the average looks low.', _TRY_LINK,
+                           device=device, kind='gap')
+    slips = {name: row['events_after_gap'] for name, row in rows.items() if name in worn
+             and type(row.get('events_after_gap')) is int and type(row.get('events')) is int
+             and 0 < row['events_after_gap'] <= row['events']}
+    if slips:
+        device = max(slips, key=slips.get)
+        return Verdict(CHECK, radio_link.measured(rows[device]),
+                       'Motion data was missing in the half second before tracking slipped. '
+                       'This alone cannot tell us why.', _TRY_LINK, device=device, kind='gap')
+
+
+def _motion_card(devices, section, body, measured):
+    """Check delivery on all devices. A receiver can cover a missing measurement, never a warning."""
+    from . import loss_map
+
+    people = _dict(_dict(body).get('devices'))
+    worn = {name: _dict(row) for name, row in devices.items()
+            if not not_worn(people.get(name)) and not _dict(people.get(name)).get('not_received')}
+    if not worn:
+        return Verdict(UNKNOWN, 'No wireless devices to check.', 'No wireless device was in use.',
+                       'Open a recording made with wireless trackers or controllers.', detail_only=True)
+    rows = radio_link.rows(section)
+    if slip := _motion_gap(worn, section, rows):
+        return slip
+
+    rates = {}
+    limit = radio_link.CHECK_MISSING_PCT
+    legacy = measured and not any('active_missing_pct' in row for row in rows.values())
+    for name, row in worn.items():
+        if row.get('motion_measured', True) is not True:
+            continue
+        link = rows.get(name, {})
+        whole = loss_map.percentage(row.get('missing_pct'))
+        active = loss_map.percentage(link.get('active_missing_pct'))
+        if active is not None and (whole is not None or measured and active >= limit):
+            rates[name] = active
+        elif measured:
+            # Even a modern report can lack an active rate on one device. Keep its warning.
+            share = loss_map.percentage(link.get('missing_pct'))
+            rate = max(share or 0, whole or 0)
+            if (legacy and share is not None and whole is not None) or rate >= limit:
+                rates[name] = rate
+    device = max(rates, key=rates.get, default='')
+    peak = rates.get(device, 0)
+    if peak >= limit:
+        if loss_map.percentage(rows.get(device, {}).get('active_missing_pct')) is None:
+            return Verdict(CHECK, f'{device} had {loss_map.display_percentage(peak)} missing motion samples.',
+                           'This count can include pauses. Try again with the device on throughout.',
+                           _TRY_LINK, device=device, kind='gap')
+        return Verdict(CHECK, f'{device} had {radio_link.active_share(peak)} missing motion samples.',
+                       f'We flag {limit:g}% or more missing while the device was sending.', _TRY_LINK,
+                       device=device, kind='motion')
+    if stretch := _bad_stretch(worn, rows):
+        return stretch
+    if missing := [name for name in worn if name not in rates and name not in measured]:
+        who = body_names.inside(body)
+        missing = radio_link.names(_some([who(name) for name in missing]))
+        return Verdict(UNKNOWN, 'Record a minute with the trackers on.',
+                       f'We need {radio_link.MIN_ACTIVE_S} usable seconds of motion samples from {missing} '
+                       'after tracking starts.',
+                       'Open the full recording or record a minute with the trackers on and in view.')
+    if measured:
+        return None
+    return Verdict(GOOD, f'{device} had {radio_link.active_share(peak)} missing motion samples.',
+                   f'We flag {limit:g}% or more missing while the device was sending. '
+                   'A retry can still deliver a sample. This check cannot count failed exchanges.',
+                   'No change needed.', device=device, kind='motion')
+
+
+def wireless(radio, section=None, body=None):
     from . import loss_map, radio_page
 
     devices = _dict(_dict(radio).get('devices'))
@@ -848,28 +1021,40 @@ def wireless(radio):
                 if (rate := loss_map.exchange_percentage(_dict(row))) is not None}
     device = max(measured, key=measured.get, default='')
     peak = measured.get(device, 0)
-    if not measured or (peak == 0 and len(measured) != len(devices)):
-        headline = 'Some receiver readings are missing.' if measured else 'No matching receiver readings.'
-        return Verdict(UNKNOWN, headline,
-                       'Missing motion samples cannot tell us how many radio exchanges failed.',
-                       'Include receiver logs from this recording to check wireless communication.')
-    rating = PROBLEM if peak >= radio_page.MAX_LOSS else CHECK if peak else GOOD
+    limit = radio_link.CHECK_EXCHANGE_PCT
+    attempt = 'Repeat the move closer to the receiver and compare the failed exchanges.'
+    if peak < limit:
+        bursts = ((loss_map.percentage(_dict(w).get('loss_pct')) or 0, name) for name in measured
+                  for w in _rows(devices[name]['radio_exchange'].get('windows')))
+        worst, name = max(bursts, default=(0, ''))
+        if worst >= radio_page.MAX_LOSS:
+            shown = loss_map.display_percentage(worst, exchange=True)
+            return Verdict(CHECK, f'{name} reached {shown} failed radio exchanges in one reading.',
+                           'A short burst can be easy to miss in the average. A retry may still get through.',
+                           attempt, device=name)
+        if motion := _motion_card(devices, section, body, measured):
+            return motion
+    rating = PROBLEM if peak >= radio_page.MAX_LOSS else CHECK if peak >= limit else GOOD
     shown = loss_map.display_percentage(peak, exchange=True)
-    return Verdict(rating, f'{device} had {shown} failed radio exchanges.',
-                   'This is the highest rate measured. A retry may still get through. '
-                   'This alone cannot tell you if tracking stopped.',
-                   'Repeat the move closer to the receiver and compare the failed exchanges.', device=device)
+    normal = ' That is normal.' if rating == GOOD else ''
+    return Verdict(rating, f'{device} had {shown} failed radio exchanges.{normal}',
+                   f'This is the highest rate measured. We flag averages of {limit}% or more. '
+                   'A retry may still get through. This alone cannot tell you if tracking stopped.',
+                   'No change needed.' if rating == GOOD else attempt, device=device)
 
 
-def _named_wireless(radio, body):
+def _named_wireless(radio, body, section=None):
     """The Wireless card. A device that nobody wore can be out of reach, so it is not the one to test."""
-    result, devices = wireless(radio), _dict(_dict(radio).get('devices'))
+    devices = _dict(_dict(radio).get('devices'))
     people = _dict(_dict(body).get('devices'))
-    if result.device and not_worn(people.get(result.device)):
-        worn = {name: row for name, row in devices.items() if not not_worn(people.get(name))}
-        if (found := wireless(dict(radio, devices=worn))).device:
-            result = replace(found, meaning=found.meaning.replace('the highest rate measured',
-                                                                  'the highest rate of the devices that were worn'))
+    received = {name: row for name, row in devices.items() if not _dict(people.get(name)).get('not_received')}
+    worn = {name: row for name, row in received.items() if not not_worn(people.get(name))}
+    result = wireless(dict(devices=worn or received), section, body)
+    if worn and len(worn) < len(received):
+        result = replace(result, meaning=result.meaning.replace('the highest rate measured',
+                                                               'the highest rate of the devices that were worn'))
+    if result.rating == GOOD:
+        result = _left_out(result, worn or received, section, body)
     if not result.device or (name := body_names.unit(body, result.device)) == result.device:
         return result
     return replace(result, headline=result.headline.replace(result.device, name, 1),
@@ -1067,4 +1252,5 @@ def checks(body, radio, optical, planes, driver, activity, roles, layer, *, pair
     paired = paired and not _dict(_dict(body).get('inputs')).get('current_room')
     room = coverage(optical, bool(_rows(_dict(planes).get('pairs'))), paired)
     return dict(zip(CARDS, (lead, timeline(activity, section, result, body),
-                            room, tracker_card(body), _named_wireless(radio, body), reflections(layer) if paired else room)))
+                            room, tracker_card(body), _named_wireless(radio, body, section),
+                            reflections(layer) if paired else room)))

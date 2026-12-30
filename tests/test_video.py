@@ -60,7 +60,7 @@ def test_cli_no_private_options():
 def test_beta_release_and_guided_video_instructions():
     root = Path(__file__).resolve().parents[1]
     project = (root/'pyproject.toml').read_text(encoding='ascii')
-    assert 'version = "0.2.0b13"' in project.split('[project]')[1].split('[project.optional-dependencies]')[0]
+    assert 'version = "0.2.0b14"' in project.split('[project]')[1].split('[project.optional-dependencies]')[0]
     docs = (root/'docs/video.md').read_text(encoding='ascii')
     steps = docs.split('## Guided overlay (beta)')[1].split('\n## ')[0]
     assert '--style overlay --guided' in steps and 'fixed camera' in steps
@@ -939,6 +939,8 @@ def test_split_checks_inputs_before_delivery(tmp_path, monkeypatch, change):
 
     def encode(command, scratch):
         assert command[0] == ffmpeg
+        if video_encode.SHARE in command:
+            (scratch / video_encode.SHARE).write_bytes(b'encoded')
         (scratch / command[-1]).write_bytes(b'encoded')
         if change == 'encode' and command[-1] == 'check.jpg':
             movie.write_bytes(b'changed')
@@ -1136,12 +1138,57 @@ def test_zip_replay_to_anonymous_panel(tmp_path, monkeypatch):
         replay.run(inputs, tmp_path, lhtool=tool, video_window=(45., 60.))
 
 
+@pytest.mark.installed_programs
+@pytest.mark.parametrize('start', [17, 91])
+def test_odd_cut_uses_same_source_image_as_full_video(tmp_path, start):
+    """A held 30 fps frame must survive a cut halfway into its display time."""
+    import shutil
+    from walkthrough import video_sync
+
+    pytest.importorskip('cv2')
+    from walkthrough import video_overlay
+
+    ffmpeg = shutil.which('ffmpeg')
+    if not ffmpeg:
+        pytest.skip('FFmpeg unavailable')
+    args = args_for('--rotate', 'none')
+    args.video = tmp_path / 'clock.mp4'
+    source = np.zeros((60, 32, 18), np.uint8)
+    source[1::2] = 220
+    subprocess.run([ffmpeg, '-nostdin', '-n', '-loglevel', 'error', '-f', 'rawvideo', '-pixel_format', 'gray',
+                    '-video_size', '18x32', '-framerate', '30', '-i', 'pipe:0', '-c:v', 'mpeg4', args.video],
+                   input=source.tobytes(), check=True, creationflags=video_sync.NO_WINDOW)
+    expected = video_overlay.upright_frame(args, ffmpeg, 0, start)
+    actual = video_overlay.upright_frame(args, ffmpeg, start, 0)
+    assert np.array_equal(expected, actual)
+    assert not np.array_equal(actual, video_overlay.upright_frame(args, ffmpeg, start, 1))
+
+
+@pytest.mark.installed_programs
+@pytest.mark.parametrize('start', [0, 17, 91])
+def test_embedded_audio_discards_video_preroll(start):
+    import shutil
+    from walkthrough import video_encode, video_sync
+
+    ffmpeg = shutil.which('ffmpeg')
+    if not ffmpeg:
+        pytest.skip('FFmpeg unavailable')
+    # Sample index 800 is exactly one 60 Hz tick after the selected cut.
+    pcm = np.zeros(96000, dtype='<i2')
+    pcm[800 * (min(start, 60) + 1)] = 123
+    command = [ffmpeg, '-nostdin', '-loglevel', 'error', '-f', 's16le', '-ar', '48000',
+               '-ac', '1', '-i', 'pipe:0', *video_encode.source_audio(True, start), '-f', 's16le', 'pipe:1']
+    result = subprocess.check_output(command, input=pcm.tobytes(), creationflags=video_sync.NO_WINDOW)
+    assert np.flatnonzero(np.frombuffer(result, dtype='<i2')).tolist() == [800]
+
+
 def test_master_command():
     from walkthrough.video_encode import master_command
 
     args = args_for('--logo', 'logo.png', '--audio', 'track.wav', '--rotate', 'ccw',
                     '--top-zoom', '1.25', '--label', "100%: it's a test")
     cmd = master_command(args, 'ffmpeg', False, 'panel.mp4', 120, 1020, True)
+    assert cmd[cmd.index('-movie_timescale') + 1] == '48000'
     assert cmd.count('-i') == 4
     formats = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == '-format_whitelist']
     assert formats[:3] == ['mov', 'mov', 'wav'] and 'png_pipe' in formats[3].split(',')
@@ -1160,6 +1207,51 @@ def test_master_command():
     assert 'overlay' not in graph and 'title.txt' not in graph
 
 
+@pytest.mark.parametrize('style', ['split', 'overlay'])
+@pytest.mark.parametrize('start, seek, frames, sound', [(0, 0., 0, None), (17, 0., 17, .283333333), (91, 31 / 60, 60, 1.)])
+def test_exported_video_drops_the_extra_second_everywhere(style, start, seek, frames, sound):
+    """Reading starts up to a second early. Picture and sound must both leave out exactly that part again."""
+    args = args_for()
+    if style == 'split':
+        from walkthrough.video_encode import master_command
+        cmd = master_command(args, 'ffmpeg', False, 'panel.mp4', start, start + 600, True)
+    else:
+        pytest.importorskip('cv2')
+        from walkthrough.video_overlay import master_command
+        cmd = master_command(args, 'ffmpeg', False, start, start + 600, True)
+    assert float(cmd[cmd.index('-ss') + 1]) == pytest.approx(seek, abs=1e-6)
+    graph = cmd[cmd.index('-filter_complex') + 1]
+    assert graph.startswith(f'[0:v:0]fps=60,trim=start_pts={frames},') and graph.count('trim=start_pts') == 1
+    assert ('-af' in cmd) == (sound is not None)
+    if sound is not None:
+        assert cmd[cmd.index('-af') + 1] == f'atrim=start={sound:.9f},asetpts=PTS-{frames}/(60*TB)'
+
+
+@pytest.mark.installed_programs
+@pytest.mark.parametrize('start', [17, 91])
+def test_sync_measures_the_same_seconds_as_the_cut(tmp_path, start):
+    """The picture moves from one moment on. A cut must find that moment just as much earlier as the cut starts."""
+    import shutil
+    from walkthrough import video_sync
+
+    pytest.importorskip('cv2')
+    ffmpeg = shutil.which('ffmpeg')
+    if not ffmpeg:
+        pytest.skip('FFmpeg unavailable')
+    args = args_for()
+    args.video, args.out, args.cancel = tmp_path / 'move.mp4', tmp_path, None
+    y, x = np.mgrid[:270, :480]
+    still = np.where((x // 40 + y // 40) % 2, 200, 40).astype(np.uint8)
+    source = np.repeat(still[None], 240, 0)
+    for i in range(150, 240):  # one part moves, the rest of the room stands still
+        source[i, 60:200, 100:380] = np.roll(still, 6 * (i - 149), 1)[60:200, 100:380]
+    subprocess.run([ffmpeg, '-nostdin', '-n', '-loglevel', 'error', '-f', 'rawvideo', '-pixel_format', 'gray',
+                    '-video_size', '480x270', '-framerate', '60', '-i', 'pipe:0', '-c:v', 'mpeg4', '-q:v', '2', args.video],
+                   input=source.tobytes(), check=True, creationflags=video_sync.NO_WINDOW)
+    begins = [int(np.argmax(np.asarray(video_sync.motion(ffmpeg, args, first, 240 - first)) > 1)) for first in (0, start)]
+    assert begins[0] == 150 and begins[1] == 150 - start
+
+
 @pytest.mark.parametrize('hardware, codec', [(True, 'h264_nvenc'), (False, 'libx264')])
 @pytest.mark.parametrize('name, size', [('share-1080.mp4', '1080:1920'), ('x-web.mp4', '1062:1888')])
 def test_share_command(hardware, codec, name, size):
@@ -1173,6 +1265,51 @@ def test_share_command(hardware, codec, name, size):
     for key, expected in [('-c:v', codec), ('-maxrate', '16M'), ('-b:v', '12M'), ('-bufsize', '16M'),
                           ('-pix_fmt', 'yuv420p'), ('-c:a', 'aac'), ('-b:a', '192k'), ('-ac', '2')]:
         assert cmd[cmd.index(key) + 1] == expected
+
+
+@pytest.mark.installed_programs
+def test_early_audio_offset_survives_a_share_encode(tmp_path):
+    import shutil
+    from walkthrough import video_encode, video_sync
+
+    ffmpeg = shutil.which('ffmpeg')
+    if not ffmpeg:
+        pytest.skip('FFmpeg unavailable')
+    # Quarter-second stream offset, one test impulse 800 samples into the stream.
+    pcm = np.zeros(12000, dtype='<i2')
+    pcm[800] = 29000
+    subprocess.run([ffmpeg, *video_encode.COMMON, '-f', 'lavfi', '-i', 'color=s=32x32:r=60:d=0.5',
+                    '-itsoffset', '0.25', '-f', 's16le', '-ar', '48000', '-ac', '1', '-i', 'pipe:0',
+                    '-c:v', 'mpeg4', '-c:a', 'aac', '-movie_timescale', '48000', 'master.mp4'],
+                   input=pcm.tobytes(), check=True, cwd=tmp_path, creationflags=video_sync.NO_WINDOW)
+    video_encode.encode(video_encode.share_command(ffmpeg, False, video_encode.SHARE, 30), tmp_path)
+    audio = subprocess.check_output([ffmpeg, *video_encode.COMMON, '-i', video_encode.SHARE, '-vn',
+                                     '-af', 'aresample=async=1:first_pts=0', '-ac', '1', '-f', 's16le', 'pipe:1'],
+                                    cwd=tmp_path, creationflags=video_sync.NO_WINDOW)
+    assert np.argmax(np.abs(np.frombuffer(audio, dtype='<i2'))) == 12800
+
+
+@pytest.mark.parametrize('hardware, jobs', [(False, 1), (True, 2)])
+def test_two_share_copies_decode_once_on_cpu(tmp_path, monkeypatch, hardware, jobs):
+    from walkthrough import video_encode as ve
+
+    calls = []
+
+    def encode(cmd, scratch):
+        if cmd[-1] == 'check.jpg':
+            return
+        calls.append(cmd)
+        for name in (ve.SHARE, ve.X_WEB):
+            if name in cmd:
+                (scratch / name).write_bytes(b'encoded')
+
+    monkeypatch.setattr(ve, 'encode', encode)
+    monkeypatch.setattr(ve, 'deliver', lambda *a, **kw: None)
+    ve.finish('ffmpeg', hardware, tmp_path, 60, ve.outputs(tmp_path / 'out', 'split', 60))
+    assert len(calls) == jobs
+    assert all(cmd.count('master.mp4') == 1 for cmd in calls)
+    assert all(sum(cmd.count(name) for cmd in calls) == 1 for name in (ve.SHARE, ve.X_WEB))
+    assert sum(cmd.count('-t') for cmd in calls) == 2
 
 
 def test_x_duration_boundary(tmp_path, capsys):

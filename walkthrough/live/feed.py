@@ -90,6 +90,14 @@ class Mark:
 
 
 @dataclass
+class Tracker:
+    slot: int  # Discovery order survives a change of displayed body part.
+    assignment: str | None
+    light: int | None
+    unpowered: bool
+
+
+@dataclass
 class State:
     t: float
     rx: float
@@ -110,6 +118,8 @@ class State:
     defaults: tuple = ()
     revision: int = 0
     generation: int = 0
+    trackers: tuple = ()
+    channels: tuple = ()
 
 
 class Gate:
@@ -174,6 +184,7 @@ class Scrub:
         else:
             self.reset_detection(self._mode[1])
         self.heads = []
+        self.trackers = set()
         self.original, self.found = {}, {}
         self.ids, self.gates, self.good = {}, {}, {}
         self.message, self.until = "", 0
@@ -205,6 +216,8 @@ class Scrub:
                     self.ordinal += 1
                     name = "Tracker "+str(self.ordinal)
                 self.original[key] = name
+                if not controller and d.get("role") != "hmd" and name not in HANDS:
+                    self.trackers.add(key)
             current[key] = d
         claims = {key: hand for key, hand in controllers.items() if key in current}
         if len(self.heads) > 1:
@@ -296,7 +309,8 @@ class Scrub:
                 self.last_ray.move_to_end(key)
         while len(self.last_ray) > 64:
             self.last_ray.popitem(last=False)
-        return [placed[k] for k in keys], {k: i for i, k in enumerate(keys)}, tuple(layout)
+        channels = tuple((placed[k][1], k in active) for k in keys if placed[k][1] and k in self.seen_here)
+        return [placed[k] for k in keys], {k: i for i, k in enumerate(keys)}, tuple(layout), channels
 
     def state(self, packet, now):
         t = packet["t"]
@@ -319,7 +333,8 @@ class Scrub:
         current = self.identify(t, packet["devices"][:64])
         marks, lost, weak, low, levels = {}, [], [], [], []
         rays = {}
-        for name in self.ids.values():
+        trackers = []
+        for slot, (key, name) in enumerate(self.ids.items()):
             d = current.get(name, {})
             p = vector(d.get("p"), 3)
             valid = bool(p and d.get("valid") and d.get("connected", True) and
@@ -347,6 +362,15 @@ class Scrub:
             empty = known and not d.get("charging") and battery <= (23 if latch.value else 20)
             if latch.update(t, empty, .4 if empty else 1.2):
                 low.append(name)
+            if key in self.trackers:
+                # A saved spare can share a SteamVR role. Only use that file
+                # for conflicts when the user chose manual assignments.
+                role = body_name(d.get("role"))
+                if not self.detect and not role:
+                    role = self.mapping.get(key)
+                trackers.append(Tracker(slot, role if valid and role in SLOTS else None,
+                                        n if number(n, 32) and d.get("connected", True) else None,
+                                        known and 0 < battery <= 20 and d.get("charging") is False))
             if valid and not failed:
                 q = vector(d.get("q"), 4)
                 if not q or not .95 < math.hypot(*q) < 1.05:
@@ -357,7 +381,7 @@ class Scrub:
             elif not failed and name in self.good and t-self.good[name][0] < .30:
                 m = self.good[name][1]
                 marks[name] = Mark(m.p, m.q, True, (), held=True)
-        bases, ix, layout = self.stations(packet.get("bases", []), rays, now)
+        bases, ix, layout, channels = self.stations(packet.get("bases", []), rays, now)
         for name, hits in rays.items():
             marks[name].rays = tuple(ix[k] for k in hits if k in ix)
         in_view = sum(on for _, _, on in bases)
@@ -368,7 +392,7 @@ class Scrub:
         return State(t, now, marks, bases, in_view, len(bases), len(self.ids), lost, weak, low,
                      battery, self.message if now < self.until else "", reset, layout, self.room_generation,
                      tuple(self.ids.values()), tuple(self.original.values()) if self.found else (),
-                     self.revision, self.generation)
+                     self.revision, self.generation, tuple(trackers), channels)
 
 
 def listen(port, scrub, publish, stop):

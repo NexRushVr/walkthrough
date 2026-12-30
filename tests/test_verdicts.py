@@ -129,10 +129,10 @@ def test_tracker_assignments_override_guesses():
     assert v.trackers(dict(devices={'A': dict(guess='static / not worn')})).rating == v.UNKNOWN
 
 
-@pytest.mark.parametrize('pct,rating', [(None, v.UNKNOWN), (0, v.GOOD), (.01, v.CHECK), (19.99, v.CHECK),
+@pytest.mark.parametrize('pct,rating', [(None, v.UNKNOWN), (0, v.GOOD), (.01, v.GOOD), (19.99, v.CHECK),
                                         (20, v.PROBLEM), (float('nan'), v.UNKNOWN)])
-def test_motion_gaps_are_never_used_to_rate_wireless(pct, rating):
-    radio = dict(devices={'A': dict(missing_pct=60, radio_exchange=dict(mean_loss_pct=pct))})
+def test_receiver_rates_and_incomplete_measurements(pct, rating):
+    radio = dict(devices={'A': dict(missing_pct=.6, radio_exchange=dict(mean_loss_pct=pct))})
     assert v.wireless(radio).rating == rating
     radio['devices']['B'] = dict(missing_pct=0)
     assert v.wireless(radio).rating == (v.UNKNOWN if rating == v.GOOD else rating)

@@ -10,7 +10,7 @@ import zlib
 
 import numpy as np
 
-from . import driver_sidecar, jump_verdict, jumps, log_stretch, model_scale, radio_link, room_origin, wear
+from . import driver_sidecar, jump_verdict, jumps, log_stretch, loss_clues, model_scale, radio_link, room_origin, wear
 from .recording import inflated
 from .replay import interruptible, open_text
 from .report import fmt, recording_time, station_name, station_names, table as report_table, write_report
@@ -308,7 +308,7 @@ def _sidecar_story(path):
     return story
 
 
-def room_facts(inputs, heard, replay, live, *, length=None, mentioned=True):
+def room_facts(inputs, heard, replay, live, *, length=None, mentioned=True, story=None):
     """What the room map as it came, the replay and the session's own log say about the room and its origin.
 
     length: seconds of the recording, when known. mentioned: the session's log has this recording in it.
@@ -325,7 +325,7 @@ def room_facts(inputs, heard, replay, live, *, length=None, mentioned=True):
         beside = log is not None and log.name.lower().endswith('.driver.jsonl.gz')
         other_run = live is not None and not mentioned and not inputs.clip
         if live is None and beside:
-            live = own = _sidecar_story(log)
+            live = own = story or _sidecar_story(log)
         facts = room_origin.facts(saved, heard, replay, live, info, own_map=not inputs.room_note, length=length)
         if facts['same_room'] is False:
             # A bug report saved without a recording running holds the newest recording, next to the log and info.txt
@@ -357,6 +357,7 @@ def recorded_light(cache, origin, intervals):
             i = info['devices'].index(loss['device'])
             if has_light[i]:
                 loss['recorded_sweeps'] = int(seen[start:stop, i].sum())
+    return seen
 
 
 def no_position(cache, info, changes, live, confirmed=()):
@@ -367,11 +368,12 @@ def no_position(cache, info, changes, live, confirmed=()):
     moved for that long, as one at rest was a spare. confirmed: worn, also if it hardly moved. One at rest counts too when
     the driver tracked it nearly all the while (live_s, of the live_on_s that it was on), as the replay should have then.
 
-    Left out is what SteamVR did not get, by a driver log of the whole recording, such as the second tracker of a pair."""
+    A known second tracker without a trace is listed for information only. See wear.leave_out."""
     seen = cache['seen'].any(axis=2)
     if not seen.any():
         return None
     live = driver_sidecar.usable(live)
+    paired = {row['device'] for row in (live or {}).get('not_received', ()) if row.get('main')}
     per = max(1, round(1 / info['bin_s']))
     length = len(seen) // per
     lit = seen[:length * per].reshape(length, per, -1).sum(axis=1) / per  # seconds of light in each second
@@ -387,6 +389,9 @@ def no_position(cache, info, changes, live, confirmed=()):
     found = []
     for i, device in enumerate(info['devices']):
         kinds = [state for state, _ in states[device]]
+        if not kinds and device in paired:
+            found.append(dict(device=device, light_s=int(round(lit[:, i].sum(), 3)), live_s=None, live_on_s=None))
+            continue
         if 'tracking' in kinds or not set(kinds) - {'disconnected'}:
             continue
         row = live['devices'].get(device) if live else None
@@ -405,7 +410,7 @@ def no_position(cache, info, changes, live, confirmed=()):
     return found
 
 
-def run(cache, out, recording, *, inputs=None, stdout=None, current_log=None, sidecar=None, confirmed=()):
+def run(cache, out, recording, *, inputs=None, stdout=None, current_log=None, sidecar=None, confirmed=(), story=None):
     data = dict(recording=recording, current=None, previous=None, replay=None, origin_one_keyframe=[],
                 origin_not_seen=[], room_origin=None)
     live = told = length = names = None
@@ -440,8 +445,7 @@ def run(cache, out, recording, *, inputs=None, stdout=None, current_log=None, si
                 data['replay']['model_scale'] = dict(available=bool(inputs.model_scale), used=corrected)
             if origin is not None:
                 data['replay']['recording_offset_s'] = round(origin - start, 6)
-            if data['replay']['losses']:
-                recorded_light(f, origin, data['replay']['losses'])
+            seen = recorded_light(f, origin, data['replay']['losses']) if data['replay']['losses'] else None
             if all(field in f for field in wear.FIELDS):
                 # Which of these interruptions happened while the tracker was not on the body.
                 length = float(f['elapsed']) if 'elapsed' in f else len(f['kind']) * info['bin_s']
@@ -453,6 +457,9 @@ def run(cache, out, recording, *, inputs=None, stdout=None, current_log=None, si
                 off = {device: [(a, b) for a, b, _ in wear.spans(data['replay'], device)] for device in info['devices']}
                 data['replay']['radio_link'] = radio_link.measure(info, *counts, changes, off)
                 radio_link.loss_motion(info, *counts, origin, data['replay']['losses'], off)
+                loss_clues.disconnects(info, counts[0], data['replay'])
+                if seen is not None and 'kind' in f:
+                    loss_clues.measure(info, seen, f['kind'], *counts, data['replay'])
             if 'motion' in f and type(info.get('capture_start')) in (int, float):
                 # Older analyses have no duration. Then the bins give it. A tracker carried in the hand does not jump.
                 found = jumps.run(f, info, stdout, len(f['motion']) * info['bin_s'] if length is None else length,
@@ -463,7 +470,7 @@ def run(cache, out, recording, *, inputs=None, stdout=None, current_log=None, si
         log_stretch.place_recording(data['current'], current_log, cache, inputs)
     if inputs:
         data['room_origin'] = room_facts(inputs, heard, told, live, length=length,
-                                         mentioned='recording_window' in (data['current'] or {}))
+                                         mentioned='recording_window' in (data['current'] or {}), story=story)
     if sidecar:
         # What the driver did live, from the driver log saved with the recording. Absent without usable rows.
         with np.load(cache, allow_pickle=False) as f:
@@ -471,9 +478,12 @@ def run(cache, out, recording, *, inputs=None, stdout=None, current_log=None, si
             elapsed = float(f['elapsed']) if 'elapsed' in f else None
         off = {device: [(a, b) for a, b, _ in wear.spans(data['replay'], device)]
                for device in ((data['replay'] or {}).get('worn') or {}).get('devices', ())}
-        if recorded := driver_sidecar.report(sidecar, start, elapsed, not_worn=off):
+        detached = []
+        if recorded := driver_sidecar.report(sidecar, start, elapsed, not_worn=off, detached=detached):
             data['while_recording'] = recorded
             wear.leave_out(data['replay'], recorded)
+            if detached and data['replay']:
+                loss_clues.detached(data['replay'], detached)
     if data['replay'] and changes:
         with np.load(cache, allow_pickle=False) as f:
             missing = no_position(f, info, changes, data.get('while_recording'), confirmed) if 'seen' in f else None

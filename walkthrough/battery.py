@@ -67,13 +67,25 @@ class Log:
             runs.append([t, t, percent, charging])
 
 
-def read(recording, start, cancel=None):
-    """The battery reports alone, for an analysis that was saved before they were read. start is its capture start.
+def read(recording, start, cancel=None, *, pulls=None):
+    """Battery reports and optionally trigger pairs for older analyses. start is the capture start.
 
     Only radio packets and button reports carry them, so all other reports are skipped."""
     log, kinds = Log(), {}
 
     class Sink(lhraw.Sink):
+        def on_endpoint(self, e):
+            if pulls is not None:
+                pulls.reset(e.serial)
+
+        def on_radio_reset(self, serial, ep, host, why):
+            if pulls is not None:
+                pulls.reset(serial)
+
+        def on_trigger(self, serial, ep, host, value):
+            if pulls is not None:
+                pulls.add(serial, host - start, value)
+
         def on_battery(self, serial, ep, host, raw, millivolts=None):
             if serial.startswith('LHR-'):
                 log.add(serial, host - start, raw)

@@ -8,12 +8,15 @@ import sys
 import tempfile
 
 from . import replay
-from .video_sync import FPS, media_error, media_input, short_video
+from .video_sync import FPS, frame_grid, media_error, media_input, short_video, video_input
 
 
 WIDTH, HEIGHT = 2160, 1920
 ORANGE = '0xf5a64b'
 COMMON = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-n']
+# Use a movie clock that represents both AAC samples and 30/60 Hz video
+# frames exactly. Millisecond edit lists shift a delayed stream at each mux.
+MP4 = ['-movie_timescale', '48000', '-movflags', '+faststart']
 X_SECONDS = 140
 SHARE = 'share-1080.mp4'
 X_WEB = 'x-web.mp4'
@@ -42,21 +45,30 @@ def hevc(hardware, *, panel=False):
             '-color_trc', 'bt709', '-color_primaries', 'bt709', '-color_range', 'tv']
 
 
-def top_filter(rotate, zoom):
+def source_audio(audio, start):
+    """Trim the same preroll from embedded audio and retain any stream offset."""
+    if not audio:
+        return ['-an']
+    lead = min(start, FPS)
+    trim = ['-af', f'atrim=start={lead / FPS:.9f},asetpts=PTS-{lead}/({FPS}*TB)'] if lead else []
+    return ['-map', '0:a:0', *trim]
+
+
+def top_filter(rotate, zoom, start=0):
     turn = {'none': '', 'cw': 'transpose=1,', 'ccw': 'transpose=2,'}[rotate]
     height = round(HEIGHT * zoom / 2) * 2
-    return (f'[0:v:0]fps={FPS},{turn}scale=-2:{height}:flags=lanczos,'
+    return (f'[0:v:0]{frame_grid(start)},{turn}scale=-2:{height}:flags=lanczos,'
             f'crop=min(iw\\,{WIDTH}):{HEIGHT}:(iw-ow)/2:(ih-oh)/2,'
             f'pad={WIDTH}:{HEIGHT}:(ow-iw)/2:0:black,setsar=1,setpts=PTS-STARTPTS[top]')
 
 
-def graph(args, duration, logo_input):
+def graph(args, duration, logo_input, start=0):
     """Only fixed relative textfile names enter this graph. Text is literal."""
     w, h = WIDTH, HEIGHT
     font = r'C\:/Windows/Fonts/'
     card = bool(args.end_title) and not args.no_end_card and duration >= 12
     enable = f"enable='gte(t,{duration - 5.5:.6f})'"
-    chains = [top_filter(args.rotate, args.top_zoom), '[1:v:0]setpts=PTS-STARTPTS[bottom]']
+    chains = [top_filter(args.rotate, args.top_zoom, start), '[1:v:0]setpts=PTS-STARTPTS[bottom]']
     stack = (f'[top][bottom]vstack=inputs=2,trim=duration={duration:.9f},'
              f'drawbox=x=0:y={h - 6}:w={w}:h=12:color={ORANGE}:t=fill')
     if args.label:
@@ -87,8 +99,8 @@ def graph(args, duration, logo_input):
 def master_command(args, ffmpeg, hardware, panel, start, end, audio):
     duration = (end - start) / FPS
     seek = ['-ss', f'{start / FPS:.9f}', '-t', f'{duration:.9f}']
-    command = [ffmpeg, *COMMON, *seek, *media_input(args.video), *media_input(panel)]
-    amap = ['-map', '0:a:0'] if audio else ['-an']
+    command = [ffmpeg, *COMMON, *video_input(args.video, start, end), *media_input(panel)]
+    amap = source_audio(audio, start)
     if args.audio:
         command += [*seek, *media_input(args.audio)]
         amap = ['-map', '2:a:0']
@@ -96,24 +108,31 @@ def master_command(args, ffmpeg, hardware, panel, start, end, audio):
     if args.logo:
         logo_input = 3 if args.audio else 2
         command += media_input(args.logo)
-    return [*command, '-filter_complex', graph(args, duration, logo_input), '-map', '[v]', *amap,
+    return [*command, '-filter_complex', graph(args, duration, logo_input, start), '-map', '[v]', *amap,
             *hevc(hardware), '-c:a', 'aac', '-b:a', '320k', '-ar', '48000', '-r', str(FPS),
             '-t', f'{duration:.9f}', '-map_metadata', '-1', '-map_chapters', '-1',
-            '-movflags', '+faststart', 'master.mp4']
+            *MP4, 'master.mp4']
 
 
 def share_command(ffmpeg, hardware, name, frames):
+    command = [ffmpeg, *COMMON, *media_input('master.mp4')]
+    for target in (name,) if isinstance(name, str) else name:
+        command += _share_output(hardware, target, frames)
+    return command
+
+
+def _share_output(hardware, name, frames):
     # The web guide lists a 1900 px portrait ceiling. 1062 x 1888 is
     # the largest even 9:16 frame within that limit. Keep the full HD
     # version for players and services that accept 1920 px.
     size = '1062:1888' if name == X_WEB else '1080:1920'
     codec = ['h264_nvenc', '-preset', 'p6', '-rc', 'vbr'] if hardware else ['libx264', '-preset', 'fast']
-    return [ffmpeg, *COMMON, *media_input('master.mp4'), '-vf', f'fps=30,scale={size}:flags=lanczos,setsar=1',
+    return ['-vf', f'fps=30,scale={size}:flags=lanczos,setsar=1',
             '-c:v', *codec, '-profile:v', 'high', '-level', '4.1', '-b:v', '12M',
             '-maxrate', '16M', '-bufsize', '16M', '-pix_fmt', 'yuv420p', '-g', '60', '-bf', '2',
             '-c:a', 'aac', '-ac', '2', '-b:a', '192k', '-ar', '48000',
             # Discard decoded AAC padding, especially on a 140-second cut.
-            '-t', f'{frames / FPS:.9f}', '-movflags', '+faststart', name]
+            '-t', f'{frames / FPS:.9f}', *MP4, name]
 
 
 def check_output(out, paths):
@@ -211,12 +230,16 @@ def compose(args, ffmpeg, hardware, scratch, panel, start, end, audio, targets, 
 
 def finish(ffmpeg, hardware, scratch, frames, targets, *, verify=None):
     """Share the same delivery encodes and staged publication between styles."""
-    for name in (SHARE, X_WEB):
-        if name in targets:
-            print(f'Encoding {name} at 30 fps...', flush=True)
-            encode(share_command(ffmpeg, hardware, name, frames), scratch)
-            if name == X_WEB and (scratch / name).stat().st_size > 512_000_000:
-                raise ValueError('The X copy exceeds 512 MB. Choose a shorter cut.')
+    copies = [name for name in (SHARE, X_WEB) if name in targets]
+    # One CPU decode feeds both sizes. Keep NVENC jobs separate so only
+    # one hardware encoder session is required.
+    if copies:
+        jobs = [(name,) for name in copies] if hardware else [copies]
+        for job in jobs:
+            print(f'Encoding {" and ".join(job)} at 30 fps...', flush=True)
+            encode(share_command(ffmpeg, hardware, job, frames), scratch)
+        if X_WEB in copies and (scratch / X_WEB).stat().st_size > 512_000_000:
+            raise ValueError('The X copy exceeds 512 MB. Choose a shorter cut.')
 
     # Seek directly to three frames, including the closing title when enabled.
     command = [ffmpeg, *COMMON]

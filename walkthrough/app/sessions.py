@@ -4,7 +4,7 @@ from pathlib import PureWindowsPath
 
 from imgui_bundle import imgui, portable_file_dialogs
 
-from walkthrough import body_names, body_roles, catalog, compare, reach, replay, report, verdicts
+from walkthrough import body_names, body_roles, catalog, compare, radio_link, reach, replay, report, verdicts
 
 from . import home, safety, theme, tips
 from .output import staged_output
@@ -76,7 +76,10 @@ class Sessions:
         # The rating Home shows, which also covers jumps and long losses outside the recording.
         shown = verdicts.overview(body, driver, radio, None)
         self.priority[path] = shown.device if shown.kind else tracking.device
-        self.badges[path] = shown.rating, verdicts.wireless(radio).rating
+        wireless = verdicts._named_wireless(radio, body, driver.get('replay')).rating
+        if wireless == verdicts.GOOD and radio_link.older(driver.get('replay')):
+            wireless = verdicts.CHECK  # as it was, until opening the recording looks for dropouts
+        self.badges[path] = shown.rating, wireless
 
     def _read(self, progress=None, cancel=None, preferred=None):
         self.entries = catalog.read(self.folder)

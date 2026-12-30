@@ -27,7 +27,7 @@ def session(tmp_path, monkeypatch):
     return cli, extract, replay, scratch, source, tool
 
 
-def serial(recording, cancel=None):
+def serial(recording, cancel=None, *, after=None, readings=None):
     """Stand-in for extract.decoding: no worker, so build_cache decodes after the replay as before."""
     return nullcontext()
 

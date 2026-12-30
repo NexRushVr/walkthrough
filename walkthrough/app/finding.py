@@ -8,7 +8,7 @@ from typing import Callable
 
 from imgui_bundle import IM_COL32, imgui
 
-from walkthrough import body_names, jump_verdict, verdicts as v, wear
+from walkthrough import body_names, jump_verdict, loss_clues, radio_link, verdicts as v, wear
 from walkthrough.body_roles import places
 from walkthrough.report import recording_time
 
@@ -79,13 +79,28 @@ def _sides(role):
     return (role,) if role in pictures.JOINTS else ('left ' + role, 'right ' + role)
 
 
-def _lead_loss(data):
-    """The interruption that the Tracking card describes."""
-    result = data.cards['Tracking']
-    if result.moment is None:
+def loss_at(data, device, moment):
+    """Match both parts of the selection. Two devices can lose tracking together."""
+    if moment is None:
         return None
-    return next((row for row in data.losses if row['device'] == result.device
-                 and abs(v._time(row, data.replay) - result.moment) < .00001), None)
+    return next((row for row in data.losses if row['device'] == device
+                 and abs(v._time(row, data.replay) - moment) < .00001), None)
+
+
+def focus_clue(app):
+    kind = app.focus_evidence.get('kind') if app.focus_evidence else None
+    lead = app.data.cards['Tracking']
+    if (lead.clue and (app.focus_device, app.focus_time) == (lead.device, lead.moment)
+            and kind in (None, lead.kind or 'loss')):
+        return lead.clue, lead.attempt
+    if kind in (None, 'loss') and (row := loss_at(app.data, app.focus_device, app.focus_time)):
+        return loss_clues.text(row)
+    if kind in (None, 'disconnect'):
+        section = app.data.replay
+        for event in v.disconnects(section):
+            when = v._at(section, event)
+            if when is not None and event['device'] == app.focus_device and abs(when - app.focus_time) < .00001:
+                return loss_clues.group_text([event])
 
 
 def _overview(app):
@@ -94,7 +109,7 @@ def _overview(app):
     groups = _placements(app)
     marks = {side: 'guess' for role in groups for side in _sides(role)}
     callouts, notes, lines = (), [('Back view', home.MUTED)], []
-    row = None if result.kind else _lead_loss(data)
+    row = None if result.kind else loss_at(data, result.device, result.moment)
     if result.kind:
         for device in result.devices or (result.device,):
             role, confirmed = v._role(data.body['devices'].get(device))
@@ -141,11 +156,12 @@ def _overview(app):
     known = result.source if row else v.identity(result)
     named = re.split(r'(?<=[.]) ', result.meaning)[0] if result.live else ''  # only this sentence says which device it was
     copy = Action(answers.label(app), lambda: answers.copy(app), keep=True)
-    return Finding(result.rating, result.headline, (*lines, result.meaning, *filter(None, (known, result.also, result.left_out))),
+    meaning = result.clue or result.meaning
+    return Finding(result.rating, result.headline, (*lines, meaning, *filter(None, (known, result.also, result.left_out))),
                    (action, copy),
                    jump_pictures.path(jump, _name(data, result.device)) if jump else pictures.figure(marks, callouts, notes),
                    'Tracker placement, tests and reports', advice=result.attempt,
-                   spare=((result.meaning, named), *_spare(result)))
+                   spare=_spare(result) if result.clue else ((result.meaning, named), *_spare(result)))
 
 
 def _name(data, device):
@@ -201,7 +217,7 @@ def _timeline(app):
     more = 'All clips, movement and timing'
     unplaced = data.activity.get('unplaced_problems')
     notes = ((theme.WARN, unplaced_warning(unplaced)),) if unplaced else ()
-    row = _lead_loss(data)
+    row = None if result.kind else loss_at(data, result.device, result.moment)
     left = (card.left_out,) if card.left_out else ()
     spare = (*_spare(result), (card.left_out, home.short_left(card.left_out, 'More detail')))
     marked = [e for clip in data.activity['clips'] for e in clip['evidence']]
@@ -214,10 +230,10 @@ def _timeline(app):
         gone = [(e['start_s'], e['end_s'], e['kind'] == 'loss') for e in marked if not e.get('not_worn')
                 and e['kind'] != 'disconnect'] + [(result.moment, min(duration, result.moment + max(away)), True)]
         return Finding(card.rating, result.headline,
-                       (*filter(None, (moments.sentence(app, result.moment), v.identity(result))),
+                       (*filter(None, (moments.sentence(app, result.moment), result.clue, v.identity(result))),
                         card.headline.partition(' See ')[0], *left),
                        (_expand(app, 'Show all clips'), *_find_time(app)), pictures.strip(duration, gone, note), more,
-                       notes=notes, spare=spare)
+                       notes=notes, spare=spare, advice=result.attempt if result.clue else '')
     if checked and result.clip and (found := jump_verdict.shown_row(data.replay, result)):
         jump, before = jump_pictures.row(data, result), ''
         picture = pictures.strip(duration, events, note)
@@ -231,7 +247,8 @@ def _timeline(app):
                         card.headline.partition(' See ')[0], *left),
                        (_expand(app, 'Show all clips'), *back, *_find_time(app)), picture, more, notes=notes, spare=spare)
     if row is None or not checked:
-        return Finding(card.rating, card.headline, (card.meaning, *filter(None, (v.identity(card),)), *left),
+        advice = (card.attempt,) if card.rating == v.UNKNOWN else ()
+        return Finding(card.rating, card.headline, (card.meaning, *advice, *filter(None, (v.identity(card),)), *left),
                        (_expand(app, 'Show the recording'), *_find_time(app)),
                        pictures.strip(duration, events, note) if card.rating != v.UNKNOWN else None, more, notes=notes)
     length, lost = row['duration_s'], result.moment
@@ -248,6 +265,8 @@ def _timeline(app):
                                "The recording doesn't show when tracking returned." if back is None else '')))
     if part := wear.part(data.replay, row):
         lines.append(part)
+    if result.clue:
+        lines.append(result.clue)
     side, _, part = role.partition(' ')
     other = {'left': 'right ', 'right': 'left '}.get(side, '') + part
     match = _placements(app).get(other, []) if part else []
@@ -264,7 +283,8 @@ def _timeline(app):
         action = _expand(app, 'Show all clips')
     return Finding(card.rating, headline, tuple(lines), (action, *_find_time(app)),
                    pictures.gap(rows, start, end, [lost] if back is None else [lost, back],
-                                'Return not recorded' if back is None else v.seconds(length)), more, notes=notes, spare=spare)
+                                'Return not recorded' if back is None else v.seconds(length)), more, notes=notes,
+                   advice=result.attempt if result.clue else '', spare=spare)
 
 
 def _floor(data):
@@ -325,13 +345,16 @@ def _room(app):
         picture = pictures.plan([(name, p) for _, name, p, _ in rows], lead=row[1], color=color,
                                 cone=(spot[0], spot[2]) if spot else None,
                                 notes=(*((line, color, True) for line in title), ('Top view', home.INK, False),
-                                       ('Whole recording', home.MUTED, False)))
+                                       ('While worn' if data.coverage.get('worn_only') else 'Whole recording',
+                                        home.MUTED, False)))
     return Finding(result.rating, result.headline, (result.meaning, 'This check cannot explain an interruption.'),
                    (_report(app, 'Show area', f'occlusion_map.html#station-{index}'),
                     _report(app, 'Open 3D room', 'room3d.html#coverage'), *move), picture, more, notes=origin)
 
 
 def _trackers(app):
+    from .sessions import _can_save
+
     result = app.data.cards['Trackers']
     groups = _placements(app)
     marks, callouts, named = {}, [], set()
@@ -361,6 +384,8 @@ def _trackers(app):
     layout = app.data.health[0]
     charge, low = battery.offer(app)
     review, lines, extra = _expand(app, 'Review placements'), (result.meaning,), ()
+    if result.rating == v.UNKNOWN and _can_save(app):
+        lines += (home.PLACEMENT_HELP,)
     actions = (review,)
     if layout.rating == v.CHECK:
         actions = (review, Action('See tracker health', lambda: app.navigate('Tracker health')))
@@ -391,10 +416,17 @@ def _wireless(app):
     if not data.wireless_names:
         return None
     device = result.device or data.wireless_names[data.default_wireless]
-    lines = (result.meaning, result.attempt) if result.rating == v.UNKNOWN else (result.meaning,)
+    lines = (result.meaning,) if result.attempt == 'No change needed.' else (result.meaning, result.attempt)
     lines = (*lines, *filter(None, (result.source,)))  # the picture has the ID
+    row = data.radio['devices'][device]
+    if result.kind == 'gap' or result.rating == v.UNKNOWN and row.get('receiver_kind') != radio_link.DOORMAN:
+        picture = None
+    elif result.kind == 'motion':
+        picture = pictures.signal(device, None, missing=radio_link.rows(data.replay)[device]['active_missing_pct'])
+    else:
+        picture = pictures.signal(device, _signal(row))
     return Finding(result.rating, result.headline, lines, (_expand(app, 'Show radio test', 'Wireless'),),
-                   pictures.signal(device, _signal(data.radio['devices'][device])), 'All devices, motion samples and history')
+                   picture, 'All devices, motion samples and history')
 
 
 def _reflections(app):
@@ -499,21 +531,54 @@ def _compare(app):
                    ((theme.WARN, panel.notice),) if panel.notice else ())
 
 
+def _check_picture(result):
+    def draw_check(draw, x, y, w, h, k):
+        import math
+
+        pictures.frame(draw, x, y, w, h, k)
+        cx, cy = x+w/2, y+h/2
+        radius = min(w, h)*.35
+        kind = result['kind']
+        ink = {'ready': pictures.GREEN, 'fix': pictures.AMBER}.get(kind, home.BLUE)
+        for i in range(20):
+            angle = math.pi*i/10
+            center = cx+radius*math.sin(angle), cy-radius*math.cos(angle)
+            draw.add_circle_filled(center, radius*.05, ink if i < 20-result['remaining'] else home.LINE)
+        if kind in ('ready', 'fix'):
+            pictures.mark(draw, cx, cy, 'good' if kind == 'ready' else 'warn', radius*.035)
+        else:
+            text = f"{result['remaining']} s" if result['remaining'] else 'Waiting'
+            pictures.label(draw, cx, cy-theme.emphasis().font_size/2, text, ink, big=True, anchor=.5)
+    return draw_check
+
+
 def _live(app):
     overlay = app.overlay
     state = overlay.status['state']
     stop = Action('Stop', overlay.request_stop, keep=True)
     copy = Action('Copy OBS address', overlay.copy_address, bool(overlay.url))
     floor = Action('Recalibrate floor', overlay.recalibrate, keep=True)
+    check = Action('Check before stream', overlay.check, bool(overlay.url), keep=True)
+    dock = Action('Copy private dock', lambda: overlay.copy_address(dock=True), bool(overlay.url))
+    result = overlay.status.get('check')
+    picture = None
     rating, lines, actions, tag = v.UNKNOWN, (), (), state
     if overlay.stopper is not None:
         headline = 'Your overlay is stopping.'
     elif not overlay.child:
         headline = 'Your overlay is off.'
-        lines = ('Start SteamVR with openhouse first. The demo needs no headset or trackers.',)
-        actions = (Action('Start (live)', overlay.start, bool(overlay.url), keep=True),
+        lines = ('Start SteamVR with openhouse first. The 20-second check starts the overlay too.',)
+        actions = (check, Action('Start (live)', overlay.start, bool(overlay.url), keep=True),
                    Action('Start demo (no trackers needed)', lambda: overlay.start(demo=True), bool(overlay.url),
                           keep=True))
+    elif result:
+        kind = result['kind']
+        rating = {'ready': v.GOOD, 'fix': v.CHECK}.get(kind, v.UNKNOWN)
+        headline, lines = result['title'], tuple(result['lines'])
+        tag = f"{result['remaining']} s" if result['remaining'] else 'Stream check'
+        actions = (stop, dock) if kind == 'running' else (
+            Action('Check again', overlay.check, keep=True), stop, dock, floor)
+        picture = _check_picture(result)
     elif state == 'LIVE':
         status = overlay.status
         rating, headline = v.GOOD, 'Your overlay is live.'
@@ -521,7 +586,7 @@ def _live(app):
                 status.get('guidance') or ('Floor fitted. Lift a knee to check the preview.' if status['calibrated'] else
                                            'Stand still with both feet flat until the floor fit is ready.'))
         lines = (f'{status["trackers"]} trackers, {status["stations"]} base stations.', hint)
-        actions = copy, stop, floor
+        actions = check, stop, copy, floor
     elif state == 'Demo':
         rating, headline = v.GOOD, 'Your overlay is showing the demo.'
         lines = ('This is sample movement. Stop the demo before starting live.',)
@@ -538,10 +603,12 @@ def _live(app):
         rating, headline, actions = v.PROBLEM, 'The overlay did not stop.', (stop,)
     notes = ((theme.WARN, overlay.notice),) if overlay.notice else ()
     if monotonic() < overlay.copied_until:
-        notes += ((theme.GOOD, 'Copied. Paste it into a Browser source in OBS.'),)
+        message = ('Copied. Paste it in OBS under Docks > Custom Browser Docks.' if overlay.copied_dock else
+                   'Copied. Paste it into a Browser source in OBS.')
+        notes += ((theme.GOOD, message),)
     options = overlay.options
     return Finding(rating, headline, lines, actions,
-                   pictures.scene(options.layout, options.rotate, 'Bottom right' if options.layout == 'corner' else 'Portrait'),
+                   picture or pictures.scene(options.layout, options.rotate, 'Bottom right' if options.layout == 'corner' else 'Portrait'),
                    'Layout, motion and OBS setup', tag, notes, follow=bool(overlay.child))
 
 
@@ -571,7 +638,10 @@ def find(app):
         return None  # Small windows keep the controls and go without the picture.
     if app.tab not in NO_RECORDING and (app.data is None or pending_placements(app)):
         return None
-    return PAGES[app.tab](app)
+    found = PAGES[app.tab](app)
+    if app.tab == 'Live overlay' and space.x < 700*k and space.y < 620*k:
+        return replace(found, picture=None)
+    return found
 
 
 def _joined(text):
@@ -776,12 +846,17 @@ def _more(app, found, expanded):
 
 def draw(app, found, details):
     """Draw the finding and, when open, the full page below it."""
+    from walkthrough import recalibration
     from .panels import overview_notes
 
     tab = app.tab
     expanded = tab in app.expanded
     imgui.push_id('finding')
     try:
+        if tab == 'Overview' and (note := recalibration.before(app.data)):
+            tips.colored(theme.ACCENT, note)
+        if tab == 'Timeline' and not expanded and (note := recalibration.label(app.data.activity)):
+            tips.colored(theme.ACCENT, note)
         pressed = (_summary if expanded else _card)(app, found)
         for color, text in found.notes:
             if not (expanded and color is SOFT):  # the open page says these itself

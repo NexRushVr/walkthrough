@@ -65,6 +65,9 @@ class Redraw:
         working = (app.busy or app.dialog is not None or app.overlay.stopper is not None
                    or (app._radio is not None and app._radio.loading is not None))
         interval = self.ACTIVE if working or active or now < self.until else self.IDLE
+        if getattr(app, 'player', None) and app.player.playing:
+            # A 16 ms wait can take two Windows timer ticks. Allow for that and the next buffer swap.
+            interval = 1 / 90
         deadline = self.last + interval
         if app.tab == 'Live overlay' and self.last < app.overlay.copied_until:
             deadline = min(deadline, app.overlay.copied_until)

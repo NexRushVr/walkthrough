@@ -369,6 +369,33 @@ def test_a_repeat_is_a_real_replay_and_versions_are_never_mixed(recorded, monkey
     assert ran()[5:] == ['1.0.5'] and newer.state == tv.BETTER
 
 
+def test_only_reuse_replays_with_the_same_size_corrections(recorded, monkeypatch):
+    from walkthrough import model_scale
+
+    source, scratch, tool, ran = recorded
+    old, new, kept = tool('1.0.4', 40.), tool('1.0.5', 48.), {}
+    for files, pairs in [({}, 1), ({'a': b'{}'}, 2), ({'a': b'{"scale":1.01}'}, 3),
+                         ({'b': b'{}', 'a': b'{}'}, 4), ({'a': b'{}', 'b': b'{}'}, 4), ({}, 4)]:
+        monkeypatch.setattr(model_scale, 'read', lambda: files)
+        tv.run(source, new, scratch, lhtool=old, kept=kept)
+        assert len(ran()) == 2 * pairs
+
+
+def test_progress_moves_inside_each_version(recorded, monkeypatch):
+    source, scratch, tool, ran = recorded
+    stages, run = [], replay.run
+
+    def measured(*args, progress, **options):
+        for fraction in (.2, .4):
+            progress('Replaying recording (5 s elapsed)', fraction)
+        return run(*args, **options, progress=None)
+
+    monkeypatch.setattr(replay, 'run', measured)
+    tv.run(source, tool('1.0.5', 5.), scratch, lhtool=tool('1.0.4', 45.), progress=lambda *step: stages.append(step))
+    a, b, c, d = [f for text, f in stages if 'elapsed' in text]
+    assert .08 < a < b < .53 < c < d < .98
+
+
 def test_only_the_start_of_a_long_recording(recorded):
     source, scratch, tool, ran = recorded
     old, new, kept = tool('1.0.4', 8.), tool('1.0.5', 80.), {}

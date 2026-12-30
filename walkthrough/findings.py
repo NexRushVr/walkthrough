@@ -1,17 +1,18 @@
 """One evidence summary for the offline index and desktop Overview."""
+from collections import Counter
 from dataclasses import dataclass, replace
 from functools import partial
 from html import escape
 
-from . import (body_names, driver_sidecar, health, jump_verdict, log_stretch, radio_link, role_map, room_origin,
+from . import (body_names, driver_sidecar, health, jump_verdict, log_stretch, loss_map, radio_link, role_map, room_origin,
                verdicts as v, wear)
 from .body_roles import placement
-from .light_planes import (LH2_REQUIRED, MIN_CLEAN_SWEEPS, MIN_PAIRS, MIN_SWEEPS, OTHER_NEXT, UNDECIDED, base_name,
-                           clean_text, open_reason, other_text, part_time_next, part_time_text, split_advice, split_text,
-                           undecided)
+from .light_planes import (LH2_REQUIRED, MIN_CLEAN_SWEEPS, MIN_PAIRS, MIN_SWEEPS, MIXED_WEAR, NO_WORN, OTHER_NEXT, UNDECIDED,
+                           base_name, clean_text, open_reason, other_text, part_time_next, part_time_text, split_advice,
+                           split_text, undecided)
 from .occlusion_map import INCOMPLETE, MIN_EXPECTED, SHADOW_MAX, ranked_stations
 from .report import (SCHEMA_TAG, STYLE, load_optional, load_report_set, load_reports, mapped_names, recording_time,
-                     station_name, write_page)
+                     station_name, unused, write_page)
 from .timeline_page import summary as timeline_summary
 
 
@@ -163,6 +164,9 @@ def tracking(key, section, plain=False, radio=(), names=None):
         sweeps = loss.get('recorded_sweeps')
         if sweeps is None:
             text += ' Insufficient evidence to count light in this interval.'
+        elif plain:
+            unit = 'pass' if sweeps == 1 else 'passes'
+            text += f' We counted {sweeps:,} laser {unit} during the gap, leaving out partial time intervals at the ends.'
         else:
             unit = 'sweep' if sweeps == 1 else 'sweeps'
             text += f' {sweeps:,} recorded {unit} in complete bins.'
@@ -196,14 +200,7 @@ def jump_findings(section):
         yield Finding('Replay, position', text, test, target, device)
 
 
-def _worn_runs(section, group):
-    """The rejected-light runs of one device from while it was worn. All of them when nobody can tell."""
-    offset = section.get('recording_offset_s')
-    return [run for run in group['runs'] if not v._number(run['t']) or not v._number(offset)
-            or not wear.off_at(section, group['device'], run['t'] + offset)]
-
-
-def light_use(key, section, plain=False):
+def light_use(key, section, plain=False, replay=None):
     if not section:
         return
     target = f'driver_log.html#{key}'
@@ -212,40 +209,59 @@ def light_use(key, section, plain=False):
         yield Finding(clock(key, section, None), 'The rejection breakdown is incomplete.',
                       'Compare parsed runs with the raw warning count before ranking bases.', target, state=UNKNOWN)
     elif r['groups']:
-        base = max(r['bases'], key=r['bases'].get)
-        groups = [(i, g) for i, g in enumerate(r['groups']) if g['base'] == base]
-        i, group = next(((i, g) for i, g in groups if _worn_runs(section, g)), groups[0])
-        yield Finding(clock(key, section, (_worn_runs(section, group) or group['runs'])[0]['t'], plain),
-                      f"{base} accounts for {r['bases'][base]} of {r['parsed']} rejected-light runs. "
-                      f"This device had {group['count']} for {group['reason']} on that base."
-                      + beside_recording(key, section, [run['t'] for run in group['runs'] if run['t'] is not None],
-                                         moments=True),
-                      'Compare the same turn on a second tracker. If rejections follow one tracker across bases, '
-                      'that weakens a single-base explanation.', f'{target}-reject-{i}', group['device'])
+        timing = section
+        start = v._dict(section.get('recording_window')).get('start_s')
+        if key == 'current' and replay and v._number(start):
+            timing = dict(replay, recording_offset_s=-start)
+        groups = [(i, g, wear.worn_runs(timing, g)) for i, g in enumerate(r['groups'])]
+        counts = Counter()
+        for _, group, runs in groups:
+            counts[group['base']] += len(runs)
+        if counts.total():
+            base = max(counts, key=counts.get)
+            i, group, runs = next(row for row in groups if row[1]['base'] == base and row[2])
+            yield Finding(clock(key, section, runs[0]['t'], plain),
+                          f"{base} accounts for {counts[base]} of {counts.total()} rejected-light runs. "
+                          f"This device had {len(runs)} for {group['reason']} on that base."
+                          + beside_recording(key, section, [run['t'] for run in runs if run['t'] is not None],
+                                             moments=True),
+                          'Compare the same turn on a second tracker. If rejections follow one tracker across bases, '
+                          'that weakens a single-base explanation.', f'{target}-reject-{i}', group['device'])
+        else:
+            yield Finding(clock(key, section, None), 'The rejected light was from devices that were not worn.',
+                          'Nothing to change here.', target, r['groups'][0]['device'], CLEAR)
     flags = [(i, w) for i, w in enumerate(section['light_windows']) if w['most_light_unused']]
     if flags:
         i, w = max(flags, key=lambda pair: pair[1]['unused_otherwise'])
         yield Finding(clock(key, section, w['t'], plain),
-                      f"The driver marked {w['unused_otherwise']:,} of {w['frames']:,} frames unused otherwise "
-                      f"in the {w['seconds']:g} s window ending here."
+                      f"In the last {w['seconds']:g} seconds, the tracking software skipped {w['unused_otherwise']:,} "
+                      f"of {w['frames']:,} sets of light readings for reasons other than arriving late."
                       + beside_recording(key, section, (w['t'], w['t'] and w['t'] - w['seconds'])),
-                      'Compare a healthy hold. A similar unused share during stable tracking weakens this lead.',
+                      'Compare this with a time when tracking was steady. If it skipped a similar share then, '
+                      'the skipped readings are less likely to explain the problem.',
                       f'{target}-unused-{i}', w['device'])
 
 
 def plane_findings(planes):
     pairs = planes['pairs']
+    if pairs and all(p.get('no_worn_light') for p in pairs):
+        yield Finding('Laser timing', NO_WORN, 'Record again with the trackers on.', 'light_planes.html', state=UNKNOWN)
+        return
     if not pairs:
         yield Finding('Laser timing', 'No raw Lighthouse 2.0 sweeps.', LH2_REQUIRED, 'light_planes.html', state=UNKNOWN)
         return
+    judged = [(i, p) for i, p in enumerate(pairs) if not p.get('includes_unworn')]
+    if any(p.get('includes_unworn') and not p.get('no_worn_light') for p in pairs):
+        yield Finding('Laser timing', MIXED_WEAR, 'Open the original recording again.', 'light_planes.html', state=UNKNOWN)
+
     def result(p):
         if part_time_text(p):
             return 'part_time'
         return 'no_repeats' if p.get('pair_verdict') == 'no_repeats' else p['verdict'] or undecided(p)
     known = ('plane_split', 'not_other_plane', 'spread_doubles', 'part_time', 'no_finding', 'no_repeats', *UNDECIDED, None)
     # A saved report can hold a result that this version has no text for. It still belongs in the summary.
-    for verdict in known + tuple(sorted({result(p) for p in pairs} - set(known))):
-        group = [(i, p) for i, p in enumerate(pairs) if result(p) == verdict]
+    for verdict in known + tuple(sorted({result(p) for _, p in judged} - set(known))):
+        group = [(i, p) for i, p in judged if result(p) == verdict]
         if not group:
             continue
         i, p = max(group, key=lambda pair: pair[1]['doubled_sweeps_pct'])
@@ -294,14 +310,15 @@ def plane_findings(planes):
             text = f'{count} with a result this version has no text for ({verdict}).'
             test = 'Analyze the recording again with this version of Walkthrough.'
             state = UNKNOWN
-        yield Finding('Laser timing, whole recording', prefix + text, test,
+        source = 'Laser timing while worn' if planes.get('worn_only') else 'Laser timing, whole recording'
+        yield Finding(source, prefix + text, test,
                       f'light_planes.html#plane-{i}', p['device'], state)
 
 
 def coverage(optical, *, has_sweeps=True):
-    rows = [(i, j, name, d) for i, (name, base) in enumerate(optical['bases'].items())
+    rows = [(i, j, name, d) for i, (name, base) in enumerate(optical['bases'].items()) if not unused(base)
             for j, d in enumerate(base['devices']) if v.measured_passes(d)]
-    source = 'Coverage, whole recording'
+    source = 'Coverage while worn' if optical.get('worn_only') else 'Coverage, whole recording'
     if not rows:
         if not has_sweeps:
             return Finding(source, 'No raw Lighthouse 2.0 sweeps.', LH2_REQUIRED, 'occlusion_map.html', state=UNKNOWN)
@@ -312,7 +329,7 @@ def coverage(optical, *, has_sweeps=True):
     seen, expected = row['adjusted_seen'], row['adjusted_expected']
     weak = seen / expected <= SHADOW_MAX
     rank, station_index, station, note = ranked_stations(optical)[0]
-    if not weak and rank < INCOMPLETE:
+    if rank < INCOMPLETE and (not weak or i != station_index):
         return Finding(source, f'{station}. {note}.', 'Repeat the route facing the station and compare coverage.',
                        f'occlusion_map.html#station-{station_index}', state=FINDING)
     if not weak and rank == INCOMPLETE:
@@ -421,9 +438,12 @@ def while_recording(driver):
                       'Nothing to do. This is what the driver reported live while you recorded.',
                       target, state=CLEAR if clear else UNKNOWN)
     unseen = wear.not_received(driver.get('replay'))
+    missing = {item.get('device') for item in v._rows(v._dict(driver.get('replay')).get('no_position'))
+               if isinstance(item, dict) and isinstance(item.get('device'), str)}
     for row in live.get('not_received', ()):
         if row['device'] in unseen:
-            yield Finding(driver_sidecar.TITLE, driver_sidecar.unseen(row), 'Nothing to do.', target, row['device'], state=CLEAR)
+            note = 'This tracker got no position in the replay. ' if row['device'] in missing else ''
+            yield Finding(driver_sidecar.TITLE, note + driver_sidecar.unseen(row), 'Nothing to do.', target, row['device'], state=CLEAR)
 
 
 def summarize(body, radio, optical, planes, driver, *, plain=False):
@@ -443,7 +463,7 @@ def summarize(body, radio, optical, planes, driver, *, plain=False):
     if thinned := radio_link.log_note(radio):
         rows.append(Finding(radio_link.LOG_SOURCE, thinned[1], radio_link.LOG_ADVICE, 'loss_map.html', thinned[0]))
     for key in ('replay', 'current'):
-        rows.extend(light_use(key, driver[key], plain))
+        rows.extend(light_use(key, driver[key], plain, driver['replay']))
     rows.extend(while_recording(driver))
     previous = driver['previous']
     if previous and not previous['rejections']['counts_match']:
@@ -458,6 +478,18 @@ def summarize(body, radio, optical, planes, driver, *, plain=False):
                             'Compare tracking transitions separately from display cost.', 'driver_log.html#current-slow-0'))
     if layout := tracker_health(body):
         rows.append(layout)
+    wireless = v._named_wireless(radio, body, driver['replay'])
+    readings = (v._dict(row) for row in v._dict(radio.get('devices')).values())
+    if wireless.device or (not wireless.detail_only and any(
+            loss_map.exchange_percentage(row) is not None or
+            (driver['replay'] and loss_map.percentage(row.get('missing_pct')) is not None)
+            for row in readings)):
+        target = 'loss_map.html'
+        if wireless.device:
+            target += f"#wireless-{list(radio['devices']).index(wireless.device)}"
+        state = {v.GOOD: CLEAR, v.UNKNOWN: UNKNOWN}.get(wireless.rating, FINDING)
+        rows.append(Finding('Wireless', f'{wireless.rating}. {wireless.headline} {wireless.meaning}',
+                            wireless.attempt, target, wireless.device, state))
     for device, entry in body['devices'].items():
         if entry.get('demo_control'):
             message = (f'Demo example. {rows[0].observation} The left foot ({device}) was tracked the whole time. '
@@ -493,7 +525,7 @@ def notices(driver, planes, optical, roles):
         warnings.append('No live driver log was included. Only replay tracking is shown.')
     if not planes.get('pairs'):
         warnings.append(LH2_REQUIRED)
-    elif len(optical.get('bases', {})) == 1:
+    elif sum(not unused(base) for base in optical.get('bases', {}).values()) == 1:
         warnings.append('With one base station, all measured time counts as limited coverage.')
     if any((driver.get(k) or {}).get('rejections', {}).get('counts_match') is False
            for k in ('current', 'previous', 'replay')):

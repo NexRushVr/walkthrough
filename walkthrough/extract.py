@@ -4,7 +4,8 @@ import array
 import bisect
 import collections
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
+from functools import partial
 import gzip
 import hashlib
 import json
@@ -13,15 +14,17 @@ from pathlib import Path
 import re
 import signal
 import sys
+from tempfile import TemporaryFile
 import threading
 import zlib
 
 import numpy as np
 
-from . import battery, capture_scan, gaps, jumps, light_planes, recording as lhraw, room_origin
-from .light_batch import Light, Rotor
-from .report import lower_priority, quat_to_matrix
-from .replay import UNREADABLE, ReplayResult, check_cancel, check_row, file_signature, interruptible, open_text
+from . import battery, capture_scan, gaps, jumps, light_planes, recalibration, recording as lhraw, room_origin
+from .light_batch import BEAM, Light, Rotor
+from .report import load, lower_priority, quat_to_matrix
+from .replay import (UNREADABLE, ReplayResult, check_cancel, check_row, file_signature, interruptible, open_text,
+                     worker_cancel)
 
 BIN = 0.1
 SOB_PERIOD_TICKS = [959000, 957000, 953000, 949000, 947000, 943000, 941000, 939000, 937000, 929000, 919000,
@@ -280,6 +283,7 @@ class AnalysisSink(lhraw.Sink):
         # (serial, channel) -> Light. Raw plane diagnostics need every hit, even without a sensor model.
         # The coverage map's sensor mask, start and radio resets are applied inside Light.
         self.planes = {}
+        self.readings = None
         self.links = {}
         self.endpoints = {}
         self.sensor_masks = {}
@@ -289,8 +293,10 @@ class AnalysisSink(lhraw.Sink):
         self.last_bin = 0
         self.report_bin = 0
         self.battery = battery.Log()
+        self.pulls = recalibration.Pulls()
 
     def on_endpoint(self, e):
+        self.pulls.reset(e.serial)
         if e.config_json:
             self.cfg[e.serial] = e.config_json
         if not e.serial.startswith('LHR-'):
@@ -337,6 +343,7 @@ class AnalysisSink(lhraw.Sink):
             stream.motion.append(rt)
 
     def on_radio_reset(self, serial, ep, host, why):
+        self.pulls.reset(serial)
         for (device, _), light in self.planes.items():
             if device == serial:
                 light.reset()
@@ -360,6 +367,10 @@ class AnalysisSink(lhraw.Sink):
             row[1] += accel**2
             row[2] += gyro2
 
+    def on_trigger(self, serial, ep, host, value):
+        if self.t0 is not None:
+            self.pulls.add(serial, host - self.t0, value)
+
     def on_battery(self, serial, ep, host, raw, millivolts=None):
         if ep in self.endpoints and self.t0 is not None:
             self.battery.add(serial, host - self.t0, raw)
@@ -369,7 +380,8 @@ class AnalysisSink(lhraw.Sink):
             return
         light = self.planes.get((serial, channel))
         if light is None:
-            light = self.planes[serial, channel] = Light(SOB_PERIOD_TICKS[channel] / 48e6)
+            save = partial(self.readings.add, (serial, channel)) if self.readings is not None else None
+            light = self.planes[serial, channel] = Light(SOB_PERIOD_TICKS[channel] / 48e6, save)
         placed = self.t0 is not None and host >= self.t0
         if placed and not light.sensor_mask:
             light.sensor_mask = self.sensor_masks.get(serial, 0)
@@ -382,6 +394,152 @@ class AnalysisSink(lhraw.Sink):
 
     def on_lh2_sensor(self, serial, ep, host, t, channel, sensor):
         self.on_lh2_hits(serial, ep, host, (t,), channel, (sensor,))
+
+
+def _clock(ticks):
+    # Same two operations as recording._light, including rounding of a half tick after a whole tick.
+    return (ticks >> 1) * lhraw.TICK + (ticks & 1) * lhraw.HALF_TICK
+
+
+class LaserReadings(AbstractContextManager):
+    """A private, one-run copy of the timing batches. Only the decoder writes, only the report reads."""
+
+    LIMIT = 1_000_000_000
+
+    def __init__(self, scratch):
+        self.scratch = scratch
+        self.file = None
+        self.blocks = defaultdict(list)
+        self.start = None
+        self.cfg = {}
+
+    def close(self):
+        self.scratch = None
+        if self.file is not None:
+            self.file.close()
+            self.file = None
+        self.blocks.clear()
+        self.start = None
+        self.cfg = {}
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def add(self, key, times, marks):
+        if self.scratch is None:
+            return
+        try:
+            if self.file is None:
+                self.file = TemporaryFile(dir=self.scratch, buffering=0)
+            # The reader stamps in half ticks. Store differences, grouping bytes of the same significance.
+            ticks = np.rint(times / lhraw.HALF_TICK).astype(np.int64)
+            if not np.array_equal(_clock(ticks), times):
+                return self.close()
+            words = np.concatenate((np.diff(ticks, prepend=0), marks))
+            data = zlib.compress(words[:, None].view(np.uint8).T.tobytes(), 1)
+            at = self.file.tell()
+            if at + len(data) > self.LIMIT or self.file.write(data) != len(data):
+                return self.close()
+            self.blocks[key].append((at, len(data), hashlib.sha256(data).digest()))
+        except OSError:
+            # Optional acceleration. Never use a partial set of words.
+            self.close()
+
+    def count(self, sink, checkpoint):
+        """Select before pairing. Keep beam words across rests so the rotor follows the original clock."""
+        keys = [key for key in self.blocks if key[0] in sink.keep]
+        total = sum(len(self.blocks[key]) for key in keys)
+        done = 0
+        for device, channel in keys:
+            light = sink.planes[device, channel] = Light(SOB_PERIOD_TICKS[channel] / 48e6)
+            keep = sink.keep[device]
+            for at, size, digest in self.blocks[device, channel]:
+                checkpoint(done, total)
+                self.file.seek(at)
+                data = self.file.read(size)
+                if hashlib.sha256(data).digest() != digest:
+                    raise ValueError('Could not match the laser readings to this recording.')
+                data = zlib.decompress(data)
+                words = np.frombuffer(data, np.uint8).reshape(8, -1).T.copy().view(np.int64).ravel()
+                n = len(words) // 2
+                t, marks = _clock(np.cumsum(words[:n])), words[n:]
+                use = (marks & BEAM != 0) | keep[marks >> 8]
+                light.count(t[use], marks[use])
+                done += 1
+
+
+class _WornLight(AnalysisSink):
+    """Another look at the light after the replay has shown when each tracker was worn."""
+
+    def __init__(self, keep):
+        super().__init__()
+        self.keep = keep
+
+    def on_endpoint(self, e):
+        # Only the sensor order is needed. Leave the motion and coverage streams closed.
+        if e.config_json:
+            self.cfg[e.serial] = e.config_json
+
+    def on_lh2_beam(self, serial, ep, host, ticks, channel, bit26, bit27):
+        # Keep the rotor clock running across a rest. Beam words alone cannot contribute a sweep.
+        if serial in self.keep:
+            super().on_lh2_beam(serial, ep, host, ticks, channel, bit26, bit27)
+
+    def on_lh2_hits(self, serial, ep, host, times, channel, sensors):
+        # Filter before pairing, including hits on opposite sides of a rest in one half turn.
+        if serial in self.keep and self.keep[serial][self.report_bin]:
+            super().on_lh2_hits(serial, ep, host, times, channel, sensors)
+
+
+def worn_light(recording, room, cache, section, devices, stage, cancel, readings=None):
+    from . import wear
+
+    info, a = load(cache, 'pos', 'quat', 'kind', 'base_pos', 'base_rot', 'points')
+    times = np.arange(len(a['kind'])) * BIN
+    sink = _WornLight({d: wear.worn_at(section, d, times) for d in devices})
+    ready = readings is not None and readings.blocks and readings.start == info['capture_start']
+    label = 'Checking laser timing while worn' if ready else 'Counting laser readings while worn'
+    stage(label, .81)
+    shown = 0
+
+    def checkpoint(done, total):
+        nonlocal shown
+        check_cancel(cancel)
+        percent = 100 * done // total
+        if percent >= shown + 2:
+            stage(f'{label} ({percent}%)', .81 + .02 * percent / 100)
+            shown = percent
+
+    if ready:
+        readings.count(sink, checkpoint)
+        sink.cfg = readings.cfg
+    else:
+        start, error = lhraw.decode_file(recording, sink, checkpoint=lambda: checkpoint(sink.last_bin, len(times)))
+        if error or start != info['capture_start'] or sink.t0 != start:
+            raise ValueError('Could not match the laser readings to this recording.')
+    ids = []
+    for d in info['devices']:
+        try:
+            ids.append(imu_frame_model(sink.cfg[d])[2])
+        except (KeyError, ValueError):
+            ids.append([])
+    stations = [dict(name=name, pos=p, R=r) for name, p, r in zip(info['stations'], a['base_pos'], a['base_rot'])]
+    geometry = light_planes.Geometry(room, stations, info['channels'], info['devices'], a['points'], ids,
+                                     a['pos'], a['quat'], a['kind'])
+    pairs = light_planes.summarize(sink.planes, dict(zip(info['channels'], info['stations'])), geometry)
+    return dict(off={d: wear.spans(section, d) for d in devices}, light_planes=pairs,
+                split_counts=_split_counts(sink.planes, pairs))
+
+
+def _split_counts(planes, pairs):
+    """Per-second counts for locating activity on confirmed split pairs only."""
+    counts = []
+    for row in pairs:
+        if row['verdict'] == 'plane_split':
+            light = planes[row['device'], row['channel'] - 1]
+            counts.append(dict(device=row['device'], channel=row['channel'],
+                               counts=[[s, c[1], c[7]] for s, c in sorted(light.bins.items()) if c[1]]))
+    return counts
 
 
 # A trace row as lhtool writes it: these keys in this order, plain decimals. Such a row passes replay.check_row, and
@@ -428,15 +586,19 @@ def read_poses(trace, t0, devices, n, *, changes=None, cancel=None, checked=None
             if row is not None:
                 samples += 1
                 t, d, valid, state, position, orientation, velocity, ft, pt = row.groups()
+                t = float(t)
+                known = valid == '1'
                 if changes is not None and states.get(d) != state:
                     states[d] = state
-                    changes.append([float(t), d, state])
+                    changes.append([t, d, state])
+                # Tracking rows feed both the jump check and the grids. Convert shared fields once.
+                when = float(pt) if known else t
+                xyz = three(position) if watch is not None else None
                 if watch is not None:  # the same as watch.add for a row that json has read
-                    known = valid == '1'
-                    watch.row(d, float(t), state, known, float(pt if known else t), three(position), three(velocity))
-                if (d in rows and state == 'tracking' and valid == '1' and float(ft) > 0
-                        and -0.005 <= float(pt) - float(ft) < FRESH_LIGHT_S and new_slot(d, float(t) - t0)):
-                    add(d, float(t) - t0, three(position), map(float, orientation.split(',')))
+                    watch.row(d, t, state, known, when, xyz, three(velocity))
+                if (d in rows and state == 'tracking' and known and (fresh := float(ft)) > 0
+                        and -0.005 <= when - fresh < FRESH_LIGHT_S and new_slot(d, t - t0)):
+                    add(d, t - t0, xyz or three(position), map(float, orientation.split(',')))
                 continue
             used = '"state"' in line
             j = json.loads(line) if used else None
@@ -618,9 +780,10 @@ def build(recording, replay_result, cancel=None, decoded=None):
                        decoded=decoded)
 
 
-def decode(recording, cancel=None):
+def decode(recording, cancel=None, readings=None):
     """Decode the recording for build_cache. Reads no replay output, so it can run during the replay."""
     sink = AnalysisSink()
+    sink.readings = readings
     start, error = lhraw.decode_file(recording, sink, checkpoint=lambda: check_cancel(cancel))
     if start is None or error:
         if error and error.startswith('unsupported recording version'):
@@ -629,6 +792,8 @@ def decode(recording, cancel=None):
     for light in sink.planes.values():
         check_cancel(cancel)
         light.flush()
+    if readings is not None and readings.blocks:
+        readings.start, readings.cfg = start, sink.cfg
     return sink, start
 
 
@@ -692,12 +857,13 @@ def _ctrl_c_held():
 
 
 @contextmanager
-def decoding(recording, cancel=None):
+def decoding(recording, cancel=None, *, after=None, readings=None):
     """Decode the recording on a worker thread while the caller replays it.
 
     Yields a function for build_cache(decoded=...). It waits for the worker, polling cancel on the
     caller's thread only, then returns or raises what decode() would have. A cancel seen before the
     result is taken wins, as it would in the serial decode. The worker polls only its own stop flag.
+    after() can read the recording's log on the same worker once the decoder has finished.
 
     Leaving the block, on any path, stops the worker and waits until it has finished, closed the
     recording and restored the switch interval, with Ctrl+C held back until then. So nothing reads the
@@ -711,7 +877,14 @@ def decoding(recording, cancel=None):
         try:
             try:
                 with _prompt_handover():
-                    outcome.append((decode(recording, stop.is_set), None))
+                    data = decode(recording, stop.is_set, readings)
+                    if after is not None and not stop.is_set():
+                        token = worker_cancel.set(stop.is_set)
+                        try:
+                            after()
+                        finally:
+                            worker_cancel.reset(token)
+                    outcome.append((data, None))
             except BaseException as error:  # raised again on the caller's thread, if it asks for the result
                 if not stop.is_set():
                     outcome.append((None, error))
@@ -819,14 +992,7 @@ def build_cache(recording, replay_result, out, wait=None, *, cancel=None, decode
         info['cut_off'] = True  # kept with a saved analysis, which is opened without reading the recording again
     planes = light_planes.summarize(sink.planes, dict(zip(channels, bases)), light_planes.Geometry(
         replay_result.roommap, stations, channels, devices, points, sensor_ids, pos, quat, kind))
-    # Same sweep assignment and whole-session verdict as before. Keep the
-    # per-second counts for locating activity on confirmed split pairs only.
-    split_counts = []
-    for row in planes:
-        if row['verdict'] == 'plane_split':
-            light = sink.planes[row['device'], row['channel'] - 1]
-            split_counts.append(dict(device=row['device'], channel=row['channel'],
-                                     counts=[[s, c[1], c[7]] for s, c in sorted(light.bins.items()) if c[1]]))
+    split_counts = _split_counts(sink.planes, planes)
     check_cancel(cancel)
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open('xb') as f:
@@ -834,6 +1000,7 @@ def build_cache(recording, replay_result, out, wait=None, *, cancel=None, decode
                             elapsed=sink.elapsed, split_counts=json.dumps(split_counts),
                             jumps=json.dumps(watch.result(sink.t0)),
                             battery=json.dumps(sink.battery.devices),
+                            calibration_s=json.dumps(sink.pulls.marks(info, pos, kind)),
                             pos=pos, quat=quat, kind=kind, received=received,
                             missing=missing, unplaced=unplaced, motion=motion, points=pm, normals=nm,
                             seen=seen, beams=beams, base_pos=[s['pos'] for s in stations],

@@ -64,19 +64,26 @@ def measure(info, a, known, section=None):
     enough = np.array([STEADY * 2 * 48e6 / SOB_PERIOD_TICKS[info['channels'][i] - 1] * step for i in used])
     lit = np.zeros((len(known), len(used)), bool)
     # Before the first known position and after the last one, a tracker may lie somewhere else.
-    between = np.logical_or.accumulate(known) & np.logical_or.accumulate(known[::-1])[::-1]
+    def between(positions):
+        return np.logical_or.accumulate(positions) & np.logical_or.accumulate(positions[::-1])[::-1]
+
     times = np.arange(len(known)) * step
     devices = {}
     for i, device in enumerate(info['devices']):
         steady = a['seen'][:, i][:, used] >= enough
         received = a['received'][:, i]
-        usual = np.median(received[received > 0]) if received.any() else 0
-        there = between[:, i] & (received > 0) & (received >= RADIO * usual)
-        worn, two = wear.worn_at(section or {}, device, times), steady.sum(axis=1) >= STATIONS
-        lit |= steady
-        parts = [('counted_s', there & worn), ('two_s', there & worn & two)]
-        if (there & ~worn).any():  # kept for a comparison with a recording that cannot tell
-            parts += ('unworn_s', there & ~worn), ('unworn_two_s', there & ~worn & two)
+        worn = wear.worn_at(section, device, times)
+        samples = received[(received > 0) & worn]
+        usual = np.median(samples) if len(samples) else 0
+        there = (received > 0) & (received >= RADIO * usual)
+        counted = there & worn & between(known[:, i] & worn)
+        two = steady.sum(axis=1) >= STATIONS
+        lit |= steady & worn[:, None]
+        parts = [('counted_s', counted), ('two_s', counted & two)]
+        if not worn.all():  # separate counts for readers of older reports
+            off = there & ~worn & between(known[:, i])
+            if off.any():
+                parts += ('unworn_s', off), ('unworn_two_s', off & two)
         devices[device] = {name: round(float(mask.sum() * step), 1) for name, mask in parts}
     return {'min_stations': STATIONS, 'stations': int((lit.sum(axis=0) * step >= GAVE_LIGHT_S).sum()), 'devices': devices}
 
@@ -110,9 +117,10 @@ def _by_part(body, block):
 
 
 def _one_rule(parts, blocks, sections):
-    """Time off the body stays out only when both recordings can show it. Else all time counts, in both."""
+    """Never add back a known rest. Keep the full-session fallback for summaries without the wear evidence."""
     for role in parts[0].keys() & parts[1].keys():
-        if all(wear.measured(section, rows[role][0][3]) for section, rows in zip(sections, parts)):
+        if (any(wear.spans(section, rows[role][0][3]) for section, rows in zip(sections, parts))
+                or all(wear.measured(section, rows[role][0][3]) for section, rows in zip(sections, parts))):
             continue
         for rows, block in zip(parts, blocks):
             rows[role] = [(counted + block['devices'][device].get('unworn_s', 0),
@@ -274,7 +282,7 @@ def notes(result):
     lines = [f"Base stations that gave light: {result['before_stations']} before, {result['after_stations']} after.",
              f'A station counts while two or more sensors catch at least {STEADY:.0%} of its sweeps. Time without light '
              'counts as fewer than two, even when the position was lost. Time with too few motion samples is left out. '
-             'Time in which the tracker was not worn is left out too, when both recordings can show it.',
+             'Each recording leaves out time when it shows the tracker was not worn.',
              'The Body-part map counts any light at all, and only while the position is known. So its time with fewer than '
              'two is usually shorter.',
              f'About the same means at most {100 * EQUAL:.0f} points apart. Too close to call means no further apart than two '

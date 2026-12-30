@@ -7,12 +7,12 @@ from pathlib import Path
 
 import numpy as np
 
-from . import reach
-from .body_roles import frame
+from . import reach, wear
+from .body_roles import frame, known_poses
 from .light_planes import LH2_REQUIRED
 from .replay import interruptible
 from .report import (fmt, load, lower_priority, map_svg, mapped_names, pct, quat_to_matrix, station_marker, station_name, table,
-                     walk_voxels, write_report)
+                     unused, walk_voxels, write_report)
 from .extract import SOB_PERIOD_TICKS
 
 VOXEL = .2
@@ -148,14 +148,14 @@ def unique_rows(rows, inverse=False):
     return np.unique(rows, axis=0, return_inverse=inverse)
 
 
-def base_rows(info, a, valid, head, floor, station, minimum,
+def base_rows(info, a, valid, worn, head, floor, station, minimum,
               hfov_deg=BASE_HFOV_DEG, vfov_deg=BASE_VFOV_DEG):
     channel = info['channels'][station]
     base = a['base_pos'][station]
     bins = len(valid)
     bwidth = info['bin_s']
     t = np.arange(bins)
-    heard = a['beams'][:, :, station].sum(axis=1)
+    heard = a['beams'][:, :, station].sum(axis=1, where=worn)
     activity = (t*bwidth / 2).astype(int)
     active = np.bincount(activity, weights=heard)[activity] >= 3
     if 1 <= channel <= 16:
@@ -197,6 +197,8 @@ def base_rows(info, a, valid, head, floor, station, minimum,
                             'adjusted_seen': adj_hit, 'body_discount': bd, 'body_unseen_discount': bd_miss,
                             'radio_discount': rd, 'expected_without_head_pose': no_head,
                             'excess_seen_in_eligible_bins': clipped})
+        if not worn[:, i].any():
+            device_rows[-1]['not_worn'] = True
     pos = np.concatenate(positions) if positions else np.empty((0, 3))
     label = np.concatenate(labels) if labels else np.empty(0, dtype=int)
     blocks = np.concatenate(time_blocks) if time_blocks else np.empty(0, dtype=int)
@@ -234,16 +236,25 @@ def base_rows(info, a, valid, head, floor, station, minimum,
 
 
 def analyze(info, a, minimum, hfov_deg=BASE_HFOV_DEG, vfov_deg=BASE_VFOV_DEG, *, section=None):
-    valid, _, head, reason, floor, _, _, _ = frame(info, a)
+    times = np.arange(len(a['kind'])) * info['bin_s']
+    worn = np.ones(a['kind'].shape, bool)
+    for i, device in enumerate(info['devices']):
+        worn[:, i] = wear.worn_at(section, device, times)
+    # A tracker on the charger cannot set the floor, stand in for the head or light up a station.
+    poses = a if worn.all() else dict(a, kind=np.where(worn, a['kind'], 0),
+                                      motion=np.where(worn[..., None], a['motion'], 0))
+    valid, _, head, reason, floor, _, _, _ = frame(info, poses)
     results = {'recording': info['recording'], 'inputs': info.get('inputs'), 'voxel_m': VOXEL, 'floor': floor,
                'min_facing_sensors': minimum, 'base_hfov_deg': hfov_deg, 'base_vfov_deg': vfov_deg,
                'body_radius_m': RADIUS, 'head_reason': reason,
                'head_device': info['devices'][head] if head is not None else None,
                'minimum_expected': MIN_EXPECTED, 'shadow_max_pct': SHADOW_MAX * 100,
                'lit_min_pct': LIT_MIN * 100, 'bases': {}}
+    if poses is not a:
+        results['worn_only'] = True
     for i, name in enumerate(info['stations']):
-        results['bases'][name] = base_rows(info, a, valid, head, floor['y_m'], i, minimum, hfov_deg, vfov_deg)
-    results['two_stations'] = reach.measure(info, a, valid, section)
+        results['bases'][name] = base_rows(info, a, valid, worn, head, floor['y_m'], i, minimum, hfov_deg, vfov_deg)
+    results['two_stations'] = reach.measure(info, a, valid if poses is a else known_poses(a), section)
     return results
 
 
@@ -276,6 +287,18 @@ def projection(base, marker, horiz, vertical, floor):
 DARK, BLOCKED, WEAK, SHADOWED, INCOMPLETE, CLEAR = range(6)
 
 
+def coverage_note(data):
+    notes = []
+    if data.get('worn_only'):
+        notes.append('Time when a tracker was not worn is left out.')
+    bases = data['bases']
+    n = sum(unused(base) for base in bases.values())
+    if 0 < n < len(bases):
+        notes.append('One saved station is left out of coverage (not seen in this recording).' if n == 1 else
+                     f'{n} saved stations were not seen in this recording and are left out.')
+    return ' '.join(notes)
+
+
 def ranked_stations(data, *, supported=True):
     """One order of concern for the verdict, findings and station list."""
     from .verdicts import _dict, _rows, measured_passes
@@ -283,7 +306,9 @@ def ranked_stations(data, *, supported=True):
     rows, names = [], mapped_names(_dict(data).get('bases'))
     for i, (name, base) in enumerate(_dict(_dict(data).get('bases')).items()):
         base = _dict(base)
-        devices = _rows(base.get('devices')) if supported else []
+        if unused(base):
+            continue
+        devices = [d for d in _rows(base.get('devices')) if _dict(d).get('not_worn') is not True] if supported else []
         measured = [d for d in devices if measured_passes(d)]
         ratios = [d['adjusted_seen'] / d['adjusted_expected'] for d in measured]
         blocked = any(_dict(row).get('confidence') == 'probable' for row in _rows(base.get('blockers')))
@@ -304,9 +329,11 @@ def ranked_stations(data, *, supported=True):
 
 
 def render(data, *, short_stations=True):
-    sections = []
+    sections = {}
     rows, names = [], mapped_names(data['bases'])
     for i, (station, base) in enumerate(data['bases'].items()):
+        if unused(base):
+            continue
         exp = sum(d['expected'] for d in base['devices'])
         hit = sum(d['seen'] for d in base['devices'])
         adj = sum(d['adjusted_expected'] for d in base['devices'])
@@ -324,7 +351,8 @@ def render(data, *, short_stations=True):
                           f'{xr[1]:.2f} m, z={zr[0]:.2f} to {zr[1]:.2f} m. {c["shadow_rays"]} shadow rays, '
                           f'0 clear rays. Compatible distances from the base {low:.2f}–{high:.2f} m.</li>')
         f = data['floor']['y_m']
-        dev = [(d['device'], d['expected'], d['seen'], d['adjusted_expected'], d['adjusted_seen'],
+        dev = [(d['device'] + (' (not worn)' if d.get('not_worn') else ''),
+                d['expected'], d['seen'], d['adjusted_expected'], d['adjusted_seen'],
                 d['body_discount'], d['body_unseen_discount'], d['radio_discount'],
                 d['expected_without_head_pose']) for d in base['devices']]
         heading, marker = names[station], station_marker(station, names, short_stations)
@@ -332,7 +360,7 @@ def render(data, *, short_stations=True):
             heading += ' · channel unknown'
         elif station_name(station) == station:  # its serial number, once
             heading += f' · {station}'
-        sections.append(f'<section id="station-{i}"><h2>{escape(heading)}</h2>'
+        sections[i] = (f'<section id="station-{i}"><h2>{escape(heading)}</h2>'
                         '<div class="maps"><div><h3>Top-down</h3>'
                         + projection(base, marker, 0, 2, f)
                         + '</div><div><h3>Side view along z</h3>'
@@ -349,11 +377,13 @@ def render(data, *, short_stations=True):
         '<p>Not enough data to classify any voxels as lit or shadowed.</p>')
     if not any(base['active_s'] for base in data['bases'].values()):
         note = f'<p>Not enough data to measure coverage. {LH2_REQUIRED}</p>'
+    if text := coverage_note(data):
+        note += f'<p>{text}</p>'
     order = ranked_stations(data)
     ranked = ''.join(f'<li><a href="#station-{i}">{escape(label)}</a> · {text}</li>'
                      for _, i, label, text in order)
     return ('<section><h2>Base station coverage</h2>' + note + '<ol>' + ranked + '</ol>'
-            '<p>Check the highlighted areas while facing each station. These whole-recording estimates '
+            '<p>Check the highlighted areas while facing each station. These estimates '
             'cannot tell us what caused a particular tracking interruption.</p>'
             '<details><summary>Details · Optical coverage and counts</summary><p>Measured light hits are grouped by base, device and sweep. '
             'A sweep is a half turn of the rotor. Coverage counts it as seen when at least two sensors detect light. '
@@ -397,6 +427,10 @@ def run(cache, out, hfov_deg=BASE_HFOV_DEG, vfov_deg=BASE_VFOV_DEG, *, minimum=3
     """section: the driver report's replay part, which knows when each tracker was worn."""
     info, arrays = load(cache, 'pos', 'quat', 'kind', 'motion', 'base_pos', 'base_rot', 'normals', 'points',
                         'received', 'missing', 'beams', 'seen')
+    if section is None:
+        with np.load(cache, allow_pickle=False) as f:
+            duration = float(f['elapsed']) if 'elapsed' in f else len(arrays['kind']) * info['bin_s']
+        section = dict(worn=wear.measure(info, arrays, duration))
     data = analyze(info, arrays, minimum, hfov_deg, vfov_deg, section=section)
     return write_report(Path(out), 'occlusion_map', TITLE, data, render(data))
 

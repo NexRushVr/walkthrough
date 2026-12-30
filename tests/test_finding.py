@@ -79,6 +79,23 @@ def test_pages_draw_closed_and_open(opened, widgets, size, scale):
             assert not opened.expanded
 
 
+def test_clip_and_wireless_explanations_use_everyday_words(opened, monkeypatch):
+    lines = []
+    monkeypatch.setattr(panels, '_header', lambda *_: True)
+    monkeypatch.setattr(tips, 'text', lines.append)
+    with frames(opened) as render:
+        opened.navigate('Timeline')
+        render()
+        opened.navigate('Wireless loss')
+        for reason in ('Fewer than 300 usable pose bins.', 'Loss did not change with bearing.'):
+            for device in opened.data.radio['devices'].values():
+                device['direction'] = dict(reason=reason)
+            render()
+    assert not opened.draw_failures
+    for words in ('15 seconds before the clip', 'matches the full replay', 'too few positions', 'direction from your head'):
+        assert any(words in line for line in lines), words
+
+
 def test_cards_agree_with_home(opened):
     for name, tab in home.DESTINATIONS.items():
         found = card(opened, tab)
@@ -309,12 +326,17 @@ def test_a_disconnect_says_which_tracker_and_where_the_name_comes_from(opened, w
 
 def test_the_wireless_page_says_where_the_name_comes_from(opened):
     recognized(opened, 'Tracker 4', 'waist')
+    for row in opened.data.radio['devices'].values():
+        row['missing_pct'] = 0
     result = opened.data.cards['Wireless'] = v._named_wireless(opened.data.radio, opened.data.body)
     assert result.headline.startswith('Your waist tracker had ') and result.source
     assert result.source in card(opened, 'Wireless loss').lines
 
 
 def test_signal_needs_receiver_readings(opened, drawn):
+    for row in opened.data.radio['devices'].values():
+        row['missing_pct'] = 0
+    opened.data.cards['Wireless'] = v.wireless(opened.data.radio)
     card(opened, 'Wireless loss')
     assert drawn['signal'][0][0] == 'Tracker 4' and .6 < drawn['signal'][0][1] < .7
     for row in opened.data.radio['devices'].values():

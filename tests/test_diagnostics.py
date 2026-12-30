@@ -563,6 +563,8 @@ def test_summary_states_and_clocks():
     section['losses'][0]['recorded_sweeps'] = 0
     lead, who, link = summary(clean)[0]
     assert 'Recording 3.000 s' in lead.source and '0 recorded sweeps in complete bins' in lead.observation
+    plain = findings.tracking('replay', section, plain=True)
+    assert '0 laser passes' in plain.observation and 'bins' not in plain.observation
     assert who.startswith('Possibly your ') and link == 'body_roles.html#role-0'
     assert findings.clock('current', driver['current'], 21.) == 'Live log +21.000 s'
     broken = driver_log.breakdown([], [(0., DEVICE, 'tracking'), (1., DEVICE, 'lost'),

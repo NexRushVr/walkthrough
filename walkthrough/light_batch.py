@@ -190,8 +190,9 @@ class Light:
     ChannelLight (bins, phases, nominal) and, for the coverage map, the 0.1 s bin of every beam word (beams) and of
     every sweep on two or more sensors of the device's model (seen)."""
 
-    def __init__(self, nominal):
+    def __init__(self, nominal, save=None):
         self.nominal = nominal
+        self.save = save
         self.times, self.marks = array('d'), array('q')
         self.raw, self.placed = _Sweeps(nominal), _Sweeps(nominal)
         # The columns of ChannelLight.bins that are read: 0 beam words, 1 sweeps, 2 sensors, 7 sweeps with a sensor
@@ -232,10 +233,23 @@ class Light:
         del self.times[:], self.marks[:]
         bins, reset = marks >> 8, marks & RESET != 0
 
-        # Laser planes: every beam word and hit, in bins of one second.
-        use = ~reset
-        beams, (hits, half_turn, fraction, rev), (at, sensors, doubled) = self.raw.add(
-            t[use], marks[use], bins[use] // 10, final)
+        # Radio resets apply only to coverage. Laser timing follows the rotor across them.
+        times, words = t[~reset], marks[~reset]
+        if self.save is not None and len(times):
+            self.save(times, words)
+        self.count(times, words, final)
+
+        # Coverage map: from the start of the recording's clock on, with the sensors of the device's model.
+        in_model = (self.sensor_mask >> marks % SENSORS) & 1 == 1
+        use = reset | (marks & PLACED != 0) & (in_model | (marks & BEAM != 0))
+        beams, _, (at, sensors, _) = self.placed.add(t[use], marks[use], bins[use], final)
+        self.beams.extend(beams)
+        self.seen.extend(at[sensors >= 2].tolist())
+
+    def count(self, t, marks, final=False):
+        """Laser timing only, with every beam word and the selected hits."""
+        bins = marks >> 8
+        beams, (hits, half_turn, fraction, rev), (at, sensors, doubled) = self.raw.add(t, marks, bins // 10, final)
         for second in beams:
             self.bins[second][0] += 1
         seconds, which = np.unique(at, return_inverse=True)
@@ -244,12 +258,5 @@ class Light:
         for second, *row in zip(seconds.tolist(), *counts):
             for column, count in zip((1, 2, 7, 8), row):
                 self.bins[second][column] += count
-        now = np.where(marks & PLACED, bins, -1)[use]
-        self.phases.add(half_turn, marks[use][hits] % SENSORS, t[use][hits], fraction, rev, now[hits])
-
-        # Coverage map: from the start of the recording's clock on, with the sensors of the device's model.
-        in_model = (self.sensor_mask >> marks % SENSORS) & 1 == 1
-        use = reset | (marks & PLACED != 0) & (in_model | (marks & BEAM != 0))
-        beams, _, (at, sensors, _) = self.placed.add(t[use], marks[use], bins[use], final)
-        self.beams.extend(beams)
-        self.seen.extend(at[sensors >= 2].tolist())
+        now = np.where(marks & PLACED, bins, -1)
+        self.phases.add(half_turn, marks[hits] % SENSORS, t[hits], fraction, rev, now[hits])

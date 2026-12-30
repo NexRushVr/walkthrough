@@ -16,7 +16,7 @@ import math
 from pathlib import Path
 from tempfile import gettempdir
 
-from . import capture_scan, compare, extract, replay, safe_tree, tool_identity
+from . import capture_scan, compare, extract, model_scale, replay, safe_tree, tool_identity
 from .report import recording_time
 
 # Every state name openhouse has written to a trace, from release 1.0 to this one.
@@ -75,7 +75,7 @@ COUNTED = ('Counted here is all time in which a version used no base station lig
            'Time in which a tracker sent nothing (switched off or out of radio reach) is left out for both.')
 NOT_WORN = 'Time when a tracker was not worn is left out for both.'
 LIMITS = (
-    'Both versions replayed the same recording with the same room map. The lights, the base stations and the radio are '
+    'The comparison uses the same recording and room map for both versions. The lights, the base stations and the radio are '
     'those of that session, so this cannot show what a version changes there.',
     'A replay is not the live session. SteamVR, a busy PC and settings of the other version are not part of it.',
     'It compares time without tracking. It does not tell how steady or exact the positions were.')
@@ -468,7 +468,8 @@ def run(source, other, scratch_dir=None, *, lhtool=None, remembered=False, room=
         if not seconds >= compare.MIN_POSE_S:  # also a recording without a usable length
             return Check(*sides, problem=compare.TOO_SHORT, notes=notes)
         first = first if first and first < seconds else None
-        keys = [(found.sha256, room_hash, digest, first) for digest in hashes]
+        scales = tuple(map(tuple, model_scale.digests(inputs.model_scale)))
+        keys = [(found.sha256, room_hash, digest, first, scales) for digest in hashes]
         have = [len(kept.get(key, ())) for key in keys]
         want = min(have) + 1 if repeat else 1
         # The other tool first: one that cannot read this recording says so at once, before the usual one replays it all.
@@ -477,8 +478,9 @@ def run(source, other, scratch_dir=None, *, lhtool=None, remembered=False, room=
         for number, i in enumerate(jobs):
             title, done = f'Replay {number + 1} of {len(jobs)}, {label[i]}', .08 + .9 * number / len(jobs)
 
-            def stage(text, _):
-                progress(title + (' (' + text.partition('(')[2] if 'elapsed' in text else ''), done)
+            def stage(text, fraction):
+                part = .9 * replay.replay_fraction(fraction) / len(jobs)
+                progress(title + (' (' + text.partition('(')[2] if 'elapsed' in text else ''), done + part)
 
             stage('', 0)
             done_before = kept.get(keys[i], ())

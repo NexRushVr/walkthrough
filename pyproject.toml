@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "walkthrough"
-version = "0.2.0b13"
+version = "0.2.0b14"
 description = "A walkthrough of your openhouse sessions."
 requires-python = ">=3.10"
 dependencies = ["numpy"]
@@ -32,4 +32,4 @@ packages = ["walkthrough", "walkthrough.app", "walkthrough.live", "walkthrough.p
 "walkthrough.prompts" = ["ai-prompts.md"]
 walkthrough = ["room3d.js", "room3d_template.html", "panel.html", "panel.js", "overlay.html", "overlay.js", "vendor/*.js", "vendor/*.txt"]
 "walkthrough.app" = ["walkthrough.ico"]
-"walkthrough.live" = ["index.html", "view.js"]
+"walkthrough.live" = ["index.html", "view.js", "dock.html", "dock.js"]

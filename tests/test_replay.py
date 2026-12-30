@@ -376,6 +376,29 @@ print('synthetic replay')
     return fake
 
 
+@pytest.mark.parametrize('learn, end', [(None, .55), (10., .9)])
+def test_progress_follows_complete_trace_rows_not_wall_time(replay, session, tmp_path, monkeypatch, learn, end):
+    stages = []
+
+    def replaying(command, directory, env, stdout, stderr, cancel, progress, priority):
+        trace = directory / 'trace.jsonl'
+        for i, t in enumerate([None, 101., 106., 106., 104., 110.], 1):
+            if t is not None:
+                trace.write_bytes(b'{"t":101}\n' + json.dumps(dict(t=t)).encode() + b'\n{"t":200')
+            progress(f'Replaying recording ({i} s elapsed)', .08)
+        return 0
+
+    monkeypatch.setattr(replay, '_run_session', replaying)
+    replay.run(session[0], tmp_path, lhtool=fake_lhtool(tmp_path), learn_room=learn,
+               progress=lambda *stage: stages.append(stage))
+    fractions = [f for _, f in stages]
+    assert fractions == sorted(fractions) and max(fractions) < end
+    assert fractions[:3] == [.08] * 3
+    assert fractions[3:6] == pytest.approx([.08 + (end - .08) * 5 / (learn or 30)] * 3)
+    assert fractions[-1] > fractions[3]
+    assert all('left' not in label and 'remaining' not in label for label, _ in stages)
+
+
 def test_guard_aborts_on_room_change(replay, session, tmp_path):
     inputs, real_room = session
     scratch = tmp_path / 'scratch'

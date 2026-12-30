@@ -29,6 +29,35 @@ Type the seconds, or select a moment on the timeline and choose **Use this momen
 **Save custom clip**. **Save only the active parts** skips the quiet stretches and saves every other part
 as its own private zip, in a new folder named `active-parts`.
 
+## Watch a moment in 3D
+
+In the desktop app, **Watch it** is on **Overview** and **Timeline** when a tracker lost tracking or jumped.
+It plays about ten seconds from the replay, starting about two seconds before the problem. The tracker in question
+is red. A dashed ring marks the last place where the replay had a position. Nothing is drawn in between. Drag to turn the
+view. **Loop**, **Slow** and the slider below work like in a video player.
+
+This is the replay, not a recording of your avatar. VRChat can have shown something else. When you reopen a long recording,
+the button appears a few seconds after the page.
+
+## Find the clean parts of your OBS videos
+
+Choose **Timeline > Take list**, then **Choose OBS folder**. Walkthrough reads the date and time in each file name and
+finds the videos that overlap this recording, or an earlier one that still has a report on this PC. Keep the names OBS gave
+them. It looks only in that folder, not in the folders below it. You need FFmpeg and FFprobe, see [Video](video.md).
+
+Pick a video to see its times. Green parts are 10 seconds or longer in which you moved and the replay has no marked problem. Orange
+ones are jumps, freezes, lost tracking and disconnects. The times come from the file names, so they can be off by about a second.
+**Check movement** compares the movement in the video with the replay to correct that.
+
+**Copy times** puts the list on the clipboard, without file names or device IDs. **Save as subtitles** makes a new `.srt` file in a folder
+you choose. If the video changed since the scan, both ask you to scan the folder again.
+
+## Possible calibrations
+
+With wireless Index controllers and at least three trackers, blue marks show when you pulled both triggers at the same time with your
+arms out. That is how you calibrate full-body tracking in VRChat. Walkthrough sees the pose and the triggers, not VRChat,
+so a mark is only a possible calibration. It never changes a rating.
+
 ## Cut a recording
 
 Use a clip number from the report or a range in seconds from the start of the recording.

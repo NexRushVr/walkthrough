@@ -122,8 +122,8 @@ These replays are never mixed with your reports or saved analyses. They are kept
 Choose **Advanced > Replay settings > Use saved analysis** to reuse an offline replay. Walkthrough checks the
 recording and room map contents, the replay tool and options, SteamVR's
 [size corrections](diagnostics.md#read-the-session-diagnostics), the analysis version and the
-anonymization setting. It rebuilds the pages with your current logs, reflections and Timeline
-buffers. A missing or damaged entry triggers a fresh run.
+anonymization setting. The app shows the saved headline while it checks the recording.
+It rebuilds the pages if you moved, deleted or edited the report or changed any input, including logs, placements or Timeline settings.
 
 An analysis that beta 12 or earlier saved does not have the size corrections. So the first time you open such a
 recording again, it is replayed once more. After that it opens quickly. On a PC without SteamVR's file the older

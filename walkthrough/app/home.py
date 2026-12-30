@@ -464,7 +464,25 @@ def _start(app, width, gap):
     imgui.dummy((1, 8*k))
 
 
+PLACEMENT_HELP = 'Open Review placements. Set Worn on and choose Save placement privately.'
+
+
+def visible_cards(app, cards):
+    """Keep every destination. Only the Home shortcuts depend on what the recording can show."""
+    if not cards or app.result.synthetic:
+        return v.CARDS
+    skip = {name for name, card in cards.items() if card.detail_only}
+    if cards['Reflections'].rating == v.UNKNOWN:
+        skip.add('Reflections')
+    if cards['Trackers'].rating in (v.GOOD, v.UNKNOWN) and not any(
+            row.get('hardware_class') not in ('controller', 'hmd') for row in app.data.body['devices'].values()):
+        skip.add('Trackers')
+    return tuple(name for name in v.CARDS if name not in skip)
+
+
 def draw(app):
+    from .sessions import _can_save
+
     k = theme.scale()
     width = imgui.get_content_region_avail().x
     gap = 16*k
@@ -474,6 +492,9 @@ def draw(app):
         timeline = timeline_check(app)
         if timeline is not cards['Timeline']:
             cards = dict(cards, Timeline=timeline)
+        if cards['Trackers'].rating == v.UNKNOWN and _can_save(app):
+            cards = dict(cards, Trackers=replace(cards['Trackers'], headline='Choose where you wore each tracker.',
+                                                attempt=PLACEMENT_HELP))
         if _results(app, cards, priority, width):
             if not app.data:
                 return
@@ -487,7 +508,7 @@ def draw(app):
         if app.checking_recording:
             return
     columns = min(3, max(1, int((width+gap)/(248*k+gap))))
-    for i, name in enumerate(v.CARDS):
+    for i, name in enumerate(visible_cards(app, cards)):
         if i % columns:
             imgui.same_line(spacing=gap)
         elif i:
